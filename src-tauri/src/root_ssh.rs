@@ -258,11 +258,18 @@ pub(crate) fn root_shell_try_command(tool: &str, form: &str, no_tickets: bool) -
 }
 
 /// Does `tool <form>` give a root shell without a password? The rules are
-/// asked first (`-l`, which doesn't run anything), then the shell is started
-/// and asked who it is.
+/// asked first (`-l`, which doesn't run anything); if `-l` itself asks for a
+/// password (`listpw=any`, or Centrify `dzdo -l` policy when `dzdo su -` is
+/// `NOPASSWD`), the shell is still tried once with `-n` so passwordless `su -`
+/// is not misclassified as needing a password (#309). A direct refusal
+/// (`SUDO_NOT_ALLOWED`, `SUDO_NO_SUDO`, etc.) still skips running `su -`.
 pub(crate) async fn root_shell_probe<H: russh::client::Handler>(session_arc: &HandleArc<H>, tool: &'static str, form: &'static str, no_tickets: bool) -> Result<(), String> {
     let words: Vec<String> = form.split(' ').map(String::from).collect();
-    root_probe(session_arc, tool, None, &words, no_tickets).await?;
+    match root_probe(session_arc, tool, None, &words, no_tickets).await {
+        Ok(()) => {}
+        Err(ref e) if e == SUDO_NEED_PASSWORD => {}
+        Err(e) => return Err(e),
+    }
     let line = root_shell_line("echo __SUB_SU_UID:$(id -u)");
     let out = exec_with_stdin_capture(session_arc, &root_shell_try_command(tool, form, no_tickets), Some(line.as_bytes()), 20).await?;
     if out.lines().any(|l| l.trim() == "__SUB_SU_UID:0") {
@@ -1037,13 +1044,14 @@ pub(crate) async fn find_root_without_password<H: russh::client::Handler>(
         if e != SUDO_NO_SUDO {
             crate::applog::write_line("root", &format!("{} may not run {} itself ({})", tool, args.first().map(String::as_str).unwrap_or(""), e));
         }
-        if e == SUDO_NOT_ALLOWED {
+        if e == SUDO_NOT_ALLOWED || e == SUDO_NEED_PASSWORD {
             match find_root_shell(session_arc, tool, no_tickets).await {
                 Ok(form) => {
                     crate::applog::write_line("root", &format!("as root through `{} {}`, no password", tool, form));
                     return Ok(RootAccess { no_tickets, ..RootAccess::new(tool, None, Some(form), None) });
                 }
-                Err(shell) => e = shell,
+                Err(shell) if elevation_error_rank(&shell) >= elevation_error_rank(&e) => e = shell,
+                Err(_) => {}
             }
         }
         if e == SUDO_NEED_PASSWORD {
@@ -1268,10 +1276,16 @@ case $rules in
       [ -n "$l" ] && exit 1
       echo "Sorry, user bob is not allowed to execute '$*' as root on test." >&2; exit 1
     fi;;
+  *cmdonly*) if [ "$*" = "su -" ] || [ "$*" = "su - root" ] || [ "$*" = "su" ]; then
+      [ -n "$l" ] && exit 1
+      echo "Sorry, user bob is not allowed to execute '$*' as root on test." >&2; exit 1
+    fi;;
 esac
 need=1
 case $rules in *nopasswd*) need=;; esac
+case $rules in *sunopasswd*) if [ "$*" = "su -" ]; then need=; else need=1; fi;; esac
 case $rules in *cmdnopw*) [ -z "$v" ] && need=;; esac
+[ -f "$D/listpw" ] && [ -n "$l" ] && need=1
 if [ -n "$need" ] && [ -z "$k" ] && { [ -f "$D/ticket.$PPID" ] || [ -f "$D/ticket.global" ]; }; then need=; fi
 if [ -n "$need" ]; then
   if [ -n "$n" ]; then say "$T: a password is required" "$T: Ein Passwort ist notwendig"; exit 1; fi
@@ -1590,6 +1604,55 @@ exec "$@"
             assert_eq!(lab.attempts(), 1, "{what}");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    /// When `-l` itself requires a password (`listpw=any` or Centrify `dzdo`
+    /// policy), a passwordless `su -` rule still works without prompting (#309).
+    #[tokio::test]
+    async fn dzdo_list_needing_password_still_finds_passwordless_su() {
+        let lab = Lab::new("dzdo-listpw", "shell nopasswd first", "all").await;
+        lab.set("listpw", "1");
+        let cmd = words("echo ran as root");
+        let found = find_root_without_password(&lab.handle, &cmd, true).await.unwrap();
+        assert_eq!((found.tool, found.shell), ("dzdo", Some("su -")));
+        let (code, out) = root_run(&lab.handle, &found, &cmd, 30, None).await.unwrap();
+        assert_eq!((code, out.trim()), (0, "ran as root"));
+        if let Ok((_, tool, shell)) = probe_sudo_sftp(&lab.handle, None).await {
+            assert_eq!((tool, shell), ("dzdo", Some("su -")));
+        }
+        assert_eq!(lab.called("sudo"), 0);
+        assert_eq!(lab.attempts(), 0);
+    }
+
+    /// When running a command directly requires a password (`SUDO_NEED_PASSWORD`),
+    /// `dzdo su -` without a password is still tried before prompting (#309).
+    #[tokio::test]
+    async fn dzdo_cmd_needing_password_falls_back_to_passwordless_su() {
+        let lab = Lab::new("dzdo-sunopw", "all sunopasswd", "all").await;
+        lab.set("listpw", "1");
+        let cmd = words("echo ran as root");
+        let found = find_root_without_password(&lab.handle, &cmd, false).await.unwrap();
+        assert_eq!((found.tool, found.shell), ("dzdo", Some("su -")));
+        let (code, out) = root_run(&lab.handle, &found, &cmd, 30, None).await.unwrap();
+        assert_eq!((code, out.trim()), (0, "ran as root"));
+        if let Ok((_, tool, shell)) = probe_sudo_sftp(&lab.handle, None).await {
+            assert_eq!((tool, shell), ("dzdo", Some("su -")));
+        }
+        assert_eq!(lab.called("sudo"), 0);
+        assert_eq!(lab.attempts(), 0);
+    }
+
+    /// If direct commands need a password and `su -` isn't allowed at all,
+    /// `SUDO_NEED_PASSWORD` is kept (not downgraded to `SUDO_NOT_ALLOWED`).
+    #[tokio::test]
+    async fn direct_need_password_is_kept_when_su_is_disallowed() {
+        let lab = Lab::new("dzdo-keep-needpw", "cmdonly", "none").await;
+        let cmd = words("echo ran as root");
+        let err = find_root_without_password(&lab.handle, &cmd, true).await.err();
+        assert_eq!(err, Some((SUDO_NEED_PASSWORD.to_string(), Some("dzdo"))));
+        assert_eq!(probe_sudo_sftp(&lab.handle, None).await.err(), Some(SUDO_NEED_PASSWORD.to_string()));
+        assert_eq!(lab.called("sudo"), 0);
+        assert_eq!(lab.attempts(), 0);
     }
 
     /// Where the tool asks for nothing (a NOPASSWD rule), the password never
@@ -2015,7 +2078,7 @@ pub(crate) async fn probe_sudo_sftp<H: russh::client::Handler>(
         if e != SUDO_NO_SUDO {
             crate::applog::write_line("root", &format!("SFTP as root: {} may not run sftp-server itself ({})", tool, e));
         }
-        if e == SUDO_NOT_ALLOWED {
+        if e == SUDO_NOT_ALLOWED || (password.is_none() && e == SUDO_NEED_PASSWORD) {
             let shell = match password {
                 None => find_root_shell(session_arc, tool, false).await,
                 Some(pw) => find_root_shell_with_password(session_arc, tool, pw, false).await?.ok_or_else(|| SUDO_NOT_ALLOWED.to_string()),
@@ -2026,7 +2089,8 @@ pub(crate) async fn probe_sudo_sftp<H: russh::client::Handler>(
                     crate::applog::write_line("root", &format!("SFTP as root: through `{} {}`", tool, form));
                     return Ok((path, tool, Some(form)));
                 }
-                Err(shell) => e = shell,
+                Err(shell) if elevation_error_rank(&shell) >= elevation_error_rank(&e) => e = shell,
+                Err(_) => {}
             }
         }
         if e == SUDO_NEED_PASSWORD || (password.is_some() && e != SUDO_NO_SUDO && e != SUDO_NOT_ALLOWED) {
