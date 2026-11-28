@@ -1225,6 +1225,61 @@ pub(crate) async fn run_as_root(
     }
 }
 
+pub(crate) fn root_shell_exec_args() -> Vec<String> {
+    let inner = r#"if command -v bash >/dev/null 2>&1; then exec bash; elif command -v sh >/dev/null 2>&1; then exec sh; else echo 'no root shell found' && exit 1; fi"#;
+    vec!["sh".to_string(), "-c".to_string(), inner.to_string()]
+}
+
+/// Start an interactive root PTY terminal on `session_id` using `sudo`/`dzdo`
+/// (reusing SFTP root mode's cached credentials where already unlocked) and
+/// wire it to the tab's terminal pump (#72).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_root_terminal(
+    app: &tauri::AppHandle,
+    state: &SshState,
+    session_id: &str,
+    terminal_id: &str,
+    cols: u32,
+    rows: u32,
+    password: Option<String>,
+    session_log: Option<crate::session_log::Request>,
+    on_output: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
+) -> Result<(), String> {
+    let (cols, rows) = (cols.max(1), rows.max(1));
+    let opening = state.fork.terminal_openings.lock().await.begin(terminal_id);
+    let args = root_shell_exec_args();
+    let opened = crate::root_channel(state, session_id, &args, password, Some((cols, rows))).await;
+
+    let mut openings = state.fork.terminal_openings.lock().await;
+    let wanted = openings.finish(terminal_id, opening);
+    let (channel, _, early) = opened?;
+    if !wanted {
+        drop(openings);
+        let _ = channel.close().await;
+        return Ok(());
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<crate::ssh_manager::TerminalCommand>(32);
+    let (resize_tx, resize_rx) = tokio::sync::watch::channel(crate::ssh_manager::PtySize { cols, rows });
+    state.terminal_txs.lock().await.insert(terminal_id.to_string(), tx);
+    crate::secret_policy::note_terminal_server(state, session_id, terminal_id).await;
+    state.resize_txs.lock().await.insert(terminal_id.to_string(), resize_tx);
+    drop(openings);
+
+    let log = crate::start_session_log(app, terminal_id, session_log);
+    tauri::async_runtime::spawn(crate::ssh_manager::run_pty_pump(
+        app.clone(),
+        terminal_id.to_string(),
+        channel,
+        log,
+        rx,
+        resize_rx,
+        on_output,
+        early,
+    ));
+    Ok(())
+}
+
 /// Root over a real SSH connection to a server that runs commands with this
 /// machine's shell (tcsh as the login shell where it's installed), with
 /// stand-ins for sudo and dzdo: `dzdo su -` with a password (#96), what a
@@ -1904,6 +1959,25 @@ exec "$@"
         assert_eq!(lab.attempts(), 3);
     }
 
+    #[tokio::test]
+    async fn root_pty_shell_runs_commands_as_root() {
+        let lab = Lab::new("root-pty", "shell nopasswd first", "none").await;
+        let access = ssh_manager::RootAccess::new("dzdo", None, Some("su -"), None);
+        let args = root_shell_exec_args();
+        let (mut channel, _, mut out) = root_channel_open(&lab.handle, &access, &args, Some((80, 24)), None).await.unwrap();
+        while !String::from_utf8_lossy(&out).contains("\x1b[3J") {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), channel.wait()).await.unwrap() {
+                Some(russh::ChannelMsg::Data { ref data }) => out.extend_from_slice(data),
+                Some(russh::ChannelMsg::Close) | None => break,
+                _ => {}
+            }
+        }
+        channel.data(&b"echo ROOT_UID=$(id -u)\nexit\n"[..]).await.unwrap();
+        channel.eof().await.unwrap();
+        let out = read_all(channel, out).await;
+        assert!(out.contains("ROOT_UID=0"), "unexpected root PTY output: {out:?}");
+    }
+
     /// The password typed once and handed to every call of the tab that was
     /// waiting for it: a mistyped one is tried once, a right one signs in
     /// once (#96).
@@ -2444,6 +2518,8 @@ mod hook_tests {
                 ("ssh_systemctl_action", "service_root_args(", 1),
                 ("ssh_systemctl_action", "root_action_result(", 1),
                 ("ssh_kill_process", "root_action_result(", 1),
+                ("open_root_terminal", "root_ssh::open_root_terminal(", 1),
+                ("", "open_root_terminal,", 1),
             ],
         );
         assert_hooks(

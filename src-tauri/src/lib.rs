@@ -85,6 +85,7 @@ mod vault_schema;
 mod sync_merge;
 mod profile_create;
 mod clipboard_read;
+mod open_here;
 #[cfg(test)]
 mod fork_hooks;
 #[cfg(target_os = "android")]
@@ -19572,6 +19573,12 @@ async fn open_terminal(app: tauri::AppHandle, state: tauri::State<'_, SshState>,
     Ok(())
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn open_root_terminal(app: tauri::AppHandle, state: tauri::State<'_, SshState>, session_id: String, terminal_id: String, cols: u32, rows: u32, password: Option<String>, session_log: Option<session_log::Request>, on_output: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>) -> Result<(), String> {
+    root_ssh::open_root_terminal(&app, &state, &session_id, &terminal_id, cols, rows, password, session_log, on_output).await
+}
+
 /// Starts a terminal's session log (session_log.rs) as the page asked: nothing
 /// for `None` or mode "off". `&H` and `&P` are the server's host and port in
 /// the profile. Whether the file opened, or why not, goes to the page as
@@ -26835,6 +26842,7 @@ pub fn run() {
         // values are tokio AbortHandles so the user can stop tailing on demand.
         .manage(docker::DockerStreams::new())
         .manage(local_term::LocalTerms::default())
+        .manage(open_here::PendingFolders::default())
         // Monitoring state is its own root-level Tauri-managed value, separate
         // from SshState — monitors and interactive sessions own different SSH
         // handles per node and don't share lifecycle.
@@ -26871,6 +26879,10 @@ pub fn run() {
             // The keep-alive service, while a connection is open.
             #[cfg(target_os = "android")]
             android_bridge::watch_connections(app.handle().clone());
+            if !open_here::setup(app.handle()) {
+                app.handle().exit(0);
+                return Ok(());
+            }
             #[cfg(windows)]
             open_main_window(app);
             Ok(())
@@ -26935,7 +26947,7 @@ pub fn run() {
             telnet_connect, telnet_open_terminal, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
             start_tunnel, stop_tunnel, list_tunnels, restart_session_tunnels, persist_session_tunnels,
             list_tunnel_rules, remove_tunnel_rule, rename_tunnel_rule,
-            open_terminal, session_log_default_folder, local_shell, write_terminal_data, type_saved_password, terminal_drawn, resize_terminal, close_terminal,
+            open_terminal, open_root_terminal, open_here::take_open_folders, session_log_default_folder, local_shell, write_terminal_data, type_saved_password, terminal_drawn, resize_terminal, close_terminal,
             keep_session::keep_session_tab, keep_session::keep_session_open, keep_session::keep_session_state, keep_session::keep_session_list, keep_session::keep_session_end,
             local_term::list_local_shells, local_term::local_shell_set_default, local_term::local_shell_pick_custom, local_term::local_shell_clear_custom,
             local_term::local_terminal_open, local_term::local_terminal_write, local_term::local_windows_build, local_term::local_terminal_resize, local_term::local_terminal_close,

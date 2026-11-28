@@ -16,7 +16,7 @@ import { TerminalSquare } from "lucide-react";
 import { IS_ANDROID, IS_MOBILE } from "../../util/platform";
 import { writeTerminal } from "../../util/terminalWrite";
 
-/** A server tab is asked for a terminal in a folder: `{ sessionId, path }`. */
+/** A server tab is asked for a terminal in a folder: `{ sessionId, path, root }`. */
 export const TERMINAL_HERE = "submarine-terminal-here";
 /** Home is asked for a terminal in a folder on this computer: `{ path }`. */
 export const HOME_HERE = "submarine-home-terminal-here";
@@ -39,6 +39,40 @@ export const cdLine = (path: string): string | null => {
 // let go once MAX_WAITING more are waiting.
 const cdOnReady = new Map<string, string>();
 const MAX_WAITING = 32;
+
+// Terminal ids opened from SFTP in root mode (#72), so TerminalView starts
+// them through `open_root_terminal` (reusing the tab's sudo/dzdo route).
+const rootHereIds = new Set<string>();
+const pendingHome: string[] = [];
+const homeListeners = new Set<(path: string) => void>();
+
+/** A terminal opened from SFTP root mode (`open_root_terminal`, #72). */
+export const markRootHere = (terminalId: string) => {
+  if (rootHereIds.size >= MAX_WAITING * 2) {
+    rootHereIds.delete(rootHereIds.values().next().value!);
+  }
+  rootHereIds.add(terminalId);
+};
+
+/** Whether `terminalId` should open as a root terminal (#72). */
+export const isRootHere = (terminalId: string) => rootHereIds.has(terminalId);
+
+/** Drop root-terminal tracking when a terminal closes/unmounts. */
+export const forgetRootHere = (terminalId: string) => {
+  rootHereIds.delete(terminalId);
+};
+
+/** Request a Home terminal in `path`, queuing if HomePane is not mounted yet. */
+export const requestHomeHere = (path: string) => {
+  if (!path || path.length > MAX_PATH) return;
+  if (homeListeners.size === 0) {
+    if (pendingHome.length >= MAX_WAITING) pendingHome.shift();
+    pendingHome.push(path);
+    window.dispatchEvent(new CustomEvent(HOME_HERE, { detail: {} }));
+  } else {
+    window.dispatchEvent(new CustomEvent(HOME_HERE, { detail: { path } }));
+  }
+};
 
 /** A terminal opened for a folder: its `cd`, typed once its shell is ready.
  *  Exported for the tests. */
@@ -91,17 +125,23 @@ export const opensTerminals = (sessionId: string) => listening.has(sessionId);
 
 /** The SFTP menu's entry, for one folder: in the server pane (`sessionId`),
  *  or the local one (none), where Home terminals run. Not in an FTP tab's
- *  server pane: there's no terminal there. */
-export const TerminalHereItem = ({ path, sessionId, done }: { path: string; sessionId?: string; done: () => void }) => {
+ *  server pane: there's no terminal there. In SFTP root mode (`root`), opens
+ *  as root through sudo/dzdo (#72). */
+export const TerminalHereItem = ({ path, sessionId, root = false, done }: { path: string; sessionId?: string; root?: boolean; done: () => void }) => {
   const remote = sessionId !== undefined;
-  if (IS_MOBILE || (remote ? cdLine(path) === null || !opensTerminals(sessionId) : IS_ANDROID)) return null;
+  if (IS_MOBILE || !path || (remote ? cdLine(path) === null || !opensTerminals(sessionId) : IS_ANDROID)) return null;
   const open = () => {
     done();
-    window.dispatchEvent(new CustomEvent(remote ? TERMINAL_HERE : HOME_HERE, { detail: { sessionId, path } }));
+    if (remote) {
+      window.dispatchEvent(new CustomEvent(TERMINAL_HERE, { detail: { sessionId, path, root } }));
+    } else {
+      requestHomeHere(path);
+    }
   };
   return (
     <button onClick={open} className="w-full flex items-center gap-2 p-1.5 rounded hover:bg-white/10 text-left hover:text-white">
-      <TerminalSquare size={11} className="text-indigo-400" /><span>Open terminal here</span>
+      <TerminalSquare size={11} className="text-indigo-400" />
+      <span>{root ? "Open root terminal here" : "Open terminal here"}</span>
     </button>
   );
 };
@@ -113,12 +153,13 @@ export const TerminalHereListener = ({ sessionId, openTerminal }: { sessionId: s
   opener.current = openTerminal;
   useEffect(() => {
     const here = (e: Event) => {
-      const d = (e as CustomEvent<{ sessionId?: string; path?: string }>).detail;
+      const d = (e as CustomEvent<{ sessionId?: string; path?: string; root?: boolean }>).detail;
       if (d?.sessionId !== sessionId || typeof d.path !== "string") return;
       const line = cdLine(d.path);
       if (!line) return;
       const id = `${sessionId}-term-${Date.now()}`;
       waitToCd(id, line);
+      if (d.root) markRootHere(id);
       opener.current(id);
     };
     window.addEventListener(TERMINAL_HERE, here);
@@ -136,11 +177,24 @@ export const useHomeHere = (open: (cwd: string) => void) => {
   const opener = useRef(open);
   opener.current = open;
   useEffect(() => {
+    const drain = () => {
+      while (pendingHome.length > 0) {
+        const path = pendingHome.shift();
+        if (typeof path === "string" && path.length > 0 && path.length <= MAX_PATH) opener.current(path);
+      }
+    };
     const here = (e: Event) => {
+      drain();
       const path = (e as CustomEvent<{ path?: string }>).detail?.path;
       if (typeof path === "string" && path.length > 0 && path.length <= MAX_PATH) opener.current(path);
     };
+    const listener = (p: string) => opener.current(p);
+    homeListeners.add(listener);
+    drain();
     window.addEventListener(HOME_HERE, here);
-    return () => window.removeEventListener(HOME_HERE, here);
+    return () => {
+      homeListeners.delete(listener);
+      window.removeEventListener(HOME_HERE, here);
+    };
   }, []);
 };

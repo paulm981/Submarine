@@ -65,6 +65,17 @@ pub fn register(dir: &Path, size_kb: u32) -> windows::core::Result<()> {
         key.set_string("HelpLink", HOMEPAGE)?;
     }
     CURRENT_USER.create(folder_key())?.set_string("", dir.display().to_string())?;
+    for (sub, arg) in [
+        (r"Software\Classes\Directory\shell\Submarine", "\"%1\""),
+        (r"Software\Classes\Directory\Background\shell\Submarine", "\"%V\""),
+    ] {
+        let menu = CURRENT_USER.create(sub)?;
+        menu.set_string("", "Open in Submarine")?;
+        menu.set_string("Icon", format!("{},0", exe.display()))?;
+        CURRENT_USER
+            .create(format!(r"{sub}\command"))?
+            .set_string("", format!("\"{}\" {}", exe.display(), arg))?;
+    }
     Ok(())
 }
 
@@ -79,14 +90,24 @@ fn remove_if_empty(path: &str) {
     }
 }
 
-/// Removes the Apps entry. `keep`: an update follows, so the start-with-Windows
-/// value stays. `forget`: also the remembered folder (with the user's data).
+/// Removes the Apps entry and Explorer context menu. `keep`: an update follows,
+/// so the start-with-Windows value stays. `forget`: also the remembered folder
+/// (with the user's data).
 pub fn unregister(keep: bool, forget: bool) -> windows::core::Result<()> {
     match CURRENT_USER.remove_tree(uninstall_key()) {
         Err(e) if e.code() != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => return Err(e),
         _ => {}
     }
     if !keep {
+        for sub in [
+            r"Software\Classes\Directory\shell\Submarine",
+            r"Software\Classes\Directory\Background\shell\Submarine",
+        ] {
+            match CURRENT_USER.remove_tree(sub) {
+                Err(e) if e.code() != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => return Err(e),
+                _ => {}
+            }
+        }
         if let Ok(run) = CURRENT_USER.options().read().write().open(RUN_KEY) {
             let _ = run.remove_value(PRODUCT_NAME);
         }

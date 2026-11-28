@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { claimGpu, gpuChanged, gpuSlotsInUse, MAX_GPU, releaseGpu, type GpuHolder } from "../../src/ui/gpuSlots";
 import { reorderById } from "../../src/ui/tabDrag";
 import { hasVisibleText } from "../../src/ui/terminalActivity";
-import { cdLine } from "../../src/fork/terminal/here";
+import { cdLine, forgetRootHere, isRootHere, markRootHere } from "../../src/fork/terminal/here";
 import { pathLike, resolvePath, wordAt } from "../../src/fork/terminal/fileMenu";
 import { MOST_PER_FRAME, nextTurns, QUICK_FRAME_MS, SLOW_FRAME_MS } from "../../src/fork/terminal/turns";
 import { clearWidths, MAX_WIDTHS, sharedMeasure, widthKey } from "../../src/fork/terminal/widthCache";
@@ -169,6 +169,15 @@ describe("Open terminal here (#72)", () => {
     for (const path of ["relative", "/a\nreboot", "/a\rb", "/a\u001b[31m", "/a\u0085b", "/x!rm", "/a\\b", "/C:/Users", "/" + "x".repeat(5000)]) {
       expect(cdLine(path), path).toBeNull();
     }
+  });
+
+  it("tracks root-mode terminal ids until forgotten", () => {
+    const id = "sess-root-here-1";
+    expect(isRootHere(id)).toBe(false);
+    markRootHere(id);
+    expect(isRootHere(id)).toBe(true);
+    forgetRootHere(id);
+    expect(isRootHere(id)).toBe(false);
   });
 });
 

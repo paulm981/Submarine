@@ -106,7 +106,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[] }[] = [
     // (`forkTerm.…`).
     imports: ["../fork/terminal"],
     uses: [
-      "Fork.TerminalProps", "Fork.broadcastWrite(terminalId", "Fork.fileMenuAt", "Fork.useTerminal", "Fork.rootOpened", "Fork.schemeForServer", "Fork.savedPasswords",
+      "Fork.TerminalProps", "Fork.broadcastWrite(terminalId", "Fork.fileMenuAt", "Fork.useTerminal", "Fork.rootOpened", "Fork.isRootHere", "Fork.schemeForServer", "Fork.savedPasswords",
       "Fork.xtermLook", "Fork.mountTerminal", "Fork.appHotkey", "if (!Fork.mayBeShortcut(ev)) return true", "Fork.pasteClean",
       "Fork.TerminalOverlay", "fork.write", "fork.commands.resize", "fork.commands.close", "fork.resetHighlight",
       "fork.outputChannel", "fork.rootInvoke", "fork.watchForShellReady", "fork.dockEl", "fork.onScreen",
