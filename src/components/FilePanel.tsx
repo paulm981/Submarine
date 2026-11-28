@@ -2515,6 +2515,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             className="w-full flex items-center gap-2 p-1.5 rounded hover:bg-white/10 text-left hover:text-white">
             <Plus size={11} className="text-indigo-300" /><span>New Folder</span>
           </button>
+          <TerminalHereItem path={currentPath} root={isRemote && rootMode} sessionId={isRemote ? sessionId : undefined} done={() => setAreaMenu(null)} />
           {sortedEntries.length > 0 && !allSelected && (
             <button onClick={() => { setAreaMenu(null); selectAllVisible(); }}
               className="w-full flex items-center gap-2 p-1.5 rounded hover:bg-white/10 text-left hover:text-white">
@@ -2546,7 +2547,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
               <Folder size={11} className="text-indigo-400" /><span>{t("Open")}</span>
             </button>
           )}
-          {!multi && contextMenu.entry.isDir && <TerminalHereItem path={contextMenu.entry.path} sessionId={isRemote ? sessionId : undefined} done={() => setContextMenu(null)} />}
+          {!multi && contextMenu.entry.isDir && <TerminalHereItem path={contextMenu.entry.path} root={isRemote && rootMode} sessionId={isRemote ? sessionId : undefined} done={() => setContextMenu(null)} />}
           {!multi && !contextMenu.entry.isDir && !isRemote && !IS_MOBILE && (
             <button onClick={() => { setContextMenu(null); openLocalEntry(contextMenu.entry); }}
               className="w-full flex items-center gap-2 p-1.5 rounded hover:bg-white/10 text-left hover:text-white">

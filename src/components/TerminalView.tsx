@@ -755,6 +755,16 @@ const TerminalView = ({
         onOutput: fork.outputChannel(),
       }, 'Open the container terminal').then(Fork.rootOpened(term, syncSize, () => releaseInput(false)),
         e => failed(e, t('Reconnect into container failed: {error}', { error: e instanceof Error ? e.message : String(e) })));
+    } else if (Fork.isRootHere(terminalId)) {
+      fork.rootInvoke<void>('open_root_terminal', {
+        sessionId,
+        terminalId,
+        cols: term.cols || 80,
+        rows: term.rows || 24,
+        sessionLog: logRequest(),
+        onOutput: fork.outputChannel(),
+      }, 'Open a root shell').then(Fork.rootOpened(term, syncSize, () => releaseInput(false), () => fork.watchForShellReady()),
+        e => failed(e, t('Reconnect failed: {error}', { error: e instanceof Error ? e.message : String(e) })));
     } else {
       // A terminal with a login of its own logs in again first.
       (ownLogin ? connectOwn(term) : Promise.resolve(sessionId))
@@ -1298,6 +1308,18 @@ const TerminalView = ({
           }, 'Open the container terminal').then(Fork.rootOpened(term, syncSize, () => releaseInput(false)), e => {
             releaseInput(false);
             term.writeln(`\x1b[31m${t('Failed to attach to container: {error}', { error: e instanceof Error ? e.message : String(e) })}\x1b[0m`);
+          });
+        } else if (Fork.isRootHere(terminalId)) {
+          fork.rootInvoke<void>('open_root_terminal', {
+            sessionId,
+            terminalId,
+            cols: term.cols || 80,
+            rows: term.rows || 24,
+            sessionLog: logRequest(),
+            onOutput: fork.outputChannel(),
+          }, 'Open a root shell').then(Fork.rootOpened(term, syncSize, () => releaseInput(false), () => fork.watchForShellReady()), e => {
+            releaseInput(false);
+            term.writeln(`\x1b[31m${t('Failed to open terminal: {error}', { error: e instanceof Error ? e.message : String(e) })}\x1b[0m`);
           });
         } else {
           // A terminal with a login of its own logs in first.

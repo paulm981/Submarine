@@ -8,6 +8,7 @@ export * from "./mount";
 export * from "./parts";
 export { broadcastWrite } from "./broadcast";
 export { fileMenuAt } from "./fileMenu";
+export { isRootHere, forgetRootHere } from "./here";
 // Fork modules TerminalView calls directly, through the same import.
 export { appHotkey } from "../../ui/terminalDock";
 export { mayBeShortcut } from "../keys";

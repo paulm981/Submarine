@@ -11,7 +11,7 @@ import { appHotkey } from "../../ui/terminalDock";
 import { setTabStepOrder } from "../keys";
 import { setServerSchemes } from "../../ui/terminalThemes";
 import { OPEN_SERVER } from "../../util/ai";
-import { HOME_HERE } from "../terminal/here";
+import { HOME_HERE, requestHomeHere } from "../terminal/here";
 import { CLOSE_TAB_ASKING } from "../session/split";
 import { logLine } from "../../util/diagnostics";
 import { visibleName } from "../../util/fileName";
@@ -508,7 +508,24 @@ export const useSessionTree = (o: {
     // "Open terminal here" on a local folder (#72): Home, where it opens.
     const home = () => o.setActiveView("home");
     window.addEventListener(HOME_HERE, home);
+    const drainPending = () => {
+      void invoke<string[]>("take_open_folders").then(
+        (dirs) => { for (const d of dirs) requestHomeHere(d); },
+        () => {},
+      );
+    };
+    drainPending();
+    let alive = true;
+    let unlistenFolder: (() => void) | undefined;
+    void listen<string>("submarine-open-folder", () => {
+      drainPending();
+    }).then((fn) => {
+      if (alive) unlistenFolder = fn;
+      else fn();
+    });
     return () => {
+      alive = false;
+      unlistenFolder?.();
       window.removeEventListener(OPEN_SERVER, open);
       window.removeEventListener(HOME_HERE, home);
     };
