@@ -47,6 +47,7 @@ fn node(host: &str, port: u16, jump: Option<NodeAuth>) -> NodeAuth {
         jump: jump.map(Box::new),
         name: None,
         known_hosts: KnownHosts::default(),
+        via_agent: false,
     }
 }
 

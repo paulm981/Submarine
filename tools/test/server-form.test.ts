@@ -35,7 +35,7 @@ const beforeSetProtocol = (newNode: Node, protocol: Protocol): Node | undefined 
   if (protocol === newNode.protocol) return;
   const usual: Record<string, number> = { ssh: 22, rdp: 3389, telnet: 23, vnc: 5900 };
   const port = !newNode.port || Object.values(usual).includes(newNode.port) ? usual[protocol] : newNode.port;
-  const dropsLogin = (protocol !== "ssh" && newNode.authType === "custom_key") || (protocol === "vnc" && newNode.authType === "vault");
+  const dropsLogin = (protocol !== "ssh" && (newNode.authType === "custom_key" || newNode.authType === "agent")) || (protocol === "vnc" && newNode.authType === "vault");
   const authType = dropsLogin ? "custom_pass" : newNode.authType;
   const credentialId = protocol === "vnc" ? "" : newNode.credentialId;
   const weak = (p: string | undefined) => p === "vnc" || p === "telnet";
@@ -72,7 +72,7 @@ describe("switching a server's kind", () => {
   const protocols: (Protocol | undefined)[] = [undefined, "ssh", "rdp", "telnet", "vnc"];
   const nodes: Node[] = [];
   for (const protocol of protocols)
-    for (const authType of ["vault", "custom_pass", "custom_key", undefined])
+    for (const authType of ["vault", "custom_pass", "custom_key", "agent", undefined])
       for (const password of ["", "hunter2", undefined])
         for (const held of [undefined, { from: "RDP", password: "kept", dirty: true }, { from: "SSH", password: "", dirty: false }])
           for (const port of [22, 2222, "" as const, undefined])
@@ -82,7 +82,7 @@ describe("switching a server's kind", () => {
             });
   // And forms without the fields a switch sets, so the order it adds them in counts.
   for (const protocol of protocols)
-    for (const authType of ["vault", "custom_key", undefined])
+    for (const authType of ["vault", "custom_key", "agent", undefined])
       nodes.push({ ...(protocol ? { protocol } : {}), ...(authType ? { authType } : {}), name: "bare" });
 
   it("sets the same fields, with the same values, in the same order", () => {
