@@ -194,6 +194,7 @@ async fn the_key_holds_who_logs_in_where_and_how() {
         key_data: key.map(|k| (k.to_string(), None, None)),
         cache_id: cache_id.into(),
         save_to: None,
+        via_agent: false,
     };
     let base = || hop("alice", Some("pw"), None, "jump1");
     let k = |h: &crate::Hop, via: Via, agent: bool| pool_key(h, Some(via), agent).expect("shared");

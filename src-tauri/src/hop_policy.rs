@@ -260,7 +260,7 @@ pub(crate) fn pool_key(hop: &crate::Hop, via: Option<crate::jump_pool::Via>, use
         &part(key_name),
         &part(config.as_deref()),
         hop.target.original.as_bytes(),
-        &[u8::from(use_agent)],
+        &[u8::from(use_agent || hop.via_agent)],
     ]);
     Some(crate::jump_pool::Key::new(via, queue_key(&hop.target.host, hop.target.port), user.to_string(), hop.cache_id.clone(), cred))
 }

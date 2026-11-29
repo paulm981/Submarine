@@ -107,7 +107,7 @@ export const errText = (e: unknown): string =>
  *  password with weak protection and doesn't check the server's identity,
  *  so a shared login's password would be open to anyone on the path. */
 export const protocolSwitch = (newNode: ServerFormNode, protocol: ServerProtocol) => {
-  const dropsLogin = (protocol !== "ssh" && newNode.authType === "custom_key") || (protocol === "vnc" && newNode.authType === "vault");
+  const dropsLogin = (protocol !== "ssh" && (newNode.authType === "custom_key" || newNode.authType === "agent")) || (protocol === "vnc" && newNode.authType === "vault");
   const authType = dropsLogin ? "custom_pass" : newNode.authType;
   const credentialId = protocol === "vnc" ? "" : newNode.credentialId;
   // An SSH, RDP or FTPS password isn't sent over VNC (weakly protected),
