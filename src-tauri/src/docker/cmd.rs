@@ -57,6 +57,10 @@ mod hook_tests {
             &[
                 ("", "mod cmd;", 1),
                 ("", "pub(crate) use cmd::*;", 1),
+                // Docker as root goes through the fork's root tool, as words,
+                // and only when the daemon refused the user (#317).
+                ("run_docker_smart", "crate::run_as_root(state, session_id, &args, password, timeout)", 1),
+                ("run_docker_smart", "!daemon_refused(&out)", 1),
             ],
         );
     }

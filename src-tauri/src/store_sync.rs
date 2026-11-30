@@ -2166,5 +2166,22 @@ mod hook_tests {
                 ("run", "store_sync::store_status", 1),
             ],
         );
+        // The hosted cloud is off unless it's turned on: every call to it
+        // stops at `ensure_on` while off (#317).
+        let calls: Vec<(&str, &str, usize)> = [
+            "cloud_signup",
+            "cloud_consume_verify_link",
+            "cloud_set_password",
+            "cloud_login",
+            "cloud_request_password_reset",
+            "cloud_reset_password",
+            "cloud_request_login_link",
+            "cloud_login_with_link",
+        ]
+        .into_iter()
+        .map(|f| (f, "state.ensure_on()?;", 1))
+        .chain([("session", "self.ensure_on()?;", 1)])
+        .collect();
+        assert_hooks("cloud.rs", include_str!("cloud.rs"), &calls);
     }
 }
