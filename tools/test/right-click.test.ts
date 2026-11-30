@@ -4,30 +4,17 @@
 // has the mouse (htop, mc, vim with mouse=a), which gets the click from xterm;
 // and elsewhere, or with Shift held (Option on a Mac), the fork's file-path
 // menu on a path or else a paste through the fork's own path (control
-// characters left out, "Paste N lines?").
+// characters left out, "Paste N lines?"). The paste itself is a stand-in
+// here; paste.test.ts runs the real one.
 //
 // The handler lives inside TerminalView, the original project's component,
 // so it is read from the file as it is and run here, with stand-ins for what
 // it reaches: a sync that reorders or drops a step fails here.
 import { describe, expect, it } from "vitest";
-import { transformWithEsbuild } from "vite";
+import { runnable, run } from "./source";
 
 const sources = import.meta.glob<string>("/src/components/TerminalView.tsx", { query: "?raw", import: "default", eager: true });
 const source = sources["/src/components/TerminalView.tsx"] ?? "";
-
-/** The text of `const name = …;` (an arrow function, to its closing `};`
- *  at the same indent), as TerminalView has it. */
-const declaration = (name: string): string => {
-  const start = new RegExp(`^( *)const ${name} = `, "m").exec(source);
-  if (!start) throw new Error(`TerminalView has no ${name}`);
-  const indent = start[1];
-  const from = start.index;
-  const line = source.indexOf("\n", from);
-  // One line, or a block that closes at its own indent.
-  if (source.slice(from, line).trimEnd().endsWith(";")) return source.slice(from, line);
-  const end = source.indexOf(`\n${indent}};`, from);
-  return source.slice(from, end + indent.length + 3);
-};
 
 type World = {
   mac?: boolean;
@@ -46,9 +33,7 @@ type World = {
   pressed?: boolean;
 };
 
-const handlerSource = Promise.all(["programHasMouse", "bypassesProgram", "onContextMenu"].map(declaration))
-  .then((parts) => transformWithEsbuild(parts.join("\n"), "onContextMenu.ts", { loader: "ts" }))
-  .then((out) => `${out.code}\nreturn onContextMenu;`);
+const handlerSource = runnable(source, ["programHasMouse", "bypassesProgram", "onContextMenu"], "onContextMenu", "TerminalView");
 
 /** One right click in `world`: what the app did. */
 const rightClick = async (world: World) => {
@@ -77,8 +62,7 @@ const rightClick = async (world: World) => {
       },
     },
   };
-  const make = new Function(...Object.keys(env), await handlerSource) as (...a: unknown[]) => (ev: unknown) => void;
-  const onContextMenu = make(...Object.values(env));
+  const onContextMenu = run<(ev: unknown) => void>(await handlerSource, env);
   onContextMenu({
     button: 2, clientX: 100, clientY: 100,
     shiftKey: !!world.shift, altKey: !!world.alt, ctrlKey: false, metaKey: false,

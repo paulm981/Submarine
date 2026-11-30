@@ -440,6 +440,22 @@ export const suggestPattern = (command: string): string | null => {
   return null;
 };
 
+/// How long "Allow non-root here" lets the AI run non-root commands
+/// without asking, in minutes (#291). The backend takes 1 to 60.
+export const NON_ROOT_GRANT_MINS = 15;
+
+/// The "Allow non-root … for 15 min" offer on a request's card: what it asks
+/// the backend for (`ai_allow_non_root`), or null where it isn't offered. Not
+/// for a copy, nor where the request, or any of its group's (`many`), runs as
+/// root: root always asks.
+export const nonRootGrant = (
+  p: Pick<AiPending, "id" | "copy" | "group" | "root" | "as_root">,
+  many: Pick<AiPending, "root" | "as_root">[] | null,
+): { id: number; minutes: number } | { group: number; minutes: number } | null => {
+  if (p.copy || (many ?? [p]).some((m) => m.root || m.as_root)) return null;
+  return many && p.group ? { group: p.group.id, minutes: NON_ROOT_GRANT_MINS } : { id: p.id, minutes: NON_ROOT_GRANT_MINS };
+};
+
 /// One-click starter allow-rule packs for folders and servers (#291).
 /// Every rule passes `check_runner(..., None)` cleanly.
 export const AI_STARTER_PACKS: { id: string; label: string; patterns: string[] }[] = [

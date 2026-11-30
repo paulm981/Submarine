@@ -16,6 +16,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { batches, corpus } from "../screenshots/corpus.mjs";
+import { compiled, declaration, property, run } from "./source";
 
 type Call = { cmd: string; ids: string[]; bytes: number };
 const calls: Call[] = [];
@@ -87,6 +88,121 @@ describe("a typed key's way to the backend", () => {
     }
     expect(calls.length).toBe(41);
     expect(calls.every((c) => c.cmd === "write_terminals_data" && c.ids.length === 36 && c.bytes === 1)).toBe(true);
+  });
+});
+
+// ── The terminal's own part of a key's way, and of output's ────────────────
+// TerminalView's handleData (the original project's, inside its mount
+// effect), the fork's write (src/fork/terminal/hooks.ts, inside its hook)
+// and the fork's write of output into xterm (mount.ts) can't be imported:
+// they are read from their files and run with stand-ins (source.ts), the
+// real writeTerminal behind them (#315).
+
+const files = import.meta.glob<string>(
+  ["/src/components/TerminalView.tsx", "/src/fork/terminal/hooks.ts", "/src/fork/terminal/mount.ts"],
+  { query: "?raw", import: "default", eager: true },
+);
+const VIEW = files["/src/components/TerminalView.tsx"] ?? "";
+const HOOKS = files["/src/fork/terminal/hooks.ts"] ?? "";
+const MOUNT = files["/src/fork/terminal/mount.ts"] ?? "";
+
+/** A terminal's handleData, with the fork's write behind it: what it hands
+ *  Broadcast, and the history it keeps. */
+const typing = async (terminalId: string, local = false) => {
+  const { LOCAL_COMMANDS } = await import("../../src/fork/terminal/rules");
+  const { invoke } = await import("@tauri-apps/api/core");
+  const write = run<(bytes: number[]) => void>(await compiled(declaration(HOOKS, "write", "hooks.ts"), "write"),
+    { local, invoke, LOCAL_COMMANDS, writeTerminal, terminalId });
+  const broadcast: number[][] = [];
+  const kept: string[] = [];
+  const env = {
+    disabledRef: { current: false },
+    staleModesRef: { current: false },
+    markUsed: () => {},
+    showPasswordButton: () => {},
+    pasteRequestRef: { current: null },
+    writeTerminal,
+    commandBufRef: { current: "" },
+    commandBufPastedRef: { current: false },
+    pastingRef: { current: false },
+    modifiersRef: { current: { ctrl: "off", alt: "off", shift: "off" } },
+    consumeArmedModifiers: () => {},
+    fork: { write },
+    broadcastInput: (bytes: number[]) => { broadcast.push(bytes); },
+    local,
+    recentOutputRef: { current: "" },
+    invoke: (cmd: string) => { kept.push(cmd); return Promise.resolve(); },
+    serverId: 1,
+    serverName: "web1",
+    terminalId,
+  };
+  const code = ["TERMINAL_REPLY", "isUnderscoreKey", "looksLikePasswordPrompt", "handleData"].map((n) => declaration(VIEW, n, "TerminalView")).join("\n");
+  const handleData = run<(data: string) => void>(await compiled(code, "handleData"), env);
+  return { handleData, broadcast, kept };
+};
+
+describe("a typed key's way through the terminal", () => {
+  it("leaves the terminal at once: one call, in the same turn, behind no timer", async () => {
+    const t = await typing("speed-t1");
+    t.handleData("k");
+    expect(calls).toEqual([{ cmd: "write_terminal_data", ids: ["speed-t1"], bytes: 1 }]);
+    expect(t.broadcast).toEqual([key("k")]);
+    expect(vi.getTimerCount()).toBe(0);
+    const home = await typing("speed-t2", true);
+    calls.length = 0;
+    home.handleData("k");
+    expect(calls).toEqual([{ cmd: "local_terminal_write", ids: ["speed-t2"], bytes: 1 }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // About 2 µs a key today, its history kept too.
+  it("takes under 0.05 ms a key in the terminal's own handling", async () => {
+    vi.useRealTimers();
+    const t = await typing("speed-t3");
+    let best = Infinity;
+    for (let i = 0; i < 5; i++) {
+      const t0 = performance.now();
+      let n = 0;
+      // Stopped early once it's far over: a slow key fails, not times out.
+      for (; n < 1000 && performance.now() - t0 < 500; n++) t.handleData(n % 50 === 49 ? "\r" : "k");
+      best = Math.min(best, (performance.now() - t0) / n);
+    }
+    // Its lines went to command history, as typed lines do.
+    expect(t.kept.length).toBeGreaterThan(0);
+    expect(best).toBeLessThan(0.05);
+  });
+});
+
+describe("output's way into xterm", () => {
+  /** mount.ts's write, with what it hands xterm. */
+  const writer = async (highlighting: boolean) => {
+    const given: unknown[] = [];
+    const drawn: number[] = [];
+    const highlighted = new Uint8Array([1, 2, 3]);
+    const env = {
+      highlighter: { active: highlighting, push: () => highlighted },
+      term: { write: (data: unknown, done: () => void) => { given.push(data); done(); } },
+      processed: (n: number) => { drawn.push(n); },
+    };
+    const write = run<(piece: Uint8Array) => void>(await compiled(property(MOUNT, "write", "mount.ts"), "write"), env);
+    return { write, given, drawn, highlighted };
+  };
+
+  it("hands xterm each piece as it came, not a copy, and counts it drawn", async () => {
+    const w = await writer(false);
+    const piece = new Uint8Array(4096);
+    w.write(piece);
+    expect(w.given).toHaveLength(1);
+    expect(w.given[0]).toBe(piece);
+    expect(w.drawn).toEqual([4096]);
+  });
+
+  it("hands xterm the highlighter's text when highlighting is on, and counts what came", async () => {
+    const w = await writer(true);
+    w.write(new Uint8Array(10));
+    expect(w.given).toEqual([w.highlighted]);
+    expect(w.given[0]).toBe(w.highlighted);
+    expect(w.drawn).toEqual([10]);
   });
 });
 

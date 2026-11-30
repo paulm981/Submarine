@@ -23,10 +23,13 @@
 // src/fork/server-form; NodeGrid, through src/fork/grid; ProfilePanel, through
 // src/fork/profile) also lists them under `uses`, as written there:
 // each must still be in the file's code, so a merge that drops one fails too.
+// A hook counts only in code: not in a comment, nor in a string. Each is
+// counted, once unless `times` says how many (the import's line included):
+// a merge that drops one of a hook's four calls fails as well (#315).
 
 import { describe, expect, it } from "vitest";
 
-const HOOKS: { file: string; imports: string[]; uses?: string[] }[] = [
+const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<string, number> }[] = [
   {
     file: "src/DesktopApp.tsx",
     // Everything of the fork's in the main window comes through src/fork/desktop.
@@ -42,7 +45,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[] }[] = [
       // The original project's shortcuts table (#374): the early return for plain
       // typing, and Next tab and Previous tab in the fork's order.
       "if (!Fork.mayBeShortcut(e)) return", "Fork.tabStepList(orderedSessionsRef.current",
-    ],
+    ], times: { "Fork.tabDivider": 2, "Fork.DesktopSessionTree": 2, "Fork.TerminalTurn": 2 },
   },
   {
     file: "src/components/AddNodePanel.tsx",
@@ -55,11 +58,11 @@ const HOOKS: { file: string; imports: string[]; uses?: string[] }[] = [
       "Fork.MoreFields", "Fork.ImportDone", "Fork.ChooseImportFile", "Fork.HostBadges", "Fork.HostDetails", "Fork.ImportSkipped",
       "Fork.ImportDoneButton", "forkImport.setSkipped", "forkImport.setDone", "forkImport.done", "forkImport.skipped",
       "jumpRowRef",
-    ],
+    ], times: { "Fork.rowKey": 5, "forkImport.setSkipped": 5, "forkImport.setDone": 2, "forkImport.done": 4, "jumpRowRef": 2 },
   },
   { file: "src/components/DockerTab.tsx", imports: ["../ui/rootInvoke", "../util/infoFont"] },
   { file: "src/components/Feedback.tsx", imports: ["../fork/feedback"], uses: ["if (feedbackOnGithub"] },
-  { file: "src/components/FilePanel.tsx", imports: ["../util/fileName", "../fork/terminal/here"], uses: ["TerminalHereItem"] },
+  { file: "src/components/FilePanel.tsx", imports: ["../util/fileName", "../fork/terminal/here"], uses: ["TerminalHereItem"], times: { "TerminalHereItem": 3 } },
   { file: "src/components/HeldReview.tsx", imports: ["../util/ai"] },
   { file: "src/components/InfoPanel.tsx", imports: ["../ui/rootInvoke", "../util/infoFont"] },
   {
@@ -71,14 +74,14 @@ const HOOKS: { file: string; imports: string[]; uses?: string[] }[] = [
     uses: [
       "Fork.useFolderTree", "Fork.useCardMenu", "Fork.OsAvatar", "Fork.jumpHostNote", "Fork.deleteFolderMessage",
       "Fork.FolderPath", "Fork.CardMenu", "tree.serverCount", "cardMenu.open", "cardMenu.close",
-    ],
+    ], times: { "Fork.OsAvatar": 2, "cardMenu.open": 2 },
   },
   {
     file: "src/components/ProfilePanel.tsx",
     // Everything of the fork's in the Profile panel comes through src/fork/profile:
     // `Fork.…`, and what its hook gives (`ownStore.…`).
     imports: ["../fork/profile"],
-    uses: ["Fork.StoreStats", "Fork.useStoreSync", "Fork.StoreSection", "ownStore.read", "ownStore.store", "ownStore.cloudOn"],
+    uses: ["Fork.StoreStats", "Fork.useStoreSync", "Fork.StoreSection", "ownStore.read", "ownStore.store", "ownStore.cloudOn"], times: { "ownStore.store": 3, "ownStore.cloudOn": 2 },
   },
   { file: "src/components/ProfileSelectPage.tsx", imports: ["./StoreSync"] },
   {
@@ -93,7 +96,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[] }[] = [
       "Fork.SplitBesideItems", "Fork.AiBesideItems", "Fork.KeptSessions", "Fork.TermMoveItems", "Fork.ShareWithAiMenu",
       "Fork.JumpGoneChoices", "jumpGone.refused", "jumpGone.clear", "Fork.closeTabAsking", "split.splitWithNew",
       "split.splitWith", "split.removeFromSplit", "onShellReadyFor", "Fork.TerminalTurn", "Fork.TerminalHereListener",
-    ],
+    ], times: { "Fork.JumpGoneChoices": 2, "split.splitWithNew": 2, "onShellReadyFor": 2, "Fork.TerminalTurn": 2 },
   },
   { file: "src/components/SettingsPanel.tsx", imports: ["./settings"] },
   // The fork's keys beside the shortcuts table (#374): refused there, and named under it.
@@ -112,14 +115,14 @@ const HOOKS: { file: string; imports: string[]; uses?: string[] }[] = [
       "fork.outputChannel", "fork.rootInvoke", "fork.watchForShellReady", "fork.dockEl", "fork.onScreen",
       "forkTerm.startGpu", "forkTerm.openLocal", "forkTerm.output", "forkTerm.write", "forkTerm.applyLook",
       "forkTerm.register", "forkTerm.unmount", "forkTerm.dispose", "forkTerm.undock",
-    ],
+    ], times: { "Fork.rootOpened": 4, "Fork.isRootHere": 2, "Fork.TerminalOverlay": 2, "fork.write": 2, "fork.commands.resize": 3, "fork.commands.close": 2, "fork.outputChannel": 8, "fork.rootInvoke": 4, "fork.watchForShellReady": 4, "fork.onScreen": 2 },
   },
   // Report this reply goes to the fork's GitHub, with the fork's words.
   { file: "src/components/ai/ChatPanel.tsx", imports: ["../../fork/feedback"], uses: ["...REPORT_REPLY_CONFIRM"] },
-  { file: "src/components/CmdsPanel.tsx", imports: ["../fork/secretCmdReview"], uses: ["secretReviewOf"] },
+  { file: "src/components/CmdsPanel.tsx", imports: ["../fork/secretCmdReview"], uses: ["secretReviewOf"], times: { "secretReviewOf": 2 } },
   { file: "src/main.tsx", imports: ["./util/diagnostics", "./util/nativeMenus", "./util/plainTyping", "./fork/dialogFocus.css"] },
-  { file: "src/ui/confirm.tsx", imports: ["../util/fileName", "../fork/secretCmdReview"], uses: ["isConfirmOkLocked", "disabled={confirmLocked"] },
-  { file: "src/util/pasteText.ts", imports: ["../fork/secretCmdReview"], uses: ["secretConfirmExtras", "markSecretCommandReviewed"] },
+  { file: "src/ui/confirm.tsx", imports: ["../util/fileName", "../fork/secretCmdReview"], uses: ["isConfirmOkLocked", "disabled={confirmLocked"], times: { "isConfirmOkLocked": 2 } },
+  { file: "src/util/pasteText.ts", imports: ["../fork/secretCmdReview"], uses: ["secretConfirmExtras", "markSecretCommandReviewed"], times: { "secretConfirmExtras": 2, "markSecretCommandReviewed": 2 } },
 ];
 
 // Every source file's text, by its path from the repository root ("/src/…"):
@@ -128,16 +131,19 @@ const SOURCES = import.meta.glob<string>("/src/**/*.{ts,tsx}", { query: "?raw", 
 // Style files a hook imports (src/fork/dialogFocus.css): found by name, not read.
 const STYLES = new Set(Object.keys(import.meta.glob("/src/**/*.css")));
 
-/** `src` without its comments: block ones, and those on a line of their own
- *  or after the code (" // …"). A string is kept as it is, so a comment's
- *  marks inside one ("db/*.sql", "https://…") don't start a comment. A
- *  quoted string ends at its line's end, so an apostrophe in JSX text
- *  (`Don't`) holds at most the rest of that line; a template literal runs
- *  to its closing backtick, with the code in its `${…}` read as code. */
-const codeOf = (src: string): string => {
+/** `src` without its comments: block ones, and line ones, on a line of
+ *  their own or after the code (`x(); //Fork.gone()` too). A `//` right after
+ *  a `\` (the end of a regular expression, `/^\.\//`) or a `:` (an
+ *  `https://` in JSX text) starts none. A string is kept as it is, so a
+ *  comment's marks inside one ("db/*.sql", "https://…") don't start a
+ *  comment. A quoted string ends at its line's end, so an apostrophe in JSX
+ *  text (`Don't`) holds at most the rest of that line; a template literal
+ *  runs to its closing backtick, with the code in its `${…}` read as code.
+ *  With `text` false, the strings' and template literals' text is left out
+ *  too (their quotes and `${…}` stay): a hook in a string isn't code. */
+const codeOf = (src: string, text = true): string => {
   let out = "";
   let i = 0;
-  let lineHasCode = false;
   // For each template literal whose `${…}` is open: the brace depth at its `${`.
   const open: number[] = [];
   let depth = 0;
@@ -145,10 +151,10 @@ const codeOf = (src: string): string => {
   const template = () => {
     while (i < src.length) {
       const c = src[i];
-      if (c === "\\") { out += src.slice(i, i + 2); i += 2; continue; }
+      if (c === "\\") { if (text) out += src.slice(i, i + 2); i += 2; continue; }
       if (c === "`") { out += c; i++; return; }
       if (c === "$" && src[i + 1] === "{") { out += "${"; i += 2; open.push(depth); depth++; return; }
-      out += c;
+      if (text) out += c;
       i++;
     }
   };
@@ -160,18 +166,16 @@ const codeOf = (src: string): string => {
       i = end < 0 ? src.length : end + 2;
       continue;
     }
-    if (c === "/" && next === "/" && (!lineHasCode || (/\s/.test(src[i - 1] ?? "") && src[i + 2] === " "))) {
+    if (c === "/" && next === "/" && src[i - 1] !== "\\" && src[i - 1] !== ":") {
       const end = src.indexOf("\n", i);
       i = end < 0 ? src.length : end;
       continue;
     }
-    if (c === "\n") lineHasCode = false;
-    else if (!/\s/.test(c)) lineHasCode = true;
     if (c === '"' || c === "'") {
       let j = i + 1;
       while (j < src.length && src[j] !== c && src[j] !== "\n") j += src[j] === "\\" ? 2 : 1;
       if (src[j] === c) j++;
-      out += src.slice(i, j);
+      out += text ? src.slice(i, j) : c + c;
       i = j;
       continue;
     }
@@ -198,9 +202,24 @@ const codeOf = (src: string): string => {
 const importsOf = (src: string): Set<string> =>
   new Set([...codeOf(src).matchAll(/\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g)].map((m) => m[1]));
 
-/** `name` is in the code (not only in a comment), as a whole word. */
-const uses = (src: string, name: string): boolean =>
-  new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(codeOf(src));
+/** How many times `name` is in the code (not in a comment or a string), as
+ *  whole words: `Fork.write` isn't in `Fork.writeAll`, `xFork.write` nor
+ *  `a.Fork.write`. */
+const timesIn = (src: string, name: string): number => {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Not after a letter, nor after a member's dot (`a.Fork`); a spread's is fine.
+  const pattern = `${/^\w/.test(name) ? "(?<![\\w$])(?<![\\w$)\\]]\\.)" : ""}${escaped}${/\w$/.test(name) ? "\\b" : ""}`;
+  return codeOf(src, false).match(new RegExp(pattern, "g"))?.length ?? 0;
+};
+
+/** The hooks of `used` that `src` doesn't have `times` times (once, unless
+ *  `times` says more), each with how many it has. */
+const missing = (src: string, used: string[], times: Record<string, number> = {}): string[] =>
+  used.flatMap((u) => {
+    const want = times[u] ?? 1;
+    const found = timesIn(src, u);
+    return found === want ? [] : [`${u}: ${found} of ${want}`];
+  });
 
 /** `spec` imported from `file`, as the file it names: "/src/…", or null. */
 const resolve = (file: string, spec: string): string | null => {
@@ -215,14 +234,15 @@ const resolve = (file: string, spec: string): string | null => {
 };
 
 describe("the fork's hooks in the original project's files", () => {
-  for (const { file, imports, uses: used = [] } of HOOKS) {
+  for (const { file, imports, uses: used = [], times } of HOOKS) {
     it(file, () => {
       const src = SOURCES[`/${file}`];
       expect(src, `${file} is gone: move its hooks to where its code went, and update this table`).toBeTypeOf("string");
       const found = importsOf(src);
       expect(imports.filter((i) => !found.has(i)), `fork imports ${file} no longer has`).toEqual([]);
       expect(imports.filter((i) => resolve(file, i) === null), `fork modules ${file} imports that are gone`).toEqual([]);
-      expect(used.filter((u) => !uses(src, u)), `fork hooks ${file} no longer has`).toEqual([]);
+      expect(Object.keys(times ?? {}).filter((u) => !used.includes(u)), `counts in ${file}'s times for hooks not under uses`).toEqual([]);
+      expect(missing(src, used, times), `fork hooks ${file} no longer has as many times as this table says`).toEqual([]);
     });
   }
 });
@@ -257,5 +277,37 @@ describe("codeOf, the comment stripper", () => {
     const code = codeOf(src);
     expect(code).not.toContain("Fork.gone");
     expect(code).toContain("Fork.kept();");
+  });
+});
+
+describe("the hook check itself (#315)", () => {
+  it("doesn't count a hook in a line comment right after code, with or without spaces", () => {
+    for (const src of ["x(); //Fork.pasteClean(term)\n", "x();//Fork.pasteClean(term)\n", "x(); // Fork.pasteClean(term)\n"]) {
+      expect(codeOf(src), src).not.toContain("Fork.pasteClean");
+      expect(timesIn(src, "Fork.pasteClean"), src).toBe(0);
+    }
+  });
+  it("doesn't count a hook in a string or a template literal's text, but does in its ${…}", () => {
+    expect(timesIn('const s = "Fork.pasteClean(term, text)";\n', "Fork.pasteClean")).toBe(0);
+    expect(timesIn("const s = 'Fork.pasteClean';\n", "Fork.pasteClean")).toBe(0);
+    expect(timesIn("const s = `Fork.pasteClean ${Fork.pasteClean(t)}`;\n", "Fork.pasteClean")).toBe(1);
+    // An import's path is a string, and still read as one.
+    expect(importsOf('import * as Fork from "../fork/terminal"; // "../gone"\n')).toEqual(new Set(["../fork/terminal"]));
+  });
+  it("still reads the code after a regular expression's escaped slash and after a URL in JSX text", () => {
+    const src = "if (!/^https?:\\/\\//i.test(u)) Fork.kept(1);\n<a>https://example.com</a>{Fork.kept(2)}\n";
+    expect(timesIn(src, "Fork.kept")).toBe(2);
+  });
+  it("counts whole words: a spread or a JSX tag counts, a longer name or a member doesn't", () => {
+    const src = "...Fork.write(a); <Fork.write /> Fork.writeAll(); xFork.write(); a.Fork.write();\n";
+    expect(timesIn(src, "Fork.write")).toBe(2);
+  });
+  it("names a hook that has fewer calls than the table says, and one that has more", () => {
+    const four = "Fork.rootOpened(a);\nFork.rootOpened(b);\nFork.rootOpened(c);\nFork.rootOpened(d);\n";
+    const three = four.replace("Fork.rootOpened(c);\n", "");
+    expect(missing(four, ["Fork.rootOpened"], { "Fork.rootOpened": 4 })).toEqual([]);
+    expect(missing(three, ["Fork.rootOpened"], { "Fork.rootOpened": 4 })).toEqual(["Fork.rootOpened: 3 of 4"]);
+    expect(missing(four, ["Fork.rootOpened"])).toEqual(["Fork.rootOpened: 4 of 1"]);
+    expect(missing("// Fork.gone()\n", ["Fork.gone"])).toEqual(["Fork.gone: 0 of 1"]);
   });
 });
