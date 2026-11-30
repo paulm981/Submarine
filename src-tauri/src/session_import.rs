@@ -757,6 +757,18 @@ pub(crate) fn read_filezilla_sites() -> Result<Vec<ImportedHost>, String> {
 mod filezilla_tests {
     use crate::parse_client_import;
 
+    /// A site list past FILEZILLA_MAX is refused before it's parsed, however
+    /// little of it is sites (#314). (Not one at the limit too: parsing 16
+    /// MiB slows the tests that run beside it.)
+    #[test]
+    fn a_site_list_past_its_limit_is_refused() {
+        let one = "<FileZilla3><Servers><Server><Host>h.test</Host><Protocol>1</Protocol><Name>H</Name></Server></Servers></FileZilla3>";
+        let padded = |len: usize| format!("{one}{}", " ".repeat(len - one.len()));
+        assert_eq!(super::parse_filezilla_sites(&padded(4096)).map(|h| h.len()).ok(), Some(1));
+        let past = super::parse_filezilla_sites(&padded(super::FILEZILLA_MAX + 1)).err();
+        assert_eq!(past.as_deref(), Some("The site list is too big to read"));
+    }
+
     /// FileZilla's site list: the kinds it has, passwords as FileZilla keeps
     /// them, folders in the names, what is left out.
     #[test]

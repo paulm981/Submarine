@@ -465,5 +465,17 @@ mod tests {
             let want = usize::from(i != 0 && i != parts.len() - 1);
             assert_eq!(part.matches(RESTART).count(), want, "in `{F}`, each restart of the exchange should reset `password_asked` just before it (part {i})");
         }
+        // The user's round acts on kbi_round's `forget` at once: a second
+        // password question drops what would be saved (#314).
+        let body = body.replace("\r\n", "\n");
+        let after: Vec<&str> = body
+            .split_once("let (offer, forget) = secret_policy::kbi_round(lone_password, &mut password_asked);\n")
+            .map(|(_, rest)| rest.lines().take(4).map(str::trim).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            after,
+            ["let password_question = save_to.is_some() && offer;", "if forget {", "to_save = None;", "}"],
+            "in `{F}`, kbi_round's `forget` should drop `to_save` right after the round is counted"
+        );
     }
 }

@@ -400,22 +400,28 @@ pub async fn pick_client_import_file() -> Result<Option<String>, String> {
         else {
             return Ok(None);
         };
-        // A plain file, read no further than the cap: a pipe or a device
-        // reports no useful size, and opening a pipe waits for a writer.
-        use std::io::Read;
-        if !std::fs::metadata(&path).map_err(|e| format!("[FILE] IMPORT_OPEN_FAILED: {}", e))?.is_file() {
-            return Err("That isn't a file.".into());
-        }
-        let file = std::fs::File::open(&path).map_err(|e| format!("[FILE] IMPORT_OPEN_FAILED: {}", e))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_EXPORT_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("[FILE] IMPORT_READ_FAILED: {}", e))?;
-        if bytes.len() as u64 > MAX_EXPORT_BYTES {
-            return Err("That file is too big to be a session export.".into());
-        }
-        Ok(Some(decode_export(&bytes)))
+        read_export(&path).map(Some)
     }
+}
+
+/// A session export's text, from the file the user picked: a plain file,
+/// read no further than the cap. A pipe or a device reports no useful size,
+/// and opening a pipe waits for a writer.
+#[cfg(not(target_os = "android"))]
+fn read_export(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    if !std::fs::metadata(path).map_err(|e| format!("[FILE] IMPORT_OPEN_FAILED: {}", e))?.is_file() {
+        return Err("That isn't a file.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("[FILE] IMPORT_OPEN_FAILED: {}", e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_EXPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("[FILE] IMPORT_READ_FAILED: {}", e))?;
+    if bytes.len() as u64 > MAX_EXPORT_BYTES {
+        return Err("That file is too big to be a session export.".into());
+    }
+    Ok(decode_export(&bytes))
 }
 
 /// regedit writes `.reg` exports as UTF-16 with a byte-order mark; MobaXterm
@@ -461,6 +467,25 @@ mod tests {
         assert_eq!(decode_export(b"\xEF\xBB\xBF[Bookmarks]"), "[Bookmarks]");
         // MobaXterm in the Windows code page: é is 0xE9, € is 0x80.
         assert_eq!(decode_export(b"caf\xE9 \x80"), "café €");
+    }
+
+    /// A picked export past MAX_EXPORT_BYTES is refused; a folder isn't read
+    /// at all (#314). A sparse file: nothing is written. (Not one at the
+    /// limit too: reading 16 MiB more slows the tests that run beside it.)
+    #[test]
+    fn a_picked_export_is_refused_past_its_limit() {
+        let dir = std::env::temp_dir().join(format!("sub-export-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.mxtsessions");
+        std::fs::write(&small, "[Bookmarks]\r\n").unwrap();
+        assert_eq!(read_export(&small).unwrap(), "[Bookmarks]\r\n");
+        let over = dir.join("over.mxtsessions");
+        std::fs::File::create(&over).unwrap().set_len(MAX_EXPORT_BYTES + 1).unwrap();
+        assert!(read_export(&over).unwrap_err().contains("too big"));
+        assert_eq!(read_export(&dir).unwrap_err(), "That isn't a file.");
+        assert!(read_export(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn vault() -> Connection {

@@ -1134,3 +1134,23 @@ fn starter_rule_batch_and_server_folder() {
     assert_eq!(policy_for(&conn, Some(1)).folder, Some((11, "Web".into())));
     assert_eq!(policy_for(&conn, Some(1)).allow, rules(&["uptime", "df -h", "free -m"]));
 }
+
+/// A list holds at most MAX_RULES rules, one at a time or in a batch; the
+/// other lists aren't affected (#314).
+#[test]
+fn a_rule_list_holds_at_most_its_limit() {
+    let conn = vault();
+    conn.execute("DELETE FROM ai_rules", []).unwrap();
+    for i in 0..MAX_RULES {
+        add_rule(&conn, "server", 1, "allow", &format!("echo r{i}")).unwrap();
+    }
+    let full = add_rule(&conn, "server", 1, "allow", "echo one-more").unwrap_err();
+    assert!(full.contains(&format!("up to {MAX_RULES}")), "{full}");
+    assert!(add_rules(&conn, "server", 1, "allow", &["echo batch".to_string()]).is_err());
+    // One already there is no new rule, so it isn't refused for that.
+    assert_eq!(add_rules(&conn, "server", 1, "allow", &["echo r0".to_string()]).unwrap(), Vec::<String>::new());
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM ai_rules WHERE scope = 'server' AND scope_id = 1 AND kind = 'allow'"), MAX_RULES);
+    add_rule(&conn, "server", 1, "ask", "reboot").unwrap();
+    add_rule(&conn, "server", 2, "allow", "uptime").unwrap();
+}
