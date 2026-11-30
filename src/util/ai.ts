@@ -472,6 +472,6 @@ export const AI_STARTER_PACKS: { id: string; label: string; patterns: string[] }
   {
     id: "network",
     label: "Network",
-    patterns: ["ss -tlnp", "ip addr", "ip route", "ping -c 1 *"],
+    patterns: ["ss -tlnp", "ip addr", "ip route"],
   },
 ];

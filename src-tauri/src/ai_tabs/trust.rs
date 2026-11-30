@@ -135,6 +135,14 @@ pub(crate) fn is_simple_on(command: &str, windows: bool) -> bool {
 /// space and no `..`. Only a simple command
 /// (is_simple) matches, and a rule with `*` anywhere but at its end matches
 /// nothing.
+///
+/// A rule whose written part only reads (`journalctl -n *`, `systemctl
+/// status *`, `cat *`) matches only a command that still only reads
+/// (read_only::only_reads): its `*` can't add a change, another host or a
+/// file that holds secrets, such as `--vacuum-size`, `-H user@host` or
+/// `~/.ssh/id_rsa` (#320). A rule for anything else (`git *`, `make *`) and
+/// one with no `*` match as written. Not on a Windows server, where the
+/// read-only check doesn't apply.
 pub(crate) fn allow_matches(rule: &str, command: &str) -> bool {
     allow_matches_on(rule, command, false)
 }
@@ -156,6 +164,12 @@ pub(crate) fn allow_matches_on(rule: &str, command: &str, windows: bool) -> bool
     if !wild {
         return cmd == body;
     }
+    star_matches(body, cmd) && (windows || !super::read_only::only_reads(body.trim()) || super::read_only::only_reads(cmd))
+}
+
+/// Whether `cmd` is `body` and what a rule's `*` after it may stand for
+/// (allow_matches_on).
+fn star_matches(body: &str, cmd: &str) -> bool {
     match body.strip_suffix(' ') {
         // A word boundary: `ls *` is `ls` and `ls -la`, never `lsof`.
         Some(prefix) => {

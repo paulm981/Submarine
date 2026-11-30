@@ -35,6 +35,45 @@ fn a_space_before_the_star_is_a_word_boundary() {
     assert!(!allow_matches("systemctl status *", "systemctl"));
 }
 
+/// A rule whose written part only reads can't be stretched by its `*`
+/// into a change, another host or a secret (#320): the starter packs'
+/// `journalctl -n *` and `systemctl status *` once let the AI delete logs.
+#[test]
+fn a_rule_that_only_reads_stays_reading() {
+    for (rule, still) in [
+        ("journalctl -n *", "journalctl -n 50 -u nginx"),
+        ("journalctl *", "journalctl -u sshd --since today"),
+        ("systemctl status *", "systemctl status nginx"),
+        ("cat *", "cat /var/log/syslog"),
+        ("cat /var/log/*", "cat /var/log/syslog"),
+        ("ls *", "ls -la /srv"),
+    ] {
+        assert!(allow_matches(rule, still), "{rule} should still allow {still}");
+    }
+    for (rule, stretched) in [
+        ("journalctl -n *", "journalctl -n 1 --vacuum-size=1K"),
+        ("journalctl -n *", "journalctl -n 1 --rotate"),
+        ("journalctl -n *", "journalctl -n 1 --flush"),
+        ("journalctl *", "journalctl --vacuum-time=1s"),
+        ("systemctl status *", "systemctl status -H root@db1 nginx"),
+        ("cat *", "cat /home/me/.ssh/id_ed25519"),
+        ("cat *", "cat /srv/app/.env"),
+        ("ls *", "ls /dev/../root/.ssh"),
+    ] {
+        assert!(!allow_matches(rule, stretched), "{rule} shouldn't allow {stretched}");
+        let p = Policy { level: 2, allow: rules(&[rule]), ask: vec![], windows: false, force_ask: None, os: None, folder: None };
+        assert_eq!(decide(&p, false, stretched), Decision::Ask { rule: None }, "{stretched}");
+    }
+    // A rule for a command that doesn't only read matches as written, and so
+    // does one with no `*`.
+    assert!(allow_matches("git *", "git push origin main"));
+    assert!(allow_matches("make *", "make install"));
+    assert!(allow_matches("ping -c 1 *", "ping -c 1 example.com"));
+    assert!(allow_matches("journalctl --vacuum-size=1G", "journalctl --vacuum-size=1G"));
+    // Nor on a Windows server, where the read-only check doesn't apply.
+    assert!(allow_matches_on("cat *", "cat C:\\Users\\me\\.ssh\\id_rsa", true));
+}
+
 #[test]
 fn a_star_without_a_space_is_the_rest_of_that_word() {
     assert!(allow_matches("ls*", "lsof"));
