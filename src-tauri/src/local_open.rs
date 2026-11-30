@@ -521,3 +521,29 @@ mod tests {
         assert!(!runs_on_open_ext("txt", Some(";;")));
     }
 }
+
+// Every call from the original project's code into this file (fork_hooks.rs):
+// a sync that drops one fails here (#317).
+#[cfg(test)]
+mod hook_tests {
+    use crate::fork_hooks::assert_hooks;
+
+    #[test]
+    fn the_hooks_are_in_place() {
+        assert_hooks(
+            "lib.rs",
+            include_str!("lib.rs"),
+            &[
+                ("", "mod local_open;", 1),
+                // What comes from a server is marked as from the internet.
+                ("sftp_download_file", "local_open::mark_from_internet(", 1),
+                ("download_dir_file", "local_open::mark_from_internet(", 1),
+                ("sftp_prepare_drag", "local_open::mark_from_internet(", 1),
+                // Live Edit marks its copy and opens it in an editor, never runs it.
+                ("sftp_open_remote_file", "local_open::mark_from_internet(", 2),
+                ("sftp_open_remote_file", "local_open::open_for_editing(", 2),
+                ("local_open_file", "local_open::runs_when_opened(&safe)", 1),
+            ],
+        );
+    }
+}

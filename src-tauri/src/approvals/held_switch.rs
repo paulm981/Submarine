@@ -219,7 +219,15 @@ mod hook_tests {
                 ("", "    mod fork;", 1),
             ],
         );
-        assert_hooks("lib.rs", include_str!("../lib.rs"), &[("run", "approvals::keep_server_ssh", 1)]);
+        assert_hooks(
+            "lib.rs",
+            include_str!("../lib.rs"),
+            &[
+                ("run", "approvals::keep_server_ssh", 1),
+                // A held run-on-connect is asked about again (#317).
+                ("allow_held", "approvals::check_seen_run_on_connect(conn, &uuid, allowing_commands, run_on_connect.as_deref(), run_on_connect_every)?", 1),
+            ],
+        );
         // The sync merge's batch, out of lib.rs into a fork file (#163).
         assert_hooks(
             "sync_merge.rs",

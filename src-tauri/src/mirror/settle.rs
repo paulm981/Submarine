@@ -78,6 +78,17 @@ mod hook_tests {
                 ("", "pub(crate) use settle::*;", 1),
                 ("start", "patterns_in_bounds(&spec)?;", 1),
                 ("dry_run", "patterns_in_bounds(&spec)?;", 1),
+                // A push looks at what's there without following a link, and
+                // writes a new file it made itself (#317).
+                ("sftp_upload_file", "sftp.symlink_metadata(remote).await.ok().filter(is_plain_file)", 1),
+                ("sftp_upload_file", "map(pushed_mode)", 1),
+                ("shell_sync_put", "map(pushed_mode)", 1),
+                ("shell_sync_scan", "!is_plain_file(a)", 1),
+                ("sftp_stream_file", "OpenFlags::EXCLUDE", 1),
+                // A pull leaves out a login folder and marks what it brings.
+                ("sftp_download_file", "login_folders.may_hold_server_file(local)", 1),
+                ("sftp_download_file", "crate::local_open::mark_from_internet(local)", 1),
+                ("run_mirror", "Arc::new(crate::LoginFolders::new())", 1),
             ],
         );
     }
