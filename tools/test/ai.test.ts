@@ -336,9 +336,9 @@ const readOnlyRs = (() => {
 })();
 
 describe("the starter packs allow only commands that read (A2)", () => {
-  // read_only.rs asks for these, as they reach out (a hostname can carry
-  // data out), though they write nothing. The Network pack allows one.
-  const REACHES_OUT = new Set(["ping"]);
+  // A pack's `*` can't add more than reading either: the backend's matcher
+  // holds a rule that only reads to commands that only read (#320, trust.rs's
+  // a_rule_that_only_reads_stays_reading).
 
   it("reads read_only.rs's lists", () => {
     for (const p of ["uptime", "df", "free", "ps", "cat"]) expect(readOnlyRs.plain.has(p), p).toBe(true);
@@ -367,7 +367,7 @@ describe("the starter packs allow only commands that read (A2)", () => {
     for (const pack of AI_STARTER_PACKS) {
       for (const p of pack.patterns) {
         const words = p.replace(/ \*$/, "").split(" ");
-        if (!REACHES_OUT.has(words[0]) && !readOnlyRs.reads(words)) writes.push(`${pack.label}: ${p}`);
+        if (!readOnlyRs.reads(words)) writes.push(`${pack.label}: ${p}`);
       }
     }
     expect(writes).toEqual([]);
