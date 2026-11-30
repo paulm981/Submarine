@@ -370,6 +370,11 @@ fn devices_ask_however_they_re_spelled() {
 #[test]
 fn too_much_asks() {
     asks(&[&format!("cat {}", "a".repeat(MAX_LEN))]);
+    // The limit is exact: MAX_LEN bytes run, one more asks.
+    let at_limit = format!("cat {}", "a".repeat(MAX_LEN - "cat ".len()));
+    assert_eq!(at_limit.len(), MAX_LEN);
+    runs(&[&at_limit]);
+    asks(&[&format!("{at_limit}a")]);
     runs(&[&vec!["cat x"; MAX_STAGES].join(" | ")]);
     asks(&[&vec!["cat x"; MAX_STAGES + 1].join(" | ")]);
 }
@@ -547,4 +552,23 @@ fn git_that_a_repository_can_make_run_a_program_asks() {
         "git describe --dir",
         "git rev-parse HEAD && git status",
     ]);
+}
+
+/// Options that only look like the ones skipped before a subcommand: git's
+/// `-c` sets config (`core.fsmonitor` runs a program) even before a
+/// subcommand that would run, sed's `-i` writes the file even with `-n`,
+/// and compose's `--env-file` reads a file of the AI's choosing (#314).
+#[test]
+fn look_alike_options_ask_even_before_a_command_that_would_run() {
+    asks(&[
+        "git -c core.fsmonitor=id rev-parse HEAD",
+        "git -c x=y branch --list",
+        "git --config-env=a=b describe",
+        "git -c x=y describe --tags",
+    ]);
+    runs(&["git -C /srv/app rev-parse HEAD", "git -C /srv/app branch --list"]);
+    asks(&["sed -n -i 1p /etc/hosts", "sed -n --in-place 1p x", "sed -i -n 1,5p x", "sed -n -i.bak 1p x"]);
+    runs(&["sed -n 1p /etc/hosts", "sed -n -E 1,5p x"]);
+    asks(&["docker compose --env-file /srv/app/vars ps", "docker compose --env-file=/srv/app/vars ps", "docker-compose --env-file vars logs"]);
+    runs(&["docker compose -f /srv/app/compose.yml ps", "docker compose --profile web ps"]);
 }

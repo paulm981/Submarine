@@ -462,6 +462,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file at `path` of `len` bytes, `text` first and the rest a hole: a
+    /// sparse file, so its size is what's looked at, not written.
+    fn sparse(path: &std::path::Path, text: &str, len: u64) {
+        std::fs::write(path, text).unwrap();
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(len).unwrap();
+    }
+
+    /// A known_hosts file past known_hosts.rs's limit (MAX_FILE_BYTES, 64
+    /// MiB) is skipped, not read: its lines don't count (#314).
+    #[tokio::test]
+    async fn a_known_hosts_file_past_its_limit_is_skipped() {
+        let dir = std::env::temp_dir().join(format!("submarine-kh-big-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let k = key();
+        let text = format!("big.example.com {}\n", line(k.public_key()));
+        let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        // The same line in a small file counts.
+        sparse(&dir.join("small"), &text, 4096);
+        let small = crate::known_hosts::for_host(Some(vec![file("small")]), "big.example.com", 22).await.expect("read");
+        assert_eq!(small.listed_keys().len(), 1);
+        sparse(&dir.join("over"), &text, 64 * 1024 * 1024 + 1);
+        assert!(crate::known_hosts::for_host(Some(vec![file("over")]), "big.example.com", 22).await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An ssh config file past ssh_config.rs's limit (MAX_CONFIG_BYTES, 1
+    /// MiB) isn't read; one at it is (#314).
+    #[test]
+    fn an_ssh_config_file_past_its_limit_is_not_read() {
+        use crate::ssh_config::{Env, RealEnv};
+        let dir = std::env::temp_dir().join(format!("submarine-config-big-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = RealEnv { home: dir.to_string_lossy().into_owned() };
+        let text = "Host big\n  HostName big.example.com\n";
+        sparse(&dir.join("at"), text, 1024 * 1024);
+        assert!(env.read(&dir.join("at")).is_some_and(|t| t.starts_with(text)));
+        sparse(&dir.join("over"), text, 1024 * 1024 + 1);
+        assert_eq!(env.read(&dir.join("over")), None);
+        assert_eq!(env.read(&dir), None, "a folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Every hook into this file from the original project's code is where it
     // belongs (fork_hooks.rs): a merge that drops one fails here, while the
     // rule's own tests above would still pass.

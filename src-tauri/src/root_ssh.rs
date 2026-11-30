@@ -1551,9 +1551,7 @@ exec "$@"
         assert_eq!((found.tool, found.shell, found.no_tickets), ("dzdo", Some("su -"), true));
         let (code, out) = root_run(&lab.handle, &found, &cmd, 30, None).await.unwrap();
         assert_eq!((code, out.trim()), (0, "ran as root"));
-        if let Ok((_, tool, shell)) = probe_sudo_sftp(&lab.handle, None).await {
-            assert_eq!((tool, shell), ("dzdo", Some("su -")));
-        }
+        assert_sftp_root(&lab, None, ("dzdo", Some("su -"))).await;
         assert_eq!(lab.called("sudo"), 0, "sudo was asked");
         assert_eq!(lab.attempts(), 0);
     }
@@ -1573,9 +1571,7 @@ exec "$@"
         let state = SshState::new();
         let a = typed_root_access(&state, "tab", &lab.handle, &cmd, pw("s3cret pass")).await.unwrap();
         assert_eq!((a.tool, a.shell), ("dzdo", Some("su -")));
-        if let Ok((_, tool, shell)) = probe_sudo_sftp(&lab.handle, Some(&pw("s3cret pass"))).await {
-            assert_eq!((tool, shell), ("dzdo", Some("su -")));
-        }
+        assert_sftp_root(&lab, Some(&pw("s3cret pass")), ("dzdo", Some("su -"))).await;
         assert_eq!(lab.called("sudo"), 0, "sudo got the password");
     }
 
@@ -1672,9 +1668,7 @@ exec "$@"
         assert_eq!((found.tool, found.shell), ("dzdo", Some("su -")));
         let (code, out) = root_run(&lab.handle, &found, &cmd, 30, None).await.unwrap();
         assert_eq!((code, out.trim()), (0, "ran as root"));
-        if let Ok((_, tool, shell)) = probe_sudo_sftp(&lab.handle, None).await {
-            assert_eq!((tool, shell), ("dzdo", Some("su -")));
-        }
+        assert_sftp_root(&lab, None, ("dzdo", Some("su -"))).await;
         assert_eq!(lab.called("sudo"), 0);
         assert_eq!(lab.attempts(), 0);
     }
@@ -1690,9 +1684,7 @@ exec "$@"
         assert_eq!((found.tool, found.shell), ("dzdo", Some("su -")));
         let (code, out) = root_run(&lab.handle, &found, &cmd, 30, None).await.unwrap();
         assert_eq!((code, out.trim()), (0, "ran as root"));
-        if let Ok((_, tool, shell)) = probe_sudo_sftp(&lab.handle, None).await {
-            assert_eq!((tool, shell), ("dzdo", Some("su -")));
-        }
+        assert_sftp_root(&lab, None, ("dzdo", Some("su -"))).await;
         assert_eq!(lab.called("sudo"), 0);
         assert_eq!(lab.attempts(), 0);
     }
@@ -1889,19 +1881,39 @@ exec "$@"
     #[tokio::test]
     async fn sftp_root_mode_finds_dzdo_su_with_a_password() {
         let lab = Lab::new("sftp", "shell", "none").await;
-        // This machine may have no sftp-server: then that's the answer.
+        assert_sftp_root(&lab, Some(&pw("s3cret pass")), ("dzdo", Some("su -"))).await;
+    }
+
+    /// SFTP root mode on `lab` goes through `want` (the tool and its root
+    /// shell). This machine may have no sftp-server: then that's the answer
+    /// (#314: the answer is checked either way, never skipped).
+    async fn assert_sftp_root(lab: &Lab, password: Option<&zeroize::Zeroizing<String>>, want: (&str, Option<&str>)) {
         let have_server = std::process::Command::new("sh")
             .arg("-c")
             .arg(SFTP_SERVER_FIND)
             .output()
             .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("PATH:"));
-        let got = probe_sudo_sftp(&lab.handle, Some(&pw("s3cret pass"))).await;
+        let got = probe_sudo_sftp(&lab.handle, password).await;
         if have_server {
-            let (_, tool, shell) = got.unwrap();
-            assert_eq!((tool, shell), ("dzdo", Some("su -")));
+            let (_, tool, shell) = got.unwrap_or_else(|e| panic!("SFTP as root: {e}"));
+            assert_eq!((tool, shell), want);
         } else {
-            assert_eq!(got, Err(SUDO_NO_SFTP_SERVER.to_string()));
+            assert_eq!(got.err(), Some(SUDO_NO_SFTP_SERVER.to_string()));
         }
+    }
+
+    /// A tool's `su -` that gives a shell, but not root (an `id -u` of
+    /// 1000): never taken for root, for a command or for SFTP (#310, #314).
+    #[tokio::test]
+    async fn a_root_shell_that_isnt_root_is_refused() {
+        let lab = Lab::new("su-not-root", "shell nopasswd", "none").await;
+        lab.set("root/id", "#!/bin/sh\necho 1000\n");
+        assert_eq!(find_root_shell(&lab.handle, "dzdo", false).await, Err(SUDO_NOT_ALLOWED.to_string()));
+        let found = find_root_without_password(&lab.handle, &words("echo ran as root"), true).await;
+        assert!(found.as_ref().is_err_and(|(e, _)| e != SUDO_NEED_PASSWORD), "{:?}", found.map(|a| (a.tool, a.shell)));
+        let sftp = probe_sudo_sftp(&lab.handle, None).await;
+        assert!(sftp.is_err(), "{sftp:?}");
+        assert_eq!(lab.attempts(), 0);
     }
 
     /// Files as root with the password, through `dzdo su -` and through

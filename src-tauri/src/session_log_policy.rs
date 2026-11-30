@@ -361,6 +361,28 @@ mod tests {
         assert_eq!(LIMIT, 1024 * 1024 * 1024);
     }
 
+    /// A log appended to counts what its file already holds (#314): opened
+    /// 10 bytes short of its limit, 10 more fit and the next byte stops it.
+    #[test]
+    fn an_appended_log_counts_what_the_file_already_holds() {
+        let dir = temp_dir("append-limit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.log");
+        LIMITS.lock().unwrap().push((path.clone(), 100));
+        std::fs::write(&path, [b'o'; 90]).unwrap();
+        let mut log = open(OpenOptions::new().create(true).append(true), &path).unwrap();
+        log.write_all(b"0123456789").unwrap();
+        let err = log.write_all(b"x").unwrap_err();
+        assert_eq!(err.to_string(), STOPPED);
+        drop(log);
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(written, [[b'o'; 90].as_slice(), b"0123456789", STOPPED_NOTE.as_bytes()].concat());
+        // Opened again, it's already past its limit: nothing more goes in.
+        let mut again = open(OpenOptions::new().create(true).append(true), &path).unwrap();
+        assert!(again.write_all(b"y").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn names_stay_in_the_log_folder() {
         let folder = Path::new("/home/u/logs");
@@ -383,7 +405,7 @@ mod tests {
 
     #[test]
     fn windows_device_names_are_refused_there() {
-        for name in ["CON", "nul", "NUL.log", "Aux.txt", "COM1", "lpt9.log", "COM0", "COM¹", "NUL .log", "CONOUT$"] {
+        for name in ["CON", "nul", "NUL.log", "Aux.txt", "COM1", "lpt9.log", "COM0", "COM¹", "NUL .log", "CONOUT$", "CONIN$", "conin$.log", "ConOut$.txt"] {
             assert!(is_device_name(name), "{name}");
         }
         for name in ["CONSOLE", "nul_", "COM10", "COM", "LPTX.log", "web 1 2026.log", "_NUL.log"] {

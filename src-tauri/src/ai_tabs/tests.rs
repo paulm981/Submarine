@@ -315,7 +315,11 @@ async fn requests_are_limited() {
         waiting.push(tokio::spawn(async move { s2.run_command("local-1", "xyz", "uptime", None, false, c).await }));
     }
     wait_for("the requests", || s.snapshot().pending.len() == MAX_WAITING).await;
-    let r = s.run_command("local-1", "xyz", "uptime", None, false, cancel.clone()).await;
+    // Refused at once: if the limit let it through it would wait for an
+    // answer that never comes, so the test fails rather than hangs (#314).
+    let r = tokio::time::timeout(Duration::from_secs(10), s.run_command("local-1", "xyz", "uptime", None, false, cancel.clone()))
+        .await
+        .expect("the request over the limit is refused, not left waiting");
     assert!(r.is_error && r.text.contains("already waiting"), "{}", r.text);
     // Bad arguments never reach you.
     for (cmd, t) in [("", None), ("x\0y", None), ("uptime", Some(0)), ("uptime", Some(MAX_TIMEOUT + 1))] {
@@ -2299,4 +2303,70 @@ async fn batch_allow_all_read_only_only_approves_read_only_requests() {
     assert_eq!(s.snapshot().pending[0].id, p_wr.id);
     s.decide(p_wr.id, false).unwrap();
     assert!(h_wr.await.unwrap().is_error);
+}
+
+/// An AiState that runs every command (its output "ok"), at level 1 on a
+/// saved server, with one AI tab sharing it.
+fn state_that_runs() -> AiState {
+    let exec: Executor = Arc::new(|_, _, _, _| Box::pin(async { Ok(exec::Exec { output: b"ok\n".to_vec(), exit_status: Some(0), ..exec::Exec::default() }) }));
+    let s = AiState::with(exec, no_root(), Box::new(|| {}), None, Arc::new(|_| trust::Policy { os: Some("debian".into()), ..Default::default() }), Box::new(|| {}));
+    s.turn_on().unwrap();
+    s.start_tab("local-1", "Claude").unwrap();
+    s.share_as("local-1", "sess-1", "xyz", Some("deploy".into()), Some(1)).unwrap();
+    s
+}
+
+/// "Allow non-root for N min" ends when its time is up: the next non-root
+/// command asks again, and the tab no longer shows minutes left (#314).
+#[tokio::test]
+async fn temporary_non_root_ends_when_its_time_is_up() {
+    let s = state_that_runs();
+    let (h1, p1) = ask_for(&s, "systemctl restart nginx").await;
+    s.allow_non_root(p1.id, 15).unwrap();
+    assert!(!h1.await.unwrap().is_error);
+    assert!(s.snapshot().tabs[0].servers[0].allow_non_root_mins.is_some());
+    // Its time runs out.
+    let past = Instant::now().checked_sub(Duration::from_secs(1)).expect("a moment ago");
+    s.lock().tabs[0].servers[0].allow_non_root_until = Some(past);
+    assert!(s.snapshot().tabs[0].servers[0].allow_non_root_mins.is_none());
+    let (h2, p2) = ask_for(&s, "touch /tmp/x").await;
+    assert_eq!(p2.command, "touch /tmp/x");
+    s.decide(p2.id, false).unwrap();
+    assert!(h2.await.unwrap().is_error);
+}
+
+/// The grant's minutes are kept to 1..=60, whatever the page sends (#314).
+#[tokio::test]
+async fn temporary_non_root_lasts_one_to_sixty_minutes() {
+    for (asked, kept) in [(0, 1), (1, 1), (15, 15), (60, 60), (61, 60), (10_000, 60), (u64::MAX, 60)] {
+        let s = state_that_runs();
+        let (h, p) = ask_for(&s, "systemctl restart nginx").await;
+        s.allow_non_root(p.id, asked).unwrap();
+        assert!(!h.await.unwrap().is_error);
+        assert_eq!(s.snapshot().tabs[0].servers[0].allow_non_root_mins, Some(kept), "asked for {asked} min");
+    }
+}
+
+/// "Allow all read-only" checks each card again under the lock: one that
+/// asks for root or that an always-ask rule caught is never allowed by it,
+/// even if it were marked read-only (#314).
+#[tokio::test]
+async fn allow_all_read_only_skips_root_and_always_ask_cards() {
+    type Spoil = fn(&mut PendingView);
+    let spoilers: [(&str, Spoil); 4] = [
+        ("root", |v| v.root = true),
+        ("as root", |v| v.as_root = true),
+        ("always-ask rule", |v| v.ask_rule = Some("uptime".into())),
+        ("not read-only", |v| v.is_read_only = false),
+    ];
+    for (what, spoil) in spoilers {
+        let s = state_that_runs();
+        let (h, p) = ask_for(&s, "uptime").await;
+        assert!(p.is_read_only && !p.root && p.ask_rule.is_none(), "a plain read-only card to start from");
+        spoil(&mut s.lock().pending.iter_mut().find(|q| q.view.id == p.id).unwrap().view);
+        assert_eq!(s.allow_all_read_only(vec![p.id]).unwrap(), 0, "{what}");
+        assert_eq!(s.snapshot().pending.len(), 1, "{what}: still waiting");
+        s.decide(p.id, false).unwrap();
+        assert!(h.await.unwrap().is_error, "{what}");
+    }
 }
