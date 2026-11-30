@@ -1,7 +1,7 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Bot, Check, ChevronDown, ChevronRight, Clock, Loader2, ShieldAlert, Square, X, Zap } from "lucide-react";
-import { AiDone, AiPending, AiRunning, AiServerAsk, AiServerCandidate, AiSnapshot, cardsOf, openServerTab, pickFrom, serverTarget, copyCard, followLimit, followSoFar, passwordAsk, runnerWarning, suggestPattern, STEERED_BY_OUTPUT } from "../util/ai";
+import { AiDone, AiPending, AiRunning, AiServerAsk, AiServerCandidate, AiSnapshot, cardsOf, openServerTab, pickFrom, serverTarget, copyCard, followLimit, followSoFar, passwordAsk, runnerWarning, suggestPattern, STEERED_BY_OUTPUT, nonRootGrant } from "../util/ai";
 import { formatBytes } from "../fork/bulk/plan";
 import { HIDDEN_CONTROLS } from "../util/fileName";
 import { WILDCARD_WARNING } from "./AiTrust";
@@ -287,7 +287,7 @@ export const PendingCard = ({ p, members, level, decide, act, onGoToServer }: {
   const { down, accept } = useSettledClicks(ref);
   const loginIsRoot = p.user === "root";
   const many = members && members.length > 1 ? members : null;
-  const anyRoot = many ? many.some((m) => m.root || m.as_root) : (p.root || p.as_root);
+  const grant = nonRootGrant(p, many);
   // "Try one first" on a command for several servers: its first server
   // alone, the rest left waiting. Not for a copy, nor where a root password
   // would be typed on the card.
@@ -546,9 +546,9 @@ export const PendingCard = ({ p, members, level, decide, act, onGoToServer }: {
             </div>
           </div>
         )}
-        {!p.copy && !anyRoot && (
+        {grant && (
           <NoFocusButton
-            onPick={() => act("ai_allow_non_root", many && p.group ? { group: p.group.id, minutes: 15 } : { id: p.id, minutes: 15 })}
+            onPick={() => act("ai_allow_non_root", grant)}
             onDown={down}
             accept={accept}
             title={(many

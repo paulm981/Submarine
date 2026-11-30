@@ -2,7 +2,7 @@
 // then npm --prefix tools/test test (type check, then vitest).
 
 import { describe, expect, it } from "vitest";
-import { AI_LEVELS, AI_STARTER_PACKS, aiMarker, cardsOf, heldMay, loosestShare, copyCard, followLimit, followSoFar, levelTitle, passwordAsk, pickFrom, runnerWarning, serverTarget, sharedWith, suggestPattern, trustTargetFor, waitingFor, type AiCopy, type AiPending, type AiServer, type AiServerAsk, type AiServerCandidate, type AiSnapshot } from "../../src/util/ai";
+import { AI_LEVELS, AI_STARTER_PACKS, NON_ROOT_GRANT_MINS, aiMarker, cardsOf, heldMay, loosestShare, copyCard, followLimit, followSoFar, levelTitle, nonRootGrant, passwordAsk, pickFrom, runnerWarning, serverTarget, sharedWith, suggestPattern, trustTargetFor, waitingFor, type AiCopy, type AiPending, type AiServer, type AiServerAsk, type AiServerCandidate, type AiSnapshot } from "../../src/util/ai";
 
 const pending = (id: number, group: { id: number; size: number } | null = null): AiPending => ({
   id, tab_id: "t", tab_label: "AI", session_id: `s${id}`, server: `srv${id}`, user: null, command: "uptime",
@@ -282,5 +282,133 @@ describe("approval fatigue helpers (#291)", () => {
     const all = { level: 1, allow_all: true };
     expect(loosestShare([ro, nr])).toEqual(nr);
     expect(loosestShare([nr, all])).toEqual(all);
+  });
+});
+
+// What the backend's own lists say (read_only.rs, trust.rs), read as text:
+// the page's packs and warnings must agree with them.
+const RUST = import.meta.glob<string>(["/src-tauri/src/ai_tabs/read_only.rs", "/src-tauri/src/ai_tabs/trust.rs"], { query: "?raw", import: "default", eager: true });
+const READ_ONLY_RS = RUST["/src-tauri/src/ai_tabs/read_only.rs"] ?? "";
+const TRUST_RS = RUST["/src-tauri/src/ai_tabs/trust.rs"] ?? "";
+/** The quoted words in `text`. */
+const quoted = (text: string) => [...text.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+/** The words of `static|const NAME: &[&str] = &[…]` in `text`, after `from`. */
+const listOf = (text: string, name: string, from = 0): string[] => {
+  const m = new RegExp(`(?:static|const) ${name}: &\\[&str\\] =\\s*&\\[([^\\]]*)\\]`).exec(text.slice(from));
+  if (!m) throw new Error(`no list ${name}`);
+  return quoted(m[1]);
+};
+const after = (text: string, marker: string) => {
+  const i = text.indexOf(marker);
+  if (i < 0) throw new Error(`no ${marker}`);
+  return i;
+};
+
+/** Whether read_only.rs lets `words` run at "Run commands that only read":
+ *  its list of programs that never write, and for those that sometimes do,
+ *  the words that keep them reading. */
+const readOnlyRs = (() => {
+  const arms = READ_ONLY_RS.slice(after(READ_ONLY_RS, "fn stage_reads("));
+  const plain = new Set(quoted(arms.slice(arms.indexOf("match program.text.as_str() {"), arms.indexOf("=> true,"))));
+  const systemctl = listOf(READ_ONLY_RS, "SYSTEMCTL_SHOWS");
+  const journalChanges = listOf(READ_ONLY_RS, "JOURNALCTL_CHANGES");
+  const ipAt = after(READ_ONLY_RS, "fn ip_shows(");
+  const ipObjects = listOf(READ_ONLY_RS, "OBJECTS", ipAt);
+  const ipShows = listOf(READ_ONLY_RS, "SHOWS", ipAt);
+  const dockerShows = listOf(READ_ONLY_RS, "SHOWS", after(READ_ONLY_RS, "fn docker_shows("));
+  const composeShows = listOf(READ_ONLY_RS, "SHOWS", after(READ_ONLY_RS, "fn compose_shows("));
+  return {
+    plain,
+    reads: (words: string[]): boolean => {
+      const [program, first, second] = words;
+      if (plain.has(program)) return true;
+      switch (program) {
+        case "systemctl": return systemctl.includes(first);
+        case "journalctl": return !words.some((w) => journalChanges.some((c) => w.startsWith(c)));
+        case "ss": return !words.slice(1).some((w) => /^-[^-]*[KD]/.test(w) || w === "--kill" || w === "--diag");
+        case "ip": return ipObjects.includes(first) && (second === undefined || ipShows.includes(second));
+        case "docker": return dockerShows.includes(first) || (first === "compose" && composeShows.includes(second));
+        case "docker-compose": return composeShows.includes(first);
+        default: return false;
+      }
+    },
+  };
+})();
+
+describe("the starter packs allow only commands that read (A2)", () => {
+  // read_only.rs asks for these, as they reach out (a hostname can carry
+  // data out), though they write nothing. The Network pack allows one.
+  const REACHES_OUT = new Set(["ping"]);
+
+  it("reads read_only.rs's lists", () => {
+    for (const p of ["uptime", "df", "free", "ps", "cat"]) expect(readOnlyRs.plain.has(p), p).toBe(true);
+    for (const p of ["tee", "rm", "awk", "env", "xargs", "curl", "docker", "systemctl"]) expect(readOnlyRs.plain.has(p), p).toBe(false);
+    expect(readOnlyRs.reads(["systemctl", "status"])).toBe(true);
+    expect(readOnlyRs.reads(["systemctl", "restart"])).toBe(false);
+    expect(readOnlyRs.reads(["journalctl", "--vacuum-size=1M"])).toBe(false);
+    expect(readOnlyRs.reads(["docker", "rm"])).toBe(false);
+    expect(readOnlyRs.reads(["docker", "compose", "down"])).toBe(false);
+    expect(readOnlyRs.reads(["ip", "link", "set"])).toBe(false);
+    expect(readOnlyRs.reads(["ss", "-K"])).toBe(false);
+  });
+
+  it("each rule is one plain command, its wildcard only at the end after a space", () => {
+    for (const pack of AI_STARTER_PACKS) {
+      for (const p of pack.patterns) {
+        const fixed = p.endsWith(" *") ? p.slice(0, -2) : p;
+        expect(fixed, p).toMatch(/^[a-z][\w.,:/=+-]*( [\w.,:/=+-]+)*$/);
+        expect(runnerWarning(p), p).toBeNull();
+      }
+    }
+  });
+
+  it("each rule's program, and the words it's given, only read", () => {
+    const writes: string[] = [];
+    for (const pack of AI_STARTER_PACKS) {
+      for (const p of pack.patterns) {
+        const words = p.replace(/ \*$/, "").split(" ");
+        if (!REACHES_OUT.has(words[0]) && !readOnlyRs.reads(words)) writes.push(`${pack.label}: ${p}`);
+      }
+    }
+    expect(writes).toEqual([]);
+  });
+});
+
+describe("runnerWarning knows every runner the backend does (A4)", () => {
+  it("warns for `<runner> *` for each of trust.rs's RUNNERS", () => {
+    const runners = listOf(TRUST_RS, "RUNNERS");
+    expect(runners.length).toBeGreaterThan(40);
+    expect(runners.filter((r) => runnerWarning(`${r} *`) === null)).toEqual([]);
+  });
+});
+
+describe("Allow non-root for 15 minutes (A6, A7)", () => {
+  const own = (over: Partial<AiPending> = {}) => ({ ...pending(1, { id: 7, size: 3 }), ...over });
+
+  it("asks the backend for 15 minutes, for the request or its whole group", () => {
+    expect(NON_ROOT_GRANT_MINS).toBe(15);
+    expect(nonRootGrant(own(), null)).toEqual({ id: 1, minutes: 15 });
+    const members = [own(), own({ id: 2 }), own({ id: 3 })];
+    expect(nonRootGrant(own(), members)).toEqual({ group: 7, minutes: 15 });
+  });
+
+  it("isn't offered where anything runs as root, nor on a copy", () => {
+    expect(nonRootGrant(own({ root: true }), null)).toBeNull();
+    expect(nonRootGrant(own({ as_root: true }), null)).toBeNull();
+    expect(nonRootGrant(own(), [own(), own({ id: 2, root: true })])).toBeNull();
+    expect(nonRootGrant(own(), [own({ id: 2, as_root: true }), own()])).toBeNull();
+    expect(nonRootGrant(own({ copy: {} as AiCopy }), null)).toBeNull();
+  });
+
+  it("is the only way AiPanel offers it, and its words say the same time", () => {
+    const panel = import.meta.glob<string>("/src/components/AiPanel.tsx", { query: "?raw", import: "default", eager: true })["/src/components/AiPanel.tsx"] ?? "";
+    expect(panel.match(/ai_allow_non_root/g)).toHaveLength(1);
+    expect(panel).toContain('act("ai_allow_non_root", grant)');
+    expect(panel).toContain("const grant = nonRootGrant(p, many);");
+    expect(panel).toMatch(/\{grant && \(\s*<NoFocusButton\s+onPick=\{\(\) => act\("ai_allow_non_root", grant\)\}/);
+    const offer = panel.slice(panel.indexOf("{grant && ("), panel.indexOf("</NoFocusButton>", panel.indexOf("{grant && (")));
+    const said = [...offer.matchAll(/(\d+) min(?:utes)?\b/g)].map((m) => Number(m[1]));
+    expect(said.length).toBeGreaterThanOrEqual(4);
+    expect(said.filter((n) => n !== NON_ROOT_GRANT_MINS)).toEqual([]);
   });
 });
