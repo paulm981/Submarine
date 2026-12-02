@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Bot, Home, Loader2, PanelRightClose, PanelRightOpen, X } from "lucide-react";
-import { AiTab, aiMarker, cardsOf, openAiTrust, sharedWith, trustTargetFor, useAi, waitingFor } from "../util/ai";
+import { AiTab, aiMarker, cardsOf, openAiTrust, shareAllOf, sharedWith, trustTargetFor, useAi, waitingFor } from "../util/ai";
 import {
   PANE_MIN_WIDTH, aiStarted, aiPaneState, choosePaneAi, closePaneHere, leftView, resetAiPane, setPaneFolded, setPaneHere,
   setPaneWidth, showHomeTab, useAiPane,
@@ -42,6 +42,8 @@ export interface AiPaneView {
   view: string;
   /// The server tab on screen, if one is.
   session: { id: string; name: string; ssh: boolean; connected: boolean; terminalId: string } | null;
+  /// Every connected SSH tab, by its tab name: what Share all open shares (#328).
+  shareable: { id: string; name: string }[];
 }
 
 interface Model {
@@ -307,6 +309,7 @@ export const AiSidePane = ({ v, onHome, onGoToServer }: {
         starting={starting}
         onShare={() => run("ai_share", { tabId: current.id, sessionId: v.session!.id, name: v.session!.name })}
         onUnshare={() => run("ai_unshare", { sessionId: v.session!.id, tabId: current.id })}
+        onShareAll={(tabs) => run("ai_share_many", { tabId: current.id, tabs: tabs.map((t) => ({ sessionId: t.id, name: t.name })) })}
       />
 
       {/* Its requests, as in the AI panel. */}
@@ -336,8 +339,9 @@ export const AiSidePane = ({ v, onHome, onGoToServer }: {
 };
 
 /// Whether this tab is shared with the AI, and Share or Unshare.
-const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare }: {
+const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare, onShareAll }: {
   v: AiPaneView; tab: AiTab; shared: boolean; starting: boolean; onShare: () => void; onUnshare: () => void;
+  onShareAll: (tabs: { id: string; name: string }[]) => void;
 }) => {
   const btn = "shrink-0 h-6 px-2 rounded border text-[10px] font-bold uppercase tracking-wider disabled:opacity-40 disabled:pointer-events-none";
   let text: string;
@@ -346,6 +350,7 @@ const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare }: {
   // change it, whenever it's more than "Ask every time".
   const here = v.session ? tab.servers.find((s) => s.session_id === v.session!.id) : undefined;
   const marker = here ? aiMarker(here) : null;
+  const all = shareAllOf(v.shareable, tab, v.session?.id ?? null);
   if (v.session && !v.session.ssh) {
     text = "Remote Desktop, VNC, telnet and FTP tabs can't be shared with AI.";
   } else if (v.session) {
@@ -395,6 +400,17 @@ const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare }: {
           className="shrink-0 h-6 px-2 rounded border border-amber-400/30 bg-amber-400/10 text-amber-300 text-[10px] font-bold tracking-wide hover:bg-amber-400/20"
         >
           {marker}
+        </button>
+      )}
+      {all.length > 0 && (
+        <button
+          type="button"
+          onClick={() => onShareAll(all)}
+          disabled={starting}
+          title={`Share ${all.map((t) => t.name).join(", ")} with ${tab.label}. Each one waits for your Allow, unless you have set its server to run commands without asking`}
+          className={`${btn} border-primary/40 text-primary hover:bg-primary hover:text-zinc-950`}
+        >
+          Share all open ({all.length})
         </button>
       )}
       {action}

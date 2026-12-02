@@ -2,7 +2,7 @@
 // then npm --prefix tools/test test (type check, then vitest).
 
 import { describe, expect, it } from "vitest";
-import { AI_LEVELS, AI_STARTER_PACKS, NON_ROOT_GRANT_MINS, aiMarker, cardsOf, heldMay, loosestShare, copyCard, followLimit, followSoFar, levelTitle, nonRootGrant, passwordAsk, pickFrom, runnerWarning, serverTarget, sharedWith, suggestPattern, trustTargetFor, waitingFor, type AiCopy, type AiPending, type AiServer, type AiServerAsk, type AiServerCandidate, type AiSnapshot } from "../../src/util/ai";
+import { AI_LEVELS, AI_STARTER_PACKS, NON_ROOT_GRANT_MINS, SHARE_ALL_MAX, aiMarker, shareAllOf, cardsOf, heldMay, loosestShare, copyCard, followLimit, followSoFar, levelTitle, nonRootGrant, passwordAsk, pickFrom, runnerWarning, serverTarget, sharedWith, suggestPattern, trustTargetFor, waitingFor, type AiCopy, type AiPending, type AiTab, type AiServer, type AiServerAsk, type AiServerCandidate, type AiSnapshot } from "../../src/util/ai";
 
 const pending = (id: number, group: { id: number; size: number } | null = null): AiPending => ({
   id, tab_id: "t", tab_label: "AI", session_id: `s${id}`, server: `srv${id}`, user: null, command: "uptime",
@@ -410,5 +410,29 @@ describe("Allow non-root for 15 minutes (A6, A7)", () => {
     const said = [...offer.matchAll(/(\d+) min(?:utes)?\b/g)].map((m) => Number(m[1]));
     expect(said.length).toBeGreaterThanOrEqual(4);
     expect(said.filter((n) => n !== NON_ROOT_GRANT_MINS)).toEqual([]);
+  });
+});
+
+describe("shareAllOf (#328)", () => {
+  const tab = (ids: string[]) => ({ servers: ids.map((session_id) => ({ session_id })) }) as unknown as Pick<AiTab, "servers">;
+  const open = [{ id: "a" }, { id: "b" }, { id: "c" }];
+
+  it("shares the connected tabs the AI tab doesn't have yet", () => {
+    expect(shareAllOf(open, tab(["b"]), null)).toEqual([{ id: "a" }, { id: "c" }]);
+    expect(shareAllOf(open, tab(["b"]), "b")).toEqual([{ id: "a" }, { id: "c" }]);
+  });
+
+  it("is offered only where it does more than Share on the tab on screen", () => {
+    expect(shareAllOf(open, tab(["a", "b"]), "c")).toEqual([]);
+    expect(shareAllOf(open, tab(["a", "b"]), null)).toEqual([{ id: "c" }]);
+    expect(shareAllOf(open, tab(["a", "b", "c"]), null)).toEqual([]);
+    expect(shareAllOf(open, tab(["a"]), "b")).toEqual([{ id: "b" }, { id: "c" }]);
+  });
+
+  it("takes no more than the backend does at once", () => {
+    const rust = Object.values(import.meta.glob<string>("/src-tauri/src/ai_tabs/mod.rs", { query: "?raw", import: "default", eager: true }))[0];
+    expect(rust).toContain(`static MAX_SHARE_MANY: usize = ${SHARE_ALL_MAX};`);
+    const lots = Array.from({ length: SHARE_ALL_MAX + 5 }, (_, i) => ({ id: `s${i}` }));
+    expect(shareAllOf(lots, tab([]), null)).toHaveLength(SHARE_ALL_MAX);
   });
 });

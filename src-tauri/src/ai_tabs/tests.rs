@@ -2370,3 +2370,34 @@ async fn allow_all_read_only_skips_root_and_always_ask_cards() {
         assert!(h.await.unwrap().is_error, "{what}");
     }
 }
+
+/// Share all open (#328): each tab shared as Share shares one, one already
+/// shared counted and left as it was, and nothing once the AI tab is gone.
+#[tokio::test]
+async fn share_all_open_shares_each_tab_as_share_does() {
+    let s = state_without_servers();
+    s.start_tab("local-1", "Claude").unwrap();
+    s.share_as("local-1", "sess-1", "web", None, Some(1)).unwrap();
+    let tabs = [
+        ShareTab { session_id: "sess-1".into(), name: "web".into() },
+        ShareTab { session_id: "sess-2".into(), name: "db".into() },
+        ShareTab { session_id: "sess-3".into(), name: "web".into() },
+    ];
+    fn found(tabs: &[ShareTab]) -> Vec<ShareFound<'_>> {
+        tabs.iter().enumerate().map(|(i, tab)| ShareFound { tab, user: Some("deploy".into()), server_id: Some(i as i64 + 1) }).collect()
+    }
+    assert_eq!(s.share_each("local-1", found(&tabs)), Ok(3));
+    let snap = s.snapshot();
+    let servers = &snap.tabs.iter().find(|t| t.id == "local-1").unwrap().servers;
+    let names: Vec<(&str, &str)> = servers.iter().map(|x| (x.session_id.as_str(), x.name.as_str())).collect();
+    // Two tabs with one name get names of their own, as when shared one by one.
+    assert_eq!(names.len(), 3);
+    assert_eq!(names[..2], [("sess-1", "web"), ("sess-2", "db")]);
+    assert_eq!(names[2].0, "sess-3");
+    assert_ne!(names[2].1, "web");
+    // Each under its server's own level: nothing runs without asking that didn't.
+    assert!(servers.iter().all(|x| !x.allow_all && x.level == trust::ASK_EVERY_TIME));
+
+    s.end_tab("local-1");
+    assert!(s.share_each("local-1", found(&tabs)).is_err(), "an AI tab that's gone shares nothing");
+}

@@ -2843,6 +2843,68 @@ pub async fn ai_share(state: tauri::State<'_, AiState>, ssh: tauri::State<'_, cr
     state.share_as(&tab_id, &session_id, &name, user, server_id)
 }
 
+/// One server tab for Share all open: its session and the name the AI will
+/// call it by.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareTab {
+    session_id: String,
+    name: String,
+}
+
+/// The most server tabs one Share all open takes (#328).
+static MAX_SHARE_MANY: usize = 64;
+
+/// A server tab Share all open found connected: who it's logged in as, and
+/// its saved server (none for a quick connect).
+struct ShareFound<'a> {
+    tab: &'a ShareTab,
+    user: Option<String>,
+    server_id: Option<i64>,
+}
+
+/// Share all open (#328): several server tabs with one AI tab, in one
+/// command, each as ai_share shares one. A tab that isn't connected (any
+/// more) is left out. Returns how many are shared now.
+#[tauri::command]
+pub async fn ai_share_many(state: tauri::State<'_, AiState>, ssh: tauri::State<'_, crate::ssh_manager::SshState>, tab_id: String, tabs: Vec<ShareTab>) -> Result<usize, String> {
+    if tabs.len() > MAX_SHARE_MANY {
+        return Err(format!("Share all takes at most {MAX_SHARE_MANY} tabs at once."));
+    }
+    let live: Vec<&ShareTab> = {
+        let connections = ssh.connections.lock().await;
+        tabs.iter().filter(|t| !t.session_id.contains("::") && connections.contains_key(&t.session_id)).collect()
+    };
+    let users: Vec<Option<String>> = {
+        let users = ssh.fork.session_users.lock().await;
+        live.iter().map(|t| users.get(&t.session_id).cloned()).collect()
+    };
+    // A quick connect is server 0, as in ai_share.
+    let servers: Vec<Option<i64>> = {
+        let servers = ssh.fork.session_servers.lock().await;
+        live.iter().map(|t| servers.get(&t.session_id).map(|&id| i64::from(id)).filter(|&id| id > 0)).collect()
+    };
+    let found = live.into_iter().zip(users).zip(servers).map(|((tab, user), server_id)| ShareFound { tab, user, server_id }).collect();
+    state.share_each(&tab_id, found)
+}
+
+impl AiState {
+    /// Share each of `found` with `tab_id`, as share_as. Stops at the first
+    /// that can't be (the AI tab closed meanwhile): the error, unless some
+    /// were shared already.
+    fn share_each(&self, tab_id: &str, found: Vec<ShareFound<'_>>) -> Result<usize, String> {
+        let mut shared = 0;
+        for f in found {
+            match self.share_as(tab_id, &f.tab.session_id, &f.tab.name, f.user, f.server_id) {
+                Ok(()) => shared += 1,
+                Err(e) if shared == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(shared)
+    }
+}
+
 /// Stop sharing a server: with one AI tab, or (no `tab_id`) with any.
 #[tauri::command]
 pub async fn ai_unshare(state: tauri::State<'_, AiState>, session_id: String, tab_id: Option<String>) -> Result<(), String> {

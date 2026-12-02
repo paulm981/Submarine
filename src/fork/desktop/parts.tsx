@@ -83,7 +83,7 @@ export const HomeView = ({ visible, shells }: { visible: boolean; shells: Mutabl
 
 /** On a server tab: shared with an AI tab, lit while one is doing something
  *  there. Amber, with a click to change it, where the AI may run commands
- *  there without asking (#115). */
+ *  there without asking (#115); what it may run is in its tooltip (#327). */
 export const TabAiMarker = ({ sessionId }: { sessionId: string }) => {
   const ai = useAi();
   const with_ = sharedWith(ai, sessionId);
@@ -99,11 +99,10 @@ export const TabAiMarker = ({ sessionId }: { sessionId: string }) => {
         onClick={(e) => { e.stopPropagation(); openAiTrust(trustTargetFor(loosest)); }}
         title={`Shared with ${with_.map(t => t.label).join(", ")}. ${marker}. Click to change it.`}
         aria-label={marker}
-        className={`shrink-0 flex items-center gap-0.5 rounded px-0.5 text-amber-300 hover:bg-amber-400/15 ${busy ? "animate-pulse" : ""}`}
+        className={`shrink-0 flex items-center rounded px-0.5 text-amber-300 hover:bg-amber-400/15 ${busy ? "animate-pulse" : ""}`}
       >
-        <Bot size={10} />
-        {/* The marker's words, the Bot icon standing for "AI:". */}
-        <span className="text-[9.5px] font-semibold whitespace-nowrap">{marker.replace(/^AI: /, "")}</span>
+        {/* Only the icon, amber: the words would crowd the tab (#327). */}
+        <Bot size={11} />
       </button>
     );
   }
