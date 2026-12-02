@@ -124,6 +124,23 @@ pub(crate) const SUDO_UNSAFE: &str = "[SUDO] FAILED: sudo/dzdo on this server is
 /// where any program running as the login could read it.
 pub(crate) const SUDO_NO_PRINTF: &str = "[SUDO] FAILED: this server's sh has no printf of its own, so Submarine won't pass your password through another program.";
 
+/// What root_probe answers where the tool won't be asked about one command
+/// at all (#329): Centrify's dzdo built on old sudo code refuses `-l` with a
+/// command ("you may not specify both the `-l' option and [command]"), before
+/// any password is read. Nothing is known: its root shell is tried, then
+/// the command itself, whose run gives the tool's own answer.
+pub(crate) const SUDO_CANT_ASK: &str = "[SUDO] FAILED: dzdo or sudo here can't be asked about one command before running it.";
+
+/// `e`, a [SUDO] code from classify_sudo_failure, as SUDO_CANT_ASK where
+/// it's the tool refusing `-l` with a command.
+pub(crate) fn cant_ask(e: String) -> String {
+    if e.starts_with(SUDO_FAILED) && e.to_ascii_lowercase().contains("may not specify both the `-l' option") {
+        SUDO_CANT_ASK.into()
+    } else {
+        e
+    }
+}
+
 /// root_probe's script: `$X -l <command>` (`-l` runs nothing, so all it
 /// prints is the tool's own). With a password (`SUB_MODE=pw`), it says
 /// `READ` once the tool is safe, and the password goes after that.
@@ -212,7 +229,7 @@ pub(crate) async fn root_probe<H: russh::client::Handler>(
             Some("UNSAFE") => return Err(SUDO_UNSAFE.into()),
             Some(rest) => {
                 if let Some(msg) = rest.strip_prefix("FAIL:") {
-                    return Err(classify_sudo_failure(msg));
+                    return Err(cant_ask(classify_sudo_failure(msg)));
                 }
             }
             None => {}
@@ -267,7 +284,8 @@ pub(crate) async fn root_shell_probe<H: russh::client::Handler>(session_arc: &Ha
     let words: Vec<String> = form.split(' ').map(String::from).collect();
     match root_probe(session_arc, tool, None, &words, no_tickets).await {
         Ok(()) => {}
-        Err(ref e) if e == SUDO_NEED_PASSWORD => {}
+        // #329: a tool that can't be asked is tried the same way.
+        Err(ref e) if e == SUDO_NEED_PASSWORD || e == SUDO_CANT_ASK => {}
         Err(e) => return Err(e),
     }
     let line = root_shell_line("echo __SUB_SU_UID:$(id -u)");
@@ -1003,8 +1021,11 @@ pub(crate) async fn root_access_for(
             if a.shell.is_some() || a.password.is_some() {
                 return Ok(a);
             }
-            if root_probe(session_arc, a.tool, None, args, false).await.is_ok() {
-                return Ok(a);
+            match root_probe(session_arc, a.tool, None, args, false).await {
+                Ok(()) => return Ok(a),
+                // A tool that can't be asked (#329): the run tells.
+                Err(e) if e == SUDO_CANT_ASK => return Ok(a),
+                Err(_) => {}
             }
             // This tool doesn't allow this command (a sudoers rule for
             // sftp-server only, say): look again.
@@ -1014,6 +1035,24 @@ pub(crate) async fn root_access_for(
     let a = find_root_without_password(session_arc, args, false).await.map_err(|(e, _)| e)?;
     state.fork.root_access.lock().await.insert(session_id.to_string(), a.clone());
     Ok(a)
+}
+
+/// Root without a password from `tool`, which can't be asked about one
+/// command (#329): its root shell where that needs no password, else the
+/// command itself with `-n`. The run then says whether the tool allows it,
+/// or wants the password (and the card asks for it).
+async fn unasked_without_password<H: russh::client::Handler>(session_arc: &HandleArc<H>, tool: &'static str, args: &[String], no_tickets: bool) -> ssh_manager::RootAccess {
+    use ssh_manager::RootAccess;
+    match find_root_shell(session_arc, tool, no_tickets).await {
+        Ok(form) => {
+            crate::applog::write_line("root", &format!("as root through `{} {}`, no password", tool, form));
+            RootAccess { no_tickets, ..RootAccess::new(tool, None, Some(form), None) }
+        }
+        Err(e) => {
+            crate::applog::write_line("root", &format!("{} can't be asked about one command, and no root shell without a password ({}): running {} with it", tool, e, args.first().map(String::as_str).unwrap_or("")));
+            RootAccess { no_tickets, ..RootAccess::new(tool, None, None, None) }
+        }
+    }
 }
 
 /// Root for `args` without a password, the tools (ELEVATION_TOOLS) in turn,
@@ -1041,6 +1080,9 @@ pub(crate) async fn find_root_without_password<H: russh::client::Handler>(
             Ok(()) => return Ok(RootAccess { no_tickets, ..RootAccess::new(tool, None, None, None) }),
             Err(e) => e,
         };
+        if e == SUDO_CANT_ASK {
+            return Ok(unasked_without_password(session_arc, tool, args, no_tickets).await);
+        }
         if e != SUDO_NO_SUDO {
             crate::applog::write_line("root", &format!("{} may not run {} itself ({})", tool, args.first().map(String::as_str).unwrap_or(""), e));
         }
@@ -1161,9 +1203,17 @@ pub(crate) async fn find_root_with_password<H: russh::client::Handler>(
         match root_probe(session_arc, tool, Some(pw.as_str()), args, no_tickets).await {
             Ok(()) => return Ok((tool, None)),
             Err(e) if e == SUDO_NO_SUDO => continue,
-            Err(e) if e == SUDO_NOT_ALLOWED => {
+            // A tool that can't be asked (#329) gets its root shell tried as
+            // one that refused the command, the password checked there; with
+            // none allowed, the command itself runs with it, and the tool's
+            // own answer stands. Not sudo: it never gets a password dzdo had.
+            Err(e) if e == SUDO_NOT_ALLOWED || e == SUDO_CANT_ASK => {
                 if let Some(form) = find_root_shell_with_password(session_arc, tool, pw, no_tickets).await.map_err(|e| (e, Some(tool)))? {
                     return Ok((tool, Some(form)));
+                }
+                if e == SUDO_CANT_ASK {
+                    crate::applog::write_line("root", &format!("{} can't be asked about one command and allows no root shell: running {} with it", tool, args.first().map(String::as_str).unwrap_or("")));
+                    return Ok((tool, None));
                 }
             }
             Err(e) => return Err((e, Some(tool))),
@@ -1296,7 +1346,9 @@ pub(crate) mod root_over_ssh_tests {
     /// `rules.<name>` (`all`, `shell` for `su -` only, `none`, plus
     /// `nopasswd`, or `cmdnopw`: a password to sign in, none to run a
     /// command, and `first`: a command no rule names is refused at once,
-    /// before any password is asked, as Centrify's dzdo does), `password`; `notickets` (no ticket kept after a sign-in,
+    /// before any password is asked, as Centrify's dzdo does), `password`;
+    /// `nolistcmd` (`-l` with a command refused as a usage error, before any
+    /// password is read, as Centrify's dzdo built on old sudo does, #329); `notickets` (no ticket kept after a sign-in,
     /// as with `timestamp_timeout=0`); `pamprompt` (PAM's own prompt shown
     /// instead of `-p`'s); `early` (a warning of its own first, then that
     /// many seconds before it asks); `slowcheck` (seconds to check a
@@ -1320,6 +1372,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$l" ] && [ $# -gt 0 ] && [ -f "$D/nolistcmd" ]; then echo "$T: you may not specify both the \`-l' option and [command]" >&2; echo "usage: $T -K | -k | -V" >&2; exit 1; fi
 de=
 if [ -f "$D/germanalways" ] || { [ -f "$D/german" ] && [ "$LC_ALL" != C ]; }; then de=1; fi
 say() { if [ -n "$de" ]; then echo "$2" >&2; else echo "$1" >&2; fi; }
@@ -1471,6 +1524,86 @@ exec "$@"
 
     fn su(password: &str) -> ssh_manager::RootAccess {
         ssh_manager::RootAccess::new("dzdo", Some(pw(password)), Some("su -"), None)
+    }
+
+    /// A dzdo that refuses `-l` with a command (#329), as the AI asks it:
+    /// with the password, its root shell where that's allowed, else the
+    /// command itself, which runs once. One wrong password is one try, and
+    /// sudo is never asked.
+    #[tokio::test]
+    async fn a_dzdo_that_cant_be_asked_still_gives_root_with_the_password() {
+        let cmd = words("echo ran as root");
+        // `dzdo su -` only.
+        let lab = Lab::new("nolist-su", "shell", "all").await;
+        lab.set("nolistcmd", "");
+        assert_eq!(root_probe(&lab.handle, "dzdo", Some("s3cret pass"), &cmd, true).await, Err(SUDO_CANT_ASK.to_string()));
+        assert_eq!(find_root_with_password(&lab.handle, &cmd, &pw("s3cret pass"), true).await, Ok(("dzdo", Some("su -"))));
+        let a = ssh_manager::RootAccess::new("dzdo", Some(pw("s3cret pass")), Some("su -"), None).without_tickets();
+        let (code, out) = root_run(&lab.handle, &a, &cmd, 30, None).await.unwrap();
+        assert_eq!((code, out.trim()), (0, "ran as root"));
+        assert_eq!(lab.called("sudo"), 0);
+        // The command, no root shell.
+        let lab = Lab::new("nolist-cmd", "cmdonly", "all").await;
+        lab.set("nolistcmd", "");
+        assert_eq!(find_root_with_password(&lab.handle, &cmd, &pw("s3cret pass"), true).await, Ok(("dzdo", None)));
+        let a = ssh_manager::RootAccess::new("dzdo", Some(pw("s3cret pass")), None, None).without_tickets();
+        let (code, out) = root_run(&lab.handle, &a, &cmd, 30, None).await.unwrap();
+        assert_eq!((code, out.trim()), (0, "ran as root"));
+        assert_eq!(lab.called("sudo"), 0);
+        // A wrong password: one try, then nothing else.
+        let lab = Lab::new("nolist-wrong", "shell", "all").await;
+        lab.set("nolistcmd", "");
+        assert_eq!(find_root_with_password(&lab.handle, &cmd, &pw("not it"), true).await, Err((SUDO_WRONG_PASSWORD.to_string(), Some("dzdo"))));
+        assert_eq!((lab.attempts(), lab.called("sudo")), (1, 0));
+    }
+
+    /// Without a password (#329): a root shell that needs none, else the
+    /// command itself with `-n`, whose run says whether it wants the password.
+    #[tokio::test]
+    async fn a_dzdo_that_cant_be_asked_is_tried_without_a_password() {
+        let cmd = words("echo ran as root");
+        let lab = Lab::new("nolist-sunopw", "shell sunopasswd", "all").await;
+        lab.set("nolistcmd", "");
+        let a = find_root_without_password(&lab.handle, &cmd, true).await.unwrap();
+        assert_eq!((a.tool, a.shell, a.password.is_none()), ("dzdo", Some("su -"), true));
+        let lab = Lab::new("nolist-nopw", "cmdonly nopasswd", "all").await;
+        lab.set("nolistcmd", "");
+        let a = find_root_without_password(&lab.handle, &cmd, true).await.unwrap();
+        assert_eq!((a.tool, a.shell), ("dzdo", None));
+        let (code, out) = root_run(&lab.handle, &a, &cmd, 30, None).await.unwrap();
+        assert_eq!((code, out.trim()), (0, "ran as root"));
+        // One that wants the password: the run says so, nothing ran.
+        let lab = Lab::new("nolist-pw", "cmdonly", "all").await;
+        lab.set("nolistcmd", "");
+        let a = find_root_without_password(&lab.handle, &cmd, true).await.unwrap();
+        let (code, out) = root_run(&lab.handle, &a, &cmd, 30, None).await.unwrap();
+        assert_ne!(code, 0);
+        assert_eq!(tool_answer(&out).as_deref(), Some(SUDO_NEED_PASSWORD));
+        assert!(!out.contains("ran as root"));
+        assert_eq!((lab.attempts(), lab.called("sudo")), (0, 0));
+    }
+
+    /// SFTP's root mode asks the same about sftp-server (#329).
+    #[tokio::test]
+    async fn sftp_root_mode_works_with_a_dzdo_that_cant_be_asked() {
+        let lab = Lab::new("nolist-sftp", "shell", "all").await;
+        lab.set("nolistcmd", "");
+        assert_eq!(probe_sudo_sftp(&lab.handle, None).await.map(|_| ()), Err(SUDO_NEED_PASSWORD.to_string()));
+        match probe_sudo_sftp(&lab.handle, Some(&pw("s3cret pass"))).await {
+            Ok((_, tool, shell)) => assert_eq!((tool, shell), ("dzdo", Some("su -"))),
+            Err(e) if e == SUDO_NO_SFTP_SERVER => {}
+            Err(e) => panic!("{e}"),
+        }
+        assert_eq!(lab.called("sudo"), 0);
+    }
+
+    #[test]
+    fn only_the_refusal_of_l_with_a_command_is_cant_ask() {
+        let old = classify_sudo_failure("dzdo: you may not specify both the `-l' option and [command] usage: dzdo -K | -k | -V");
+        assert_eq!(cant_ask(old), SUDO_CANT_ASK);
+        for other in [SUDO_NOT_ALLOWED.to_string(), SUDO_NEED_PASSWORD.to_string(), format!("{SUDO_FAILED}: something else")] {
+            assert_eq!(cant_ask(other.clone()), other);
+        }
     }
 
     #[tokio::test]
@@ -2155,7 +2288,7 @@ pub(crate) async fn probe_sudo_sftp<H: russh::client::Handler>(
     for &tool in ELEVATION_TOOLS {
         let mut e = match probe_sudo_sftp_with(session_arc, password.map(|p| p.as_str()), tool).await {
             Ok(path) => return Ok((path, tool, None)),
-            Err(e) => e,
+            Err(e) => cant_ask(e),
         };
         // A fact about the server, whichever tool asked.
         if e == SUDO_NO_SFTP_SERVER {
@@ -2164,7 +2297,7 @@ pub(crate) async fn probe_sudo_sftp<H: russh::client::Handler>(
         if e != SUDO_NO_SUDO {
             crate::applog::write_line("root", &format!("SFTP as root: {} may not run sftp-server itself ({})", tool, e));
         }
-        if e == SUDO_NOT_ALLOWED || (password.is_none() && e == SUDO_NEED_PASSWORD) {
+        if e == SUDO_NOT_ALLOWED || e == SUDO_CANT_ASK || (password.is_none() && e == SUDO_NEED_PASSWORD) {
             let shell = match password {
                 None => find_root_shell(session_arc, tool, false).await,
                 Some(pw) => find_root_shell_with_password(session_arc, tool, pw, false).await?.ok_or_else(|| SUDO_NOT_ALLOWED.to_string()),
@@ -2175,6 +2308,15 @@ pub(crate) async fn probe_sudo_sftp<H: russh::client::Handler>(
                     crate::applog::write_line("root", &format!("SFTP as root: through `{} {}`", tool, form));
                     return Ok((path, tool, Some(form)));
                 }
+                // A tool that can't be asked (#329), with no root shell: its
+                // own sftp-server, unless the shell wanted the password (the
+                // command would too, most likely): that's asked for first.
+                Err(shell) if e == SUDO_CANT_ASK && shell != SUDO_NEED_PASSWORD => {
+                    let path = find_sftp_server(session_arc).await?;
+                    crate::applog::write_line("root", &format!("SFTP as root: {} can't be asked about sftp-server, and allows no root shell ({}): its own", tool, shell));
+                    return Ok((path, tool, None));
+                }
+                Err(shell) if e == SUDO_CANT_ASK => e = shell,
                 Err(shell) if elevation_error_rank(&shell) >= elevation_error_rank(&e) => e = shell,
                 Err(_) => {}
             }
