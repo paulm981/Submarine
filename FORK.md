@@ -167,7 +167,7 @@ What comes next is in [#32](https://github.com/paulm981/Submarine/issues/32): fi
 
 Root works through `dzdo` (Centrify / Delinea) or `sudo`, without a password where the server allows it, including servers that only allow `dzdo su -` or `sudo su -`, with or without your password. Any login shell works, csh and tcsh included.
 
-dzdo comes first ([#232](https://github.com/paulm981/Submarine/issues/232)): for the command itself, then for its root shell (`dzdo su -`). sudo is asked only where dzdo isn't there or can't give root, even through `dzdo su -`. Where dzdo wants your password, that's what you're asked for, and sudo is never given a password dzdo took or turned down: on a server where your login isn't in sudoers, sudo would report it.
+dzdo comes first ([#232](https://github.com/paulm981/Submarine/issues/232)): for the command itself, then for its root shell (`dzdo su -`). sudo is asked only where dzdo isn't there or can't give root, even through `dzdo su -`. Where dzdo wants your password, that's what you're asked for, and sudo is never given a password dzdo took or turned down: on a server where your login isn't in sudoers, sudo would report it. Some dzdo (built on old sudo code) can't be asked about one command before running it: there, its root shell is tried, then the command itself, and dzdo's own answer is what you see ([#329](https://github.com/paulm981/Submarine/issues/329)).
 
 Where a password is needed, the app asks for it once per tab:
 
