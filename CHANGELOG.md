@@ -9,6 +9,10 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.5.2-fork.2
+
+- **Submarine opens again on Windows.** v0.5.2-fork.1 installed but closed as soon as it started: Open terminal here set up its connection for a second launch before the app was ready for it. ([#325](https://github.com/paulm981/Submarine/issues/325))
+
 ## v0.5.2-fork.1
 
 - **Open terminal here:** Right-clicking empty space in SFTP opens a terminal in that folder too; in SFTP root mode, server folders open as a root shell (`sudo` / `dzdo`); and the Windows setup adds **Open in Submarine** to Windows Explorer's folder right-click menus, handing folders off to a running window ([#72](https://github.com/paulm981/Submarine/issues/72))
