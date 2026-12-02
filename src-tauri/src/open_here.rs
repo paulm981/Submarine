@@ -206,50 +206,89 @@ mod desktop {
         })
     }
 
+    /// Open terminal here's pipe, for a second launch to hand its folder to
+    /// this window. Only its name is made here; the pipe itself is made in
+    /// the task that serves it (serve_pipe).
     #[cfg(windows)]
     fn start_pipe_listener(app: tauri::AppHandle, data_dir: &Path) {
         use rand::Rng as _;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let mut bytes = [0u8; 8];
         rand::rng().fill_bytes(&mut bytes);
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let name = format!("{PIPE_PREFIX}{hex}");
+        tauri::async_runtime::spawn(serve_pipe(name, data_dir.join(ENDPOINT_FILE), move |raw| deliver(&app, &raw)));
+    }
+
+    /// Serves the pipe `name`: each line a second launch sends goes to
+    /// `on_dir`, answered OK or ERR. The name goes in `endpoint` once the
+    /// pipe is up. The pipe is made here, in the runtime: a Tokio pipe joins
+    /// the runtime's reactor, and made in `setup`, on the main thread, it
+    /// panicked, so the app closed as it opened (#325).
+    #[cfg(windows)]
+    async fn serve_pipe(name: String, endpoint: std::path::PathBuf, on_dir: impl Fn(String) -> bool + Send + Sync + 'static) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let Ok(sd) = crate::ai_tabs::channel::pipe::OnlyMe::new() else {
             return;
         };
         let Ok(mut server) = crate::ai_tabs::channel::pipe::instance(&name, &sd, true) else {
             return;
         };
-        let _ = std::fs::create_dir_all(data_dir);
-        let _ = std::fs::write(data_dir.join(ENDPOINT_FILE), &name);
-        let pipe_name = name.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                if server.connect().await.is_err() {
-                    match crate::ai_tabs::channel::pipe::instance(&pipe_name, &sd, false) {
-                        Ok(s) => server = s,
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                    }
-                    continue;
+        if let Some(parent) = endpoint.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let _ = tokio::fs::write(&endpoint, &name).await;
+        let on_dir = std::sync::Arc::new(on_dir);
+        loop {
+            if server.connect().await.is_err() {
+                match crate::ai_tabs::channel::pipe::instance(&name, &sd, false) {
+                    Ok(s) => server = s,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
                 }
-                let next = loop {
-                    match crate::ai_tabs::channel::pipe::instance(&pipe_name, &sd, false) {
-                        Ok(s) => break s,
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                    }
-                };
-                let conn = std::mem::replace(&mut server, next);
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let (r, mut w) = tokio::io::split(conn);
-                    let mut line = String::new();
-                    let ok = BufReader::new(r).take(8192).read_line(&mut line).await.is_ok()
-                        && deliver(&app_handle, line.trim_end_matches(['\r', '\n']));
-                    let _ = w.write_all(if ok { b"OK\n" } else { b"ERR\n" }).await;
-                    let _ = w.flush().await;
-                });
+                continue;
             }
-        });
+            let next = loop {
+                match crate::ai_tabs::channel::pipe::instance(&name, &sd, false) {
+                    Ok(s) => break s,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                }
+            };
+            let conn = std::mem::replace(&mut server, next);
+            let on_dir = std::sync::Arc::clone(&on_dir);
+            tauri::async_runtime::spawn(async move {
+                let (r, mut w) = tokio::io::split(conn);
+                let mut line = String::new();
+                let ok = BufReader::new(r).take(8192).read_line(&mut line).await.is_ok()
+                    && on_dir(line.trim_end_matches(['\r', '\n']).to_string());
+                let _ = w.write_all(if ok { b"OK\n" } else { b"ERR\n" }).await;
+                let _ = w.flush().await;
+            });
+        }
+    }
+
+    /// The pipe starts as `setup` starts it, from a plain thread outside the
+    /// runtime, and a second launch hands it a folder (#325: made outside
+    /// the runtime, the pipe closed the app at start).
+    #[cfg(all(test, windows))]
+    mod pipe_tests {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn a_second_launch_hands_its_folder_over_to_a_pipe_started_outside_the_runtime() {
+            let dir = std::env::temp_dir().join(format!("submarine-open-here-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let name = format!("{PIPE_PREFIX}test{}", std::process::id());
+            tauri::async_runtime::spawn(serve_pipe(name, dir.join(ENDPOINT_FILE), move |raw| tx.send(raw).is_ok()));
+            let start = Instant::now();
+            while !std::fs::read_to_string(dir.join(ENDPOINT_FILE)).is_ok_and(|n| n.starts_with(PIPE_PREFIX)) {
+                assert!(start.elapsed() < Duration::from_secs(10), "the pipe never came up");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(try_handoff_pipe(&dir, r"C:\Users\me\work"));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), r"C:\Users\me\work");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Hand off a CLI folder argument to an already-running Submarine window
@@ -375,6 +414,18 @@ mod hook_tests {
                 ("run", "PendingFolders", 1),
                 ("run", "open_here::setup(", 1),
                 ("", "open_here::take_open_folders,", 1),
+            ],
+        );
+        // The pipe is made in the task that serves it, never in `setup`'s
+        // own call: outside the runtime it closed the app at start (#325).
+        assert_hooks(
+            "open_here.rs",
+            include_str!("open_here.rs"),
+            &[
+                ("start_pipe_listener", "pipe::instance(", 0),
+                ("start_pipe_listener", "OnlyMe::new(", 0),
+                ("start_pipe_listener", "tauri::async_runtime::spawn(serve_pipe(", 1),
+                ("serve_pipe", "pipe::instance(", 3),
             ],
         );
     }
