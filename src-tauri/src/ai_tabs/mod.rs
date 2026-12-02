@@ -49,7 +49,7 @@
 mod ask_server;
 mod audit;
 mod boundary;
-mod channel;
+pub(crate) mod channel;
 mod claude;
 mod codex;
 mod copy;
