@@ -17,6 +17,7 @@ import type { TerminalFork, TerminalProps } from './hooks';
 import { CHAR_BUDGET, COUNTED_FINALS, LINE_BUDGET, LINE_FINALS, ROOT_CANCELLED, SHELL_QUIET_MS, titleTooLong } from './rules';
 import { shareWidths } from './widthCache';
 import { forgetFolder, trackFolder } from './fileMenu';
+import { forgetTerminal as forgetOwnTerminal, ownTerminal, tileFeed } from './wallCopy';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The fork's part of a terminal's xterm, from TerminalView's mount effect
@@ -303,11 +304,16 @@ export const mountTerminal = (
         handle(data);
       };
       const own = (data: Uint8Array) => fork.outputRef.current?.(data);
-      fromOwner = own;
       if (attachOnly) {
+        // It starts with what the terminal shows, then what's live (#331).
+        const feed = tileFeed(terminalId, term, own, () => fromOwner === null);
+        fromOwner = feed;
         const tiles = wallTileOutput.get(terminalId) ?? new Set();
-        tiles.add(own);
+        tiles.add(feed);
         wallTileOutput.set(terminalId, tiles);
+      } else {
+        fromOwner = own;
+        ownTerminal(terminalId, term);
       }
     },
     /** One piece of output into xterm, highlighted when that's on. It counts
@@ -411,6 +417,8 @@ export const mountTerminal = (
     dispose: () => {
       fork.outputRef.current = null;
       if (fromOwner) wallTileOutput.get(terminalId)?.delete(fromOwner);
+      fromOwner = null;
+      if (!attachOnly) forgetOwnTerminal(terminalId, term);
       highlighter?.dispose();
       if (highlighter && fork.highlightRef.current === highlighter) fork.highlightRef.current = null;
       webgl?.dispose();
