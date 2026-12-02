@@ -340,6 +340,17 @@ export const aiMarker = (s: Pick<AiServer, "level" | "allow_all" | "allow_non_ro
           ? "AI: allowed commands run"
           : null;
 
+/// The most tabs one Share all open takes (MAX_SHARE_MANY in ai_tabs/mod.rs).
+export const SHARE_ALL_MAX = 64;
+
+/// What Share all open shares with `tab` (#328): the connected SSH tabs it
+/// doesn't have yet, up to SHARE_ALL_MAX. Shown only where that's more than
+/// the tab on screen, which Share already covers.
+export const shareAllOf = <T extends { id: string }>(shareable: T[], tab: Pick<AiTab, "servers">, onScreen: string | null): T[] => {
+  const left = shareable.filter((s) => !tab.servers.some((x) => x.session_id === s.id)).slice(0, SHARE_ALL_MAX);
+  return left.length > (left.some((s) => s.id === onScreen) ? 1 : 0) ? left : [];
+};
+
 /// What a teammate's move held for your OK lets the AI do here, for Waiting
 /// for your OK (HeldReview.tsx; src-tauri/src/ai_tabs/trust.rs, HeldPolicy).
 export const heldMay = (move: { level: number; allow: number; change?: string }): string =>
