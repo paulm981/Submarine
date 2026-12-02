@@ -164,6 +164,9 @@ export const aiPaneViewOf = (
       // The terminal on screen in the tab.
       terminalId: activeTerminals[s.id] ?? `${s.id}-term-0`,
     } : null,
+    shareable: sessions
+      .filter(x => (x.protocol ?? "ssh") === "ssh" && statuses[x.id] === "connected")
+      .map(x => ({ id: x.id, name: label(x) })),
   };
 };
 

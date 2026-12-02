@@ -182,19 +182,31 @@ describe("osChecksDue", () => {
 });
 
 describe("aiPaneViewOf", () => {
+  it("offers Share all open every connected SSH tab, by its tab name, and nothing else (#328)", () => {
+    const many: DesktopSession[] = [
+      { id: "a", serverId: 1, serverName: "web" },
+      { id: "b", serverId: 2, serverName: "db", protocol: "rdp" },
+      { id: "c", serverId: 3, serverName: "build" },
+      { id: "d", serverId: 4, serverName: "cache", protocol: "ssh" },
+    ];
+    const v = aiPaneViewOf("home", many, { a: "connected", b: "connected", c: "connecting", d: "connected" }, {}, (s) => s.serverName.toUpperCase());
+    expect(v.shareable).toEqual([{ id: "a", name: "WEB" }, { id: "d", name: "CACHE" }]);
+  });
+
   const sessions: DesktopSession[] = [{ id: "session-1", serverId: 1, serverName: "web" }];
 
   it("describes the server tab on screen, by its tab name and the terminal in front", () => {
     expect(aiPaneViewOf("session-1", sessions, { "session-1": "connected" }, {}, () => "Web (prod)")).toEqual({
       view: "session-1",
       session: { id: "session-1", name: "Web (prod)", ssh: true, connected: true, terminalId: "session-1-term-0" },
+      shareable: [{ id: "session-1", name: "Web (prod)" }],
     });
     expect(aiPaneViewOf("session-1", sessions, {}, { "session-1": "t2" }, (s) => s.serverName).session)
       .toMatchObject({ connected: false, terminalId: "t2" });
   });
 
   it("has no session for a view that isn't a server tab", () => {
-    expect(aiPaneViewOf("home", sessions, {}, {}, (s) => s.serverName)).toEqual({ view: "home", session: null });
+    expect(aiPaneViewOf("home", sessions, {}, {}, (s) => s.serverName)).toEqual({ view: "home", session: null, shareable: [] });
   });
   // An FTP tab has no SSH session: it can't be shared with the AI (#246).
   it("says an FTP tab isn't SSH, opened from the tree or not", () => {
