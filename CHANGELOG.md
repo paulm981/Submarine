@@ -9,6 +9,13 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.5.2-fork.3
+
+- **Shorter server tabs when they're shared with an AI tab.** A tab where the AI may run commands without asking now shows only the amber AI icon, not words such as "read-only commands run". Hover over it to see what the AI may run there, or click it to change that. ([#327](https://github.com/paulm981/Submarine/issues/327))
+- **Share every open server with an AI tab in one click.** The AI pane has **Share all open (N)**: it shares every connected SSH tab that isn't shared with that AI tab yet. Each server keeps its own approval level, so nothing runs without asking that didn't before. ([#328](https://github.com/paulm981/Submarine/issues/328))
+- **Root through the AI works where dzdo can't be asked about a command first.** On servers whose dzdo is built on old sudo code (Centrify), a command the AI ran as root failed with "you may not specify both the `-l' option and [command]", even with the right password. Submarine now tries dzdo's root shell (`dzdo su -`), then the command with dzdo itself, and shows dzdo's own answer. A wrong password is still tried only once, and sudo never gets it. SFTP's root mode works there too. ([#329](https://github.com/paulm981/Submarine/issues/329))
+- **Broadcast's terminals stay as you left them.** Going from Broadcast to Home or another tab and back used to leave every terminal on it blank. Each one now comes back showing what it showed, and the last 1000 lines above it, colours included. ([#331](https://github.com/paulm981/Submarine/issues/331))
+
 ## v0.5.2-fork.2
 
 - **Submarine opens again on Windows.** v0.5.2-fork.1 installed but closed as soon as it started: Open terminal here set up its connection for a second launch before the app was ready for it. ([#325](https://github.com/paulm981/Submarine/issues/325))
