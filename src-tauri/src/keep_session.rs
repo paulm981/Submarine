@@ -458,7 +458,10 @@ impl Registry {
     }
 
     fn state(&self, terminal: &str) -> KeptState {
-        self.terminals.get(terminal).filter(|k| !k.ended).map_or_else(KeptState::default, |k| KeptState { kept: true, running: k.running })
+        self.terminals
+            .get(terminal)
+            .filter(|k| !k.ended)
+            .map_or_else(KeptState::default, |k| KeptState { kept: true, running: k.running, tool: k.tool, session: k.name.slot() })
     }
 
     fn keep(&mut self, terminal: &str, kept: Kept) -> Result<(), String> {
@@ -706,9 +709,14 @@ pub(crate) fn keep_session_open(session_id: String, terminal_id: String, name: S
 /// picked up a session that was running: its on-connect commands aren't
 /// typed into it then.
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct KeptState {
     kept: bool,
     running: bool,
+    /// What keeps it, once the server has said: the tab's mark says (#338).
+    tool: Option<Tool>,
+    /// Its session's number on this server, 1 to 16; 0 when not kept.
+    session: u8,
 }
 
 #[tauri::command]
@@ -730,6 +738,8 @@ pub(crate) struct SessionRow {
     /// Made by this computer (#338): one of another computer's, or from
     /// before, isn't picked up by a new terminal, only opened from the list.
     here: bool,
+    /// Named before sessions had a computer's part (#338).
+    older: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -746,6 +756,7 @@ fn session_list(probe: Probe, key: Option<&ServerKey>, device: &DeviceKey) -> Se
         .map(|l| SessionRow {
             ours: key.is_some_and(|k| l.name.key() == k.0),
             here: l.name.device() == Some(device.0.as_str()),
+            older: l.name.device().is_none(),
             terminal: l.name.slot(),
             name: l.name,
             pid: l.pid,
@@ -785,45 +796,59 @@ pub(crate) async fn keep_session_end(state: tauri::State<'_, SshState>, session_
 static MAX_SCROLL: u32 = 500;
 
 /// How the wheel scrolls a kept terminal's tmux (#334), POSIX sh: `$1` the
-/// session, `$2` up or down, `$3` how many lines. In tmux's copy mode, its
-/// own scroll; where a program has the whole screen (less, vim), the arrow
-/// keys, as a terminal sends the wheel there; else up starts copy mode,
-/// which ends by itself back at the bottom (`-e`), and down does nothing.
-/// A tmux too old for any of it says `no`, and the page stops asking.
+/// session, `$2` up, down or back, `$3` how many lines. In tmux's copy mode,
+/// its own scroll; where a program has the whole screen (less, vim), the
+/// arrow keys, as a terminal sends the wheel there; else up starts copy
+/// mode, which ends by itself back at the bottom (`-e`), and down does
+/// nothing. `back` leaves copy mode: the page's first key after scrolling
+/// back. It answers `ok:<1 or 0>`, whether copy mode is on after it; a tmux
+/// too old for any of it says `no`, and the page stops asking.
 const SCROLL: &str = r#"m=$(tmux display-message -p -t "$1" '#{pane_in_mode} #{alternate_on}' 2>/dev/null) || { echo __SUB_SCROLL:no; exit 0; }
 set -- "$1" "$2" "$3" $m
-if [ "$4" = 1 ]; then tmux send-keys -t "$1" -X -N "$3" "scroll-$2" 2>/dev/null || { echo __SUB_SCROLL:no; exit 0; }
+if [ "$2" = back ]; then if [ "$4" = 1 ]; then tmux send-keys -t "$1" -X cancel 2>/dev/null; fi
+elif [ "$4" = 1 ]; then tmux send-keys -t "$1" -X -N "$3" "scroll-$2" 2>/dev/null || { echo __SUB_SCROLL:no; exit 0; }
 elif [ "$5" = 1 ]; then k=Up; [ "$2" = down ] && k=Down; tmux send-keys -t "$1" -N "$3" "$k" 2>/dev/null || { echo __SUB_SCROLL:no; exit 0; }
 elif [ "$2" = up ]; then tmux copy-mode -e -t "$1" 2>/dev/null && tmux send-keys -t "$1" -X -N "$3" scroll-up 2>/dev/null || { echo __SUB_SCROLL:no; exit 0; }
 fi
-echo __SUB_SCROLL:ok"#;
+echo "__SUB_SCROLL:ok:$(tmux display-message -p -t "$1" '#{pane_in_mode}' 2>/dev/null)""#;
 
 /// The command that scrolls `name` by `lines` (up when positive), at most
-/// MAX_SCROLL either way; None for no lines.
-fn scroll_command(name: &SessionName, lines: i32) -> Option<String> {
+/// MAX_SCROLL either way; with no lines, it leaves copy mode.
+fn scroll_command(name: &SessionName, lines: i32) -> String {
     let n = lines.unsigned_abs().min(MAX_SCROLL);
-    if n == 0 {
-        return None;
+    let dir = if lines > 0 { "up" } else if lines < 0 { "down" } else { "back" };
+    remote_sh::sh_command(&[], SCROLL, &[name.0.clone(), dir.to_string(), n.to_string()])
+}
+
+/// What a scroll did: whether tmux is in copy mode now (the page's next key
+/// leaves it first), or that this tmux can't scroll this way at all.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Scrolled {
+    supported: bool,
+    copy_mode: bool,
+}
+
+/// SCROLL's answer.
+fn scrolled(out: &str) -> Scrolled {
+    let answer = out.lines().find_map(|l| l.trim().strip_prefix("__SUB_SCROLL:"));
+    match answer.and_then(|a| a.strip_prefix("ok:")) {
+        Some(mode) => Scrolled { supported: true, copy_mode: mode == "1" },
+        None => Scrolled { supported: false, copy_mode: false },
     }
-    let dir = if lines > 0 { "up" } else { "down" };
-    Some(remote_sh::sh_command(&[], SCROLL, &[name.0.clone(), dir.to_string(), n.to_string()]))
 }
 
 /// The wheel over a kept terminal (#334): tmux's history scrolls by
-/// `lines`, up when positive. Only a terminal kept in tmux, and only its
-/// own session. `Err` where it can't, and the page lets the terminal have
-/// the wheel as before.
+/// `lines`, up when positive; 0 leaves copy mode. Only a terminal kept in
+/// tmux, and only its own session. `Err` when it couldn't ask (not kept, no
+/// connection just now): the page tries again next time.
 #[tauri::command]
-pub(crate) async fn keep_session_scroll(state: tauri::State<'_, SshState>, terminal_id: String, lines: i32) -> Result<(), String> {
+pub(crate) async fn keep_session_scroll(state: tauri::State<'_, SshState>, terminal_id: String, lines: i32) -> Result<Scrolled, String> {
     let (tab, name) = registry().scroll_target(checked_id(&terminal_id)?)?;
-    let Some(command) = scroll_command(&name, lines) else { return Ok(()) };
+    let command = scroll_command(&name, lines);
     let session = connection(&state, &tab).await?;
     let out = crate::exec_with_stdin_capture_upto(&session, &command, None, PROBE_SECS, 4096).await?;
-    if out.lines().any(|l| l.trim() == "__SUB_SCROLL:ok") {
-        Ok(())
-    } else {
-        Err("tmux on this server can't scroll this way".into())
-    }
+    Ok(scrolled(&out))
 }
 
 #[cfg(test)]
@@ -853,10 +878,10 @@ mod tests {
     #[test]
     fn a_scroll_is_one_quoted_command() {
         let n = name(2);
-        assert_eq!(scroll_command(&n, 0), None);
-        let up = scroll_command(&n, 3).unwrap();
+        assert!(scroll_command(&n, 0).contains("'back'"));
+        let up = scroll_command(&n, 3);
         assert!(up.contains("'submarine-") && up.contains("'up'") && up.contains("'3'"), "{up}");
-        let down = scroll_command(&n, -100_000).unwrap();
+        let down = scroll_command(&n, -100_000);
         assert!(down.contains("'down'") && down.contains(&format!("'{MAX_SCROLL}'")), "{down}");
         assert!(!up.contains('\n'));
     }
@@ -936,6 +961,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// SCROLL's answer, as the page gets it.
+    #[test]
+    fn a_scrolls_answer_is_read() {
+        assert_eq!(scrolled("motd\n__SUB_SCROLL:ok:1\n"), Scrolled { supported: true, copy_mode: true });
+        assert_eq!(scrolled("__SUB_SCROLL:ok:0\r\n"), Scrolled { supported: true, copy_mode: false });
+        assert_eq!(scrolled("__SUB_SCROLL:ok:\n"), Scrolled { supported: true, copy_mode: false });
+        assert_eq!(scrolled("__SUB_SCROLL:no\n"), Scrolled { supported: false, copy_mode: false });
+        assert_eq!(scrolled(""), Scrolled { supported: false, copy_mode: false });
+        assert_eq!(serde_json::to_value(scrolled("__SUB_SCROLL:ok:1")).unwrap(), serde_json::json!({ "supported": true, "copyMode": true }));
+    }
+
     /// Only a terminal kept in tmux, and not ended, is scrolled that way.
     #[test]
     fn only_a_terminal_kept_in_tmux_scrolls_its_tmux() {
@@ -975,21 +1011,27 @@ mod tests {
         tmux(&["new-session", "-d", "-x", "80", "-y", "24", "-s", &s, "seq 1 300; sleep 30"]);
         std::thread::sleep(std::time::Duration::from_millis(500));
         let state = || tmux(&["display-message", "-p", "-t", &s, "#{pane_in_mode} #{scroll_position}"]);
-        assert_eq!(scroll(&s, "up", "10"), "__SUB_SCROLL:ok");
+        assert_eq!(scroll(&s, "up", "10"), "__SUB_SCROLL:ok:1");
         assert_eq!(state(), "1 10");
-        assert_eq!(scroll(&s, "up", "5"), "__SUB_SCROLL:ok");
+        assert_eq!(scroll(&s, "up", "5"), "__SUB_SCROLL:ok:1");
         assert_eq!(state(), "1 15");
-        assert_eq!(scroll(&s, "down", "15"), "__SUB_SCROLL:ok");
+        assert_eq!(scroll(&s, "down", "15"), "__SUB_SCROLL:ok:0");
         assert!(state().starts_with('0'), "back at the bottom, copy mode ends: {}", state());
         // Down at the bottom does nothing.
-        assert_eq!(scroll(&s, "down", "3"), "__SUB_SCROLL:ok");
+        assert_eq!(scroll(&s, "down", "3"), "__SUB_SCROLL:ok:0");
         assert!(state().starts_with('0'));
+        // Scrolled back, then a key: copy mode ends first (#338 review).
+        assert_eq!(scroll(&s, "up", "7"), "__SUB_SCROLL:ok:1");
+        assert_eq!(scroll(&s, "back", "0"), "__SUB_SCROLL:ok:0");
+        assert!(state().starts_with('0'));
+        // Back where it isn't scrolled: nothing happens.
+        assert_eq!(scroll(&s, "back", "0"), "__SUB_SCROLL:ok:0");
         // A program with the whole screen: no copy mode.
         let full = name(3).0;
         tmux(&["new-session", "-d", "-x", "80", "-y", "24", "-s", &full, "printf '\\033[?1049h'; sleep 30"]);
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(tmux(&["display-message", "-p", "-t", &full, "#{alternate_on}"]), "1");
-        assert_eq!(scroll(&full, "up", "4"), "__SUB_SCROLL:ok");
+        assert_eq!(scroll(&full, "up", "4"), "__SUB_SCROLL:ok:0");
         assert_eq!(tmux(&["display-message", "-p", "-t", &full, "#{pane_in_mode}"]), "0");
         // No such session: no, and nothing else happens.
         assert_eq!(scroll("submarine-ffffffff-9", "up", "1"), "__SUB_SCROLL:no");
@@ -1097,7 +1139,10 @@ mod tests {
         let other_pc = SessionName::new(&key(), &DeviceKey::parse("ffff0000").unwrap(), 1).unwrap();
         let old = SessionName::parse(&format!("{PREFIX}{}-2", key().0)).unwrap();
         let list = session_list(probe(Some(Tool::Tmux), &[&name(3), &other_pc, &old], true), Some(&key()), &device());
-        assert_eq!(list.sessions.iter().map(|r| (r.here, r.ours, r.terminal)).collect::<Vec<_>>(), vec![(true, true, 3), (false, true, 1), (false, true, 2)]);
+        assert_eq!(
+            list.sessions.iter().map(|r| (r.here, r.older, r.ours, r.terminal)).collect::<Vec<_>>(),
+            vec![(true, false, true, 3), (false, false, true, 1), (false, true, true, 2)]
+        );
     }
 
     #[test]
@@ -1342,7 +1387,7 @@ mod tests {
         let want = reg.want("s1", t);
         decide(&mut reg, "s1", t, want, Some(&probe(Some(Tool::Tmux), &[&name(1)], true)));
         assert!(reg.terminals[t].running);
-        assert_eq!(keep_state(&reg, t), KeptState { kept: true, running: true });
+        assert_eq!(keep_state(&reg, t), KeptState { kept: true, running: true, tool: Some(Tool::Tmux), session: 1 });
         // An answer cut short can't say: taken as running.
         let want = reg.want("s1", t);
         decide(&mut reg, "s1", t, want, Some(&probe(Some(Tool::Tmux), &[], false)));
