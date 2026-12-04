@@ -9,6 +9,10 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.5.2-fork.5
+
+- **Closing a tab ends its kept sessions.** Terminals kept between connections used to keep running on the server after you closed their tab. Now closing the tab, or one of its terminals, ends its tmux or screen session, and what was running in it. Only a dropped connection (or Disconnect, or locking the profile) leaves them running, and connecting again takes you back to them. ([#336](https://github.com/paulm981/Submarine/issues/336))
+
 ## v0.5.2-fork.4
 
 - **The mouse wheel scrolls back in terminals kept between connections.** Those terminals run in tmux on the server, and the wheel used to step through the shell's command history instead of scrolling. Now it scrolls tmux's history, and scrolling back to the bottom returns you to the prompt. Selecting text with the mouse works as before. In a full-screen program (less, vim), the wheel still sends ↑ and ↓ to it. ([#334](https://github.com/paulm981/Submarine/issues/334))
