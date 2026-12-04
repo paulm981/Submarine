@@ -9,6 +9,10 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.5.2-fork.4
+
+- **The mouse wheel scrolls back in terminals kept between connections.** Those terminals run in tmux on the server, and the wheel used to step through the shell's command history instead of scrolling. Now it scrolls tmux's history, and scrolling back to the bottom returns you to the prompt. Selecting text with the mouse works as before. In a full-screen program (less, vim), the wheel still sends ↑ and ↓ to it. ([#334](https://github.com/paulm981/Submarine/issues/334))
+
 ## v0.5.2-fork.3
 
 - **Shorter server tabs when they're shared with an AI tab.** A tab where the AI may run commands without asking now shows only the amber AI icon, not words such as "read-only commands run". Hover over it to see what the AI may run there, or click it to change that. ([#327](https://github.com/paulm981/Submarine/issues/327))
