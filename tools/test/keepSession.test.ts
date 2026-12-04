@@ -107,6 +107,17 @@ describe("the sessions list", () => {
     expect(keptSessionLabel(row({ ours: false, name: "submarine-ffffffff-2" }))).toBe("submarine-ffffffff-2 (another saved server)");
   });
 
+  it("marks another computer's, and puts this computer's first (#338)", () => {
+    expect(keptSessionLabel(row({ terminal: 3, here: true }))).toBe("Session 3");
+    expect(keptSessionLabel(row({ terminal: 3, here: false }))).toBe("Session 3 (another computer)");
+    const sorted = sortKeptSessions([
+      row({ terminal: 1, here: false, name: "submarine-0123abcd-ffff0000-1" }),
+      row({ terminal: 2, here: true, name: "submarine-0123abcd-a1b2c3d4-2" }),
+      row({ ours: false, terminal: 1, name: "submarine-ffffffff-1" }),
+    ]);
+    expect(sorted.map((s) => s.name)).toEqual(["submarine-0123abcd-a1b2c3d4-2", "submarine-0123abcd-ffff0000-1", "submarine-ffffffff-1"]);
+  });
+
   it("says whether it's open, and when it started where that's known", () => {
     expect(keptSessionDetail(row({ attached: true }))).toBe("Open now");
     expect(keptSessionDetail(row({ created: 0 }))).toBe("Waiting");

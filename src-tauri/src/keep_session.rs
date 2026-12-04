@@ -12,11 +12,16 @@
 //! - **Nothing is installed on a server.** One quick exec per new terminal
 //!   asks which of tmux and screen it has and what's running (`PROBE`). With
 //!   neither, the terminal is a plain shell and says so.
-//! - **Names.** `submarine-<server>-<n>`: `<server>` is 8 hex digits of the
-//!   SHA-256 of the server's sync id, the same on all the user's computers so
-//!   a session left on another one is found; `<n>` is its slot, 1 to 16. A
-//!   new terminal takes the first slot no other terminal of this app shows,
-//!   a session waiting there (not shown anywhere) first, else a new one.
+//! - **Names.** `submarine-<server>-<computer>-<n>`: `<server>` is 8 hex
+//!   digits of the SHA-256 of the server's sync id, the same on all the
+//!   user's computers; `<computer>` is this computer's own 8 (DeviceKey,
+//!   #338), so a new terminal only ever picks up a session this computer
+//!   made, never one another computer or person left (they're in the
+//!   sessions list, to open on purpose); `<n>` is its slot, 1 to 16. A new
+//!   terminal takes the first slot no other terminal of this app shows, a
+//!   session waiting there (not shown anywhere) first, else a new one. Names
+//!   from before (`submarine-<server>-<n>`) are listed, opened and ended,
+//!   never made.
 //!   Only names of exactly that shape are ever listed, attached or ended, and
 //!   each goes on the command line single-quoted too; screen's by process id
 //!   as well, as screen matches a bare name by its start.
@@ -45,6 +50,10 @@ use crate::ssh_manager::SshState;
 const PREFIX: &str = "submarine-";
 /// Hex digits of the server's id in a name.
 const KEY_LEN: usize = 8;
+/// Hex digits of this computer's id in a name (#338).
+const DEVICE_LEN: usize = 8;
+/// Where this computer's id is kept, in the app's data folder: never synced.
+const DEVICE_FILE: &str = "keep-session-device";
 /// Sessions one server can keep.
 const SLOTS: u8 = 16;
 /// The longest sync id taken.
@@ -106,22 +115,86 @@ impl ServerKey {
     }
 }
 
-/// A kept session's name, `submarine-<8 hex>-<1..16>`: nothing else is one.
+/// This computer's part of its sessions' names (#338): 8 random hex digits,
+/// made once and kept in the app's data folder, never synced. A new terminal
+/// picks up only this computer's sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceKey(String);
+
+impl DeviceKey {
+    fn random() -> Self {
+        use rand::Rng as _;
+        let mut b = [0u8; DEVICE_LEN / 2];
+        rand::rng().fill_bytes(&mut b);
+        Self(hex::encode(b))
+    }
+
+    /// `s`, trimmed, if it is exactly one.
+    fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        (s.len() == DEVICE_LEN && is_hex(s)).then(|| Self(s.to_string()))
+    }
+}
+
+impl Default for DeviceKey {
+    fn default() -> Self {
+        Self::random()
+    }
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+static DEVICE: std::sync::OnceLock<DeviceKey> = std::sync::OnceLock::new();
+
+/// This computer's id: read from DEVICE_FILE, else made and saved there. One
+/// that can't be saved is this run's only (its sessions are then listed in
+/// Sessions… after a restart, not picked up).
+async fn this_device(app: &tauri::AppHandle) -> DeviceKey {
+    use tauri::Manager as _;
+    if let Some(d) = DEVICE.get() {
+        return d.clone();
+    }
+    let file = app.path().app_data_dir().ok().map(|d| d.join(DEVICE_FILE));
+    let found = tauri::async_runtime::spawn_blocking(move || {
+        let file = file?;
+        if let Some(d) = std::fs::read_to_string(&file).ok().as_deref().and_then(DeviceKey::parse) {
+            return Some(d);
+        }
+        let d = DeviceKey::random();
+        std::fs::create_dir_all(file.parent()?).ok()?;
+        std::fs::write(&file, &d.0).ok()?;
+        Some(d)
+    })
+    .await
+    .ok()
+    .flatten();
+    DEVICE.get_or_init(|| found.unwrap_or_else(DeviceKey::random)).clone()
+}
+
+/// A kept session's name: `submarine-<server>-<computer>-<1..16>` (#338),
+/// or `submarine-<server>-<1..16>` from before, which is listed, opened and
+/// ended but never made. Nothing else is one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub(crate) struct SessionName(String);
 
 impl SessionName {
-    fn new(key: &ServerKey, slot: u8) -> Option<Self> {
-        (1..=SLOTS).contains(&slot).then(|| Self(format!("{PREFIX}{}-{slot}", key.0)))
+    fn new(key: &ServerKey, device: &DeviceKey, slot: u8) -> Option<Self> {
+        (1..=SLOTS).contains(&slot).then(|| Self(format!("{PREFIX}{}-{}-{slot}", key.0, device.0)))
     }
 
     /// `s` if it is exactly a kept session's name.
     pub(crate) fn parse(s: &str) -> Option<Self> {
         let rest = s.strip_prefix(PREFIX)?;
-        let (key, slot) = rest.split_at_checked(KEY_LEN)?;
-        let slot = slot.strip_prefix('-')?;
-        let ok = key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        let (key, rest) = rest.split_at_checked(KEY_LEN)?;
+        let rest = rest.strip_prefix('-')?;
+        let slot = match rest.split_at_checked(DEVICE_LEN) {
+            Some((device, tail)) if tail.starts_with('-') && is_hex(device) => &tail[1..],
+            _ => rest,
+        };
+        let ok = is_hex(key)
             && matches!(slot.as_bytes(), [b'1'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'])
             && slot.parse::<u8>().is_ok_and(|n| n <= SLOTS);
         ok.then(|| Self(s.to_string()))
@@ -131,8 +204,13 @@ impl SessionName {
         &self.0[PREFIX.len()..PREFIX.len() + KEY_LEN]
     }
 
+    /// The computer that made it; None for a name from before (#338).
+    fn device(&self) -> Option<&str> {
+        self.0[PREFIX.len() + KEY_LEN + 1..].split_once('-').map(|(d, _)| d)
+    }
+
     fn slot(&self) -> u8 {
-        self.0[PREFIX.len() + KEY_LEN + 1..].parse().unwrap_or(0)
+        self.0.rsplit('-').next().and_then(|s| s.parse().ok()).unwrap_or(0)
     }
 }
 
@@ -300,6 +378,8 @@ enum Want {
 
 #[derive(Default)]
 struct Registry {
+    /// This computer's id (this_device), set before a terminal starts.
+    device: DeviceKey,
     /// Tabs that keep their terminals' sessions, with their server's key.
     tabs: HashMap<String, ServerKey>,
     terminals: HashMap<String, Kept>,
@@ -326,7 +406,7 @@ impl Registry {
     /// else the first with none.
     fn free_name(&self, key: &ServerKey, terminal: &str, probe: &Probe) -> Option<SessionName> {
         let free: Vec<SessionName> = (1..=SLOTS)
-            .filter_map(|slot| SessionName::new(key, slot))
+            .filter_map(|slot| SessionName::new(key, &self.device, slot))
             .filter(|name| !self.terminals.iter().any(|(id, kept)| id != terminal && !kept.ended && kept.name == *name))
             .collect();
         let listed = |name: &SessionName| probe.sessions.iter().find(|l| l.name == *name);
@@ -505,9 +585,11 @@ pub(crate) async fn start(app: &tauri::AppHandle, session: &crate::SessionHandle
     let start = if want == Want::Plain {
         Start::default()
     } else {
+        let device = this_device(app).await;
         let out = crate::exec_with_stdin_capture_upto(session, &probe_command(), None, PROBE_SECS, PROBE_MAX_BYTES).await;
         let probe = out.ok().as_deref().and_then(parse_probe);
         let mut reg = registry();
+        reg.device = device;
         let start = decide(&mut reg, tab, terminal_id, want, probe.as_ref());
         reg.notes.remove(terminal_id);
         if let Some(note) = start.note {
@@ -645,6 +727,9 @@ pub(crate) struct SessionRow {
     /// its terminal's number.
     ours: bool,
     terminal: u8,
+    /// Made by this computer (#338): one of another computer's, or from
+    /// before, isn't picked up by a new terminal, only opened from the list.
+    here: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -654,12 +739,13 @@ pub(crate) struct SessionList {
     sessions: Vec<SessionRow>,
 }
 
-fn session_list(probe: Probe, key: Option<&ServerKey>) -> SessionList {
+fn session_list(probe: Probe, key: Option<&ServerKey>, device: &DeviceKey) -> SessionList {
     let sessions = probe
         .sessions
         .into_iter()
         .map(|l| SessionRow {
             ours: key.is_some_and(|k| l.name.key() == k.0),
+            here: l.name.device() == Some(device.0.as_str()),
             terminal: l.name.slot(),
             name: l.name,
             pid: l.pid,
@@ -677,11 +763,12 @@ async fn connection(state: &SshState, session_id: &str) -> Result<crate::Session
 
 /// The kept sessions running on the tab's server.
 #[tauri::command]
-pub(crate) async fn keep_session_list(state: tauri::State<'_, SshState>, session_id: String, server_uuid: Option<String>) -> Result<SessionList, String> {
+pub(crate) async fn keep_session_list(app: tauri::AppHandle, state: tauri::State<'_, SshState>, session_id: String, server_uuid: Option<String>) -> Result<SessionList, String> {
+    let device = this_device(&app).await;
     let session = connection(&state, &session_id).await?;
     let out = crate::exec_with_stdin_capture_upto(&session, &probe_command(), None, PROBE_SECS, PROBE_MAX_BYTES).await?;
     let probe = parse_probe(&out).ok_or("The server didn't say which sessions it has")?;
-    Ok(session_list(probe, server_uuid.as_deref().and_then(ServerKey::of).as_ref()))
+    Ok(session_list(probe, server_uuid.as_deref().and_then(ServerKey::of).as_ref(), &device))
 }
 
 /// Ends a kept session for good: what runs in it stops.
@@ -748,8 +835,17 @@ mod tests {
         ServerKey::of("6f1c2a52-8b9e-4c1f-9d3a-0e5b7c4d2f10").unwrap()
     }
 
+    /// This computer, in the tests.
+    fn device() -> DeviceKey {
+        DeviceKey::parse("a1b2c3d4").unwrap()
+    }
+
+    fn test_reg() -> Registry {
+        Registry { device: device(), ..Default::default() }
+    }
+
     fn name(slot: u8) -> SessionName {
-        SessionName::new(&key(), slot).unwrap()
+        SessionName::new(&key(), &device(), slot).unwrap()
     }
 
     /// The wheel's command (#334): its words quoted, its count kept to
@@ -769,7 +865,7 @@ mod tests {
     /// its own, not one already ended or not started; the tab no longer keeps.
     #[test]
     fn a_closing_tab_hands_over_its_sessions() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         reg.set_tab("s1", Some(key()), &["a".into(), "b".into(), "c".into()]).unwrap();
         let kept = |tab: &str, slot, tool, ended| Kept { tab: tab.into(), name: name(slot), running: true, pinned: false, ended, tool };
         reg.keep("a", kept("s1", 1, Some(Tool::Tmux), false)).unwrap();
@@ -790,7 +886,7 @@ mod tests {
     /// choice off leaves them running.
     #[test]
     fn a_terminal_closed_in_an_open_tab_ends_only_its_own() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         let open: Vec<String> = vec!["a".into(), "b".into()];
         reg.set_tab("s1", Some(key()), &open).unwrap();
         for (id, slot) in [("a", 1), ("b", 2)] {
@@ -843,7 +939,7 @@ mod tests {
     /// Only a terminal kept in tmux, and not ended, is scrolled that way.
     #[test]
     fn only_a_terminal_kept_in_tmux_scrolls_its_tmux() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         let kept = |tool, ended| Kept { tab: "s1".into(), name: name(1), running: true, pinned: false, ended, tool };
         reg.keep("tmux", kept(Some(Tool::Tmux), false)).unwrap();
         reg.keep("screen", kept(Some(Tool::Screen), false)).unwrap();
@@ -920,8 +1016,9 @@ mod tests {
     fn a_name_comes_from_the_servers_sync_id() {
         let n = name(1);
         // The same id makes the same name, on any computer.
-        assert_eq!(n, SessionName::new(&ServerKey::of(" 6f1c2a52-8b9e-4c1f-9d3a-0e5b7c4d2f10 ").unwrap(), 1).unwrap());
-        assert_eq!(n.0.len(), PREFIX.len() + KEY_LEN + 2);
+        assert_eq!(n, SessionName::new(&ServerKey::of(" 6f1c2a52-8b9e-4c1f-9d3a-0e5b7c4d2f10 ").unwrap(), &device(), 1).unwrap());
+        assert_eq!(n.0.len(), PREFIX.len() + KEY_LEN + 1 + DEVICE_LEN + 2);
+        assert_eq!(n.device(), Some("a1b2c3d4"));
         assert!(n.0.starts_with("submarine-") && n.0.ends_with("-1"));
         assert_eq!(SessionName::parse(&n.0), Some(n.clone()));
         assert_eq!((n.key(), n.slot()), (&key().0[..], 1));
@@ -931,11 +1028,76 @@ mod tests {
         assert_eq!(ServerKey::of(""), None);
         assert_eq!(ServerKey::of("   "), None);
         assert_eq!(ServerKey::of(&"a".repeat(MAX_UUID + 1)), None);
-        assert_eq!(SessionName::new(&key(), 0), None);
-        assert_eq!(SessionName::new(&key(), 17), None);
+        assert_eq!(SessionName::new(&key(), &device(), 0), None);
+        assert_eq!(SessionName::new(&key(), &device(), 17), None);
         assert_eq!(name(9).slot(), 9);
         assert_eq!(name(16).slot(), 16);
         assert!(name(16).0.ends_with("-16"));
+    }
+
+    /// Names with this computer's part (#338), and the old ones: both are
+    /// names; nothing in between is.
+    #[test]
+    fn a_name_has_its_computer_or_is_from_before() {
+        let n = SessionName::parse("submarine-0123abcd-a1b2c3d4-7").unwrap();
+        assert_eq!((n.key(), n.device(), n.slot()), ("0123abcd", Some("a1b2c3d4"), 7));
+        let old = SessionName::parse("submarine-0123abcd-7").unwrap();
+        assert_eq!((old.key(), old.device(), old.slot()), ("0123abcd", None, 7));
+        for bad in [
+            "submarine-0123abcd-a1b2c3d4-",
+            "submarine-0123abcd-a1b2c3d4-0",
+            "submarine-0123abcd-a1b2c3d4-17",
+            "submarine-0123abcd-A1B2C3D4-1",
+            "submarine-0123abcd-a1b2c3d-1",
+            "submarine-0123abcd-a1b2c3d4x-1",
+            "submarine-0123abcd-a1b2c3d4-1-1",
+            "submarine-0123abcd-a1b2;id;-1",
+        ] {
+            assert_eq!(SessionName::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(DeviceKey::parse(" a1b2c3d4\n"), Some(device()));
+        for bad in ["", "a1b2c3d", "a1b2c3d4e", "A1B2C3D4", "a1b2 3d4"] {
+            assert_eq!(DeviceKey::parse(bad), None, "{bad:?}");
+        }
+        let r = DeviceKey::random();
+        assert_eq!(DeviceKey::parse(&r.0), Some(r));
+    }
+
+    /// A new terminal picks up only a session this computer left (#338):
+    /// not another computer's, nor one from before, even waiting; and its
+    /// slots are its own, so another computer's in slot 1 doesn't take it.
+    #[test]
+    fn a_new_terminal_picks_up_only_this_computers_sessions() {
+        let other_pc = SessionName::new(&key(), &DeviceKey::parse("ffff0000").unwrap(), 1).unwrap();
+        let old = SessionName::parse(&format!("{PREFIX}{}-2", key().0)).unwrap();
+        let waiting = |names: &[&SessionName]| Probe {
+            tool: Some(Tool::Tmux),
+            sessions: names.iter().map(|n| Listed { name: (*n).clone(), pid: None, created: None, attached: false }).collect(),
+            complete: true,
+        };
+        let mut reg = test_reg();
+        reg.set_tab("s1", Some(key()), &["t".into()]).unwrap();
+        let want = reg.want("s1", "t");
+        let s = decide(&mut reg, "s1", "t", want, Some(&waiting(&[&other_pc, &old])));
+        assert_eq!(reg.terminals["t"].name, name(1), "a new session of this computer's, in its own slot 1");
+        assert!(!reg.terminals["t"].running);
+        assert_eq!(s.command.unwrap(), format!("tmux -u new-session -A -s '{}'", name(1).0));
+        // One this computer left waiting is picked up.
+        let mut reg = test_reg();
+        reg.set_tab("s1", Some(key()), &["t".into()]).unwrap();
+        let want = reg.want("s1", "t");
+        decide(&mut reg, "s1", "t", want, Some(&waiting(&[&other_pc, &name(3)])));
+        assert_eq!(reg.terminals["t"].name, name(3));
+        assert!(reg.terminals["t"].running);
+    }
+
+    /// The list says which sessions this computer made.
+    #[test]
+    fn the_list_marks_this_computers_sessions() {
+        let other_pc = SessionName::new(&key(), &DeviceKey::parse("ffff0000").unwrap(), 1).unwrap();
+        let old = SessionName::parse(&format!("{PREFIX}{}-2", key().0)).unwrap();
+        let list = session_list(probe(Some(Tool::Tmux), &[&name(3), &other_pc, &old], true), Some(&key()), &device());
+        assert_eq!(list.sessions.iter().map(|r| (r.here, r.ours, r.terminal)).collect::<Vec<_>>(), vec![(true, true, 3), (false, true, 1), (false, true, 2)]);
     }
 
     #[test]
@@ -1098,7 +1260,7 @@ mod tests {
 
     #[test]
     fn a_tab_that_doesnt_keep_sessions_starts_a_plain_shell() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         assert_eq!(reg.want("s1", "s1-term-0"), Want::Plain);
         reg.set_tab("s1", ServerKey::of(""), &[]).unwrap();
         assert_eq!(reg.want("s1", "s1-term-0"), Want::Plain);
@@ -1106,7 +1268,7 @@ mod tests {
 
     #[test]
     fn terminals_take_the_first_free_names_and_keep_them() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         let open = ["s1-term-0".to_string(), "s1-term-1".to_string()];
         reg.set_tab("s1", Some(key()), &open).unwrap();
         let p = probe(Some(Tool::Tmux), &[], true);
@@ -1135,7 +1297,7 @@ mod tests {
 
     #[test]
     fn a_waiting_session_is_picked_up_first_and_one_shown_elsewhere_is_left() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         reg.set_tab("s1", Some(key()), &["s1-term-0".into(), "s1-term-1".into()]).unwrap();
         // 1 is shown on another computer, 3 waits, 2 isn't there.
         let mut p = probe(Some(Tool::Tmux), &[&name(1), &name(3)], true);
@@ -1153,7 +1315,7 @@ mod tests {
 
     #[test]
     fn sixteen_at_most() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         let open: Vec<String> = (0..17).map(|i| format!("s1-term-{i}")).collect();
         reg.set_tab("s1", Some(key()), &open).unwrap();
         let p = probe(Some(Tool::Tmux), &[], true);
@@ -1169,7 +1331,7 @@ mod tests {
 
     #[test]
     fn on_connect_commands_go_only_into_a_new_session() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         reg.set_tab("s1", Some(key()), &["s1-term-0".into()]).unwrap();
         let t = "s1-term-0";
         // New: made, so the commands are typed.
@@ -1186,9 +1348,9 @@ mod tests {
         decide(&mut reg, "s1", t, want, Some(&probe(Some(Tool::Tmux), &[], false)));
         assert!(reg.terminals[t].running);
         // Another server's session of the same number isn't this one.
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         reg.set_tab("s1", Some(key()), &[t.into()]).unwrap();
-        let other = SessionName::new(&ServerKey::of("other").unwrap(), 1).unwrap();
+        let other = SessionName::new(&ServerKey::of("other").unwrap(), &device(), 1).unwrap();
         let want = reg.want("s1", t);
         decide(&mut reg, "s1", t, want, Some(&probe(Some(Tool::Tmux), &[&other], true)));
         assert_eq!(reg.terminals[t].name, name(1));
@@ -1201,7 +1363,7 @@ mod tests {
 
     #[test]
     fn a_session_ended_with_exit_is_never_made_anew() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         reg.set_tab("s1", Some(key()), &["s1-term-0".into(), "s1-term-1".into()]).unwrap();
         let t = "s1-term-0";
         let want = reg.want("s1", t);
@@ -1223,7 +1385,7 @@ mod tests {
 
     #[test]
     fn screen_attaches_by_process_id_when_running() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         reg.set_tab("s1", Some(key()), &["s1-term-0".into(), "s1-term-1".into()]).unwrap();
         let want = reg.want("s1", "s1-term-0");
         let s = decide(&mut reg, "s1", "s1-term-0", want, Some(&probe(Some(Tool::Screen), &[&name(1)], true)));
@@ -1235,7 +1397,7 @@ mod tests {
 
     #[test]
     fn neither_or_no_answer_is_a_plain_shell_with_a_note() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         reg.set_tab("s1", Some(key()), &["s1-term-0".into()]).unwrap();
         let want = reg.want("s1", "s1-term-0");
         let s = decide(&mut reg, "s1", "s1-term-0", want, Some(&probe(None, &[], true)));
@@ -1250,7 +1412,7 @@ mod tests {
 
     #[test]
     fn turning_it_off_leaves_only_what_was_opened_from_the_list() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         let open = ["s1-term-0".to_string(), "s1-term-1".to_string()];
         reg.set_tab("s1", Some(key()), &open).unwrap();
         let picked = SessionName::parse("submarine-0123abcd-4").unwrap();
@@ -1287,7 +1449,7 @@ mod tests {
 
     #[test]
     fn the_registry_is_bounded() {
-        let mut reg = Registry::default();
+        let mut reg = test_reg();
         for i in 0..MAX_TABS {
             reg.set_tab(&format!("s{i}"), Some(key()), &[]).unwrap();
         }
@@ -1309,13 +1471,13 @@ mod tests {
 
     #[test]
     fn the_list_marks_this_servers_sessions() {
-        let other = SessionName::new(&ServerKey::of("other").unwrap(), 4).unwrap();
-        let list = session_list(probe(Some(Tool::Tmux), &[&name(2), &other], true), Some(&key()));
+        let other = SessionName::new(&ServerKey::of("other").unwrap(), &device(), 4).unwrap();
+        let list = session_list(probe(Some(Tool::Tmux), &[&name(2), &other], true), Some(&key()), &device());
         assert_eq!(list.tool, Some(Tool::Tmux));
         assert_eq!(list.sessions.iter().map(|r| (r.ours, r.terminal)).collect::<Vec<_>>(), vec![(true, 2), (false, 4)]);
         let json = serde_json::to_value(&list).unwrap();
         assert_eq!(json["tool"], "tmux");
         assert_eq!(json["sessions"][0]["name"], name(2).0);
-        assert_eq!(serde_json::to_value(session_list(probe(None, &[], true), None)).unwrap()["tool"], serde_json::Value::Null);
+        assert_eq!(serde_json::to_value(session_list(probe(None, &[], true), None, &device())).unwrap()["tool"], serde_json::Value::Null);
     }
 }
