@@ -22,7 +22,7 @@ export const SHOW_SESSIONS = "submarine-kept-sessions-show";
 export const KEPT_EVENT = "keep-session";
 
 export type ShowSessions = { uuid: string; claimed: boolean };
-export type KeptNews = { terminalId: string; kept: boolean };
+export type KeptNews = { terminalId: string; kept: boolean; tool?: "tmux" | "screen" | null };
 export type KeepOverride = "default" | "always" | "never";
 
 /** Whether a server's terminals keep their session: its own choice, else
