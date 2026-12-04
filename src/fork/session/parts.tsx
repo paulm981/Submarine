@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { Bot, Columns, Container, Rows, Sparkles, SplitSquareHorizontal, TerminalSquare } from "lucide-react";
-import { KeptMark } from "../../components/KeptSessions";
+import { KeptMark, KeptTermItems } from "../../components/KeptSessions";
 import { reorderById } from "../../ui/tabDrag";
 import { COMPACT_TAB_NAME, NewsDot } from "../../ui/tabStyle";
 import type { JumpGone, ShareWithAi } from "./hooks";
@@ -203,14 +203,15 @@ export const AiBesideItems = ({ share, status, isCompact }: { share: ShareWithAi
 );
 
 /** A terminal tab's menu: moving the tab without dragging it (keyboard,
- *  touchpad). */
+ *  touchpad), and a kept terminal's session (KeptTermItems). */
 export const TermMoveItems = ({ terminals, termId, setTerminals, close }: {
   terminals: SessionTerminal[];
   termId: string;
   setTerminals: Dispatch<SetStateAction<SessionTerminal[]>>;
   close: () => void;
 }) => {
-  if (terminals.length <= 1) return null;
+  const kept = <KeptTermItems terminalId={termId} close={close} />;
+  if (terminals.length <= 1) return kept;
   const at = terminals.findIndex(t => t.id === termId);
   const moveTo = (to: number) => {
     setTerminals(prev => reorderById(prev, termId, terminals[to].id, to > at));
@@ -225,6 +226,7 @@ export const TermMoveItems = ({ terminals, termId, setTerminals, close }: {
       <button disabled={at >= terminals.length - 1} onClick={() => moveTo(at + 1)} className={item}>
         <span className="flex-1">Move right</span>
       </button>
+      {kept}
     </>
   );
 };

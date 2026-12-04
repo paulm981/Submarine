@@ -6,6 +6,7 @@ import type { HighlightStream } from '../../ui/highlight';
 import { useRootInvoke } from '../../ui/rootInvoke';
 import { setLooking } from '../../ui/terminalActivity';
 import { writeTerminal } from '../../util/terminalWrite';
+import { leaveFirst } from './keptScroll';
 import { LOCAL_COMMANDS, SHELL_FIRST_OUTPUT_MS, SHELL_READY_CAP_MS, SSH_COMMANDS } from './rules';
 import { markContainer } from './fileMenu';
 
@@ -56,9 +57,14 @@ export const useTerminal = ({
   // original project's writer (util/terminalWrite: one write at a time, in
   // order, held while the shell opens); a shell on this computer's straight to
   // it, as it has its own command.
-  const write = (bytes: number[]) => {
+  const send = (bytes: number[]) => {
     if (local) invoke(LOCAL_COMMANDS.write, { terminalId, data: bytes }).catch(console.error);
     else writeTerminal(terminalId, bytes);
+  };
+  // Scrolled back in a kept terminal, tmux's copy mode would take the keys:
+  // it's left first (keptScroll.ts, #338 review). One Set lookup otherwise.
+  const write = (bytes: number[]) => {
+    if (!leaveFirst(terminalId, bytes, send)) send(bytes);
   };
 
   // What draws this terminal's output (set up with its xterm, mountTerminal).

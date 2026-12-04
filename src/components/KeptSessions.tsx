@@ -6,9 +6,9 @@ import { History, Loader2, X } from "lucide-react";
 import { useFocusTrap } from "../ui/confirm";
 import { LearnMore } from "./settings/parts";
 import {
-  KEEP_CHANGED, KEPT_EVENT, SHOW_SESSIONS, firstKept, keepsSessions, keptSessionDetail, keptSessionLabel,
-  readKeepDefault, readKeepOverride, sortKeptSessions, writeKeepDefault, writeKeepOverride,
-  type KeepOverride, type KeptNews, type KeptSession, type KeptSessionList, type ShowSessions,
+  KEEP_CHANGED, KEPT_EVENT, SHOW_SESSIONS, SHOW_SESSIONS_OF_TERMINAL, firstKept, keepsSessions, keptSessionDetail, keptSessionLabel,
+  keptTermSummary, readKeepDefault, readKeepOverride, sortKeptSessions, writeKeepDefault, writeKeepOverride,
+  type KeepOverride, type KeptNews, type KeptSession, type KeptSessionList, type KeptTermState, type ShowSessions,
 } from "../util/keepSession";
 
 // Sessions that survive a reconnect (#126): the page's part. Nothing here
@@ -20,14 +20,16 @@ import {
 // - KeptSessions: mounted with each server tab (SessionView). Tells the
 //   backend whether the tab's terminals keep their sessions and which are
 //   open, says once ever what a kept session means, and shows the list.
-// - KeptMark: the mark on a kept terminal's tab.
+// - KeptMark: the mark on a kept terminal's tab, which says what it is when
+//   hovered; KeptTermItems: the same in the terminal tab's menu, with the
+//   server's sessions list.
 // - skipIfKept: on-connect commands only for a new session.
 // - KeepSessionSetting (Settings) and KeepSessionOverride (the server form).
 // - showKeptSessions: "Sessions…" in the session tree's server menu.
 
 type Tab = { id: string; serverName: string; serverUuid?: string | null; protocol?: string };
 
-type KeptState = { kept: boolean; running: boolean };
+type KeptState = KeptTermState;
 
 /** `run` (a terminal's on-connect commands), unless the terminal picked up a
  *  session that was still running: they're only for a new one. Done once
@@ -49,18 +51,22 @@ export function showKeptSessions(uuid: string): boolean {
   return detail.claimed;
 }
 
-/** Whether the backend says `terminalId` keeps its session, kept up to date:
- *  its news, and its shell ending (`exit` ends the session too). */
-function useKept(terminalId: string): boolean {
-  const [kept, setKept] = useState(false);
+/** What the backend says of `terminalId`'s kept session, kept up to date:
+ *  its news (asked again, for its number), and its shell ending (`exit`
+ *  ends the session too). Null when it isn't kept. */
+function useKept(terminalId: string): KeptState | null {
+  const [state, setState] = useState<KeptState | null>(null);
   useEffect(() => {
     let live = true;
-    invoke<KeptState>("keep_session_state", { terminalId }).then((s) => { if (live) setKept(s.kept); }, () => {});
+    const ask = () => invoke<KeptState>("keep_session_state", { terminalId }).then((s) => { if (live) setState(s.kept ? s : null); }, () => {});
+    ask();
     const offNews = listen<KeptNews>(KEPT_EVENT, (e) => {
-      if (e.payload?.terminalId === terminalId) setKept(!!e.payload.kept);
+      if (e.payload?.terminalId !== terminalId) return;
+      if (e.payload.kept) ask();
+      else setState(null);
     });
     const offEnd = listen<{ shell_ended?: boolean }>(`terminal-closed-${terminalId}`, (e) => {
-      if (e.payload?.shell_ended) setKept(false);
+      if (e.payload?.shell_ended) setState(null);
     });
     return () => {
       live = false;
@@ -68,17 +74,44 @@ function useKept(terminalId: string): boolean {
       offEnd.then((f) => f());
     };
   }, [terminalId]);
-  return kept;
+  return state;
 }
 
-/** A small mark on a kept terminal's tab. */
+/** A small mark on a kept terminal's tab; what the session is, and how it's
+ *  kept, when you hover (#338 review): there when looked for. */
 export function KeptMark({ terminalId }: { terminalId: string }) {
   const kept = useKept(terminalId);
   if (!kept) return null;
+  const summary = keptTermSummary(kept);
   return (
-    <span title="Keeps running on the server" aria-label="Keeps running on the server" className="shrink-0 text-primary/70">
+    <span title={`${summary} Right-click the tab for this server's sessions.`} aria-label={summary} className="shrink-0 text-primary/70">
       <History size={10} />
     </span>
+  );
+}
+
+/** The terminal tab's menu, for a kept terminal: what it is, and the
+ *  server's sessions (#338 review). Nothing for one that isn't kept. */
+export function KeptTermItems({ terminalId, close }: { terminalId: string; close: () => void }) {
+  const kept = useKept(terminalId);
+  if (!kept) return null;
+  return (
+    <div className="mt-1 pt-1 border-t border-white/5">
+      <div className="px-3 py-1 flex items-start gap-2 text-[10.5px] leading-snug text-zinc-400">
+        <History size={11} className="text-primary/70 shrink-0 mt-0.5" />
+        <span>{keptTermSummary(kept)}{kept.tool === "tmux" ? " Scroll back with the mouse wheel." : ""}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => {
+          window.dispatchEvent(new CustomEvent<string>(SHOW_SESSIONS_OF_TERMINAL, { detail: terminalId }));
+          close();
+        }}
+        className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
+      >
+        <span className="flex-1">Sessions on this server…</span>
+      </button>
+    </div>
   );
 }
 
@@ -105,11 +138,18 @@ export function KeptSessions({ session, terminals, openTerminal }: {
       d.claimed = true;
       setShown(true);
     };
+    // From one of this tab's terminal tabs' menus.
+    const showOfTerminal = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      if (ssh && terminalsRef.current.some((t) => t.id === id)) setShown(true);
+    };
     window.addEventListener(KEEP_CHANGED, changed);
     window.addEventListener(SHOW_SESSIONS, show);
+    window.addEventListener(SHOW_SESSIONS_OF_TERMINAL, showOfTerminal);
     return () => {
       window.removeEventListener(KEEP_CHANGED, changed);
       window.removeEventListener(SHOW_SESSIONS, show);
+      window.removeEventListener(SHOW_SESSIONS_OF_TERMINAL, showOfTerminal);
     };
   }, [uuid, ssh]);
 

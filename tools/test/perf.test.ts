@@ -111,8 +111,12 @@ const MOUNT = files["/src/fork/terminal/mount.ts"] ?? "";
 const typing = async (terminalId: string, local = false) => {
   const { LOCAL_COMMANDS } = await import("../../src/fork/terminal/rules");
   const { invoke } = await import("@tauri-apps/api/core");
-  const write = run<(bytes: number[]) => void>(await compiled(declaration(HOOKS, "write", "hooks.ts"), "write"),
-    { local, invoke, LOCAL_COMMANDS, writeTerminal, terminalId });
+  // The real check for a kept terminal scrolled back (keptScroll.ts): its
+  // cost is in the measure below.
+  const { leaveFirst } = await import("../../src/fork/terminal/keptScroll");
+  const writeCode = [declaration(HOOKS, "send", "hooks.ts"), declaration(HOOKS, "write", "hooks.ts")].join("\n");
+  const write = run<(bytes: number[]) => void>(await compiled(writeCode, "write"),
+    { local, invoke, LOCAL_COMMANDS, writeTerminal, terminalId, leaveFirst });
   const broadcast: number[][] = [];
   const kept: string[] = [];
   const env = {

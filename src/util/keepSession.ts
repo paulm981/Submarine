@@ -111,6 +111,8 @@ export type KeptSession = {
   /** Made by this computer (#338). Another computer's, or one from before,
    *  isn't picked up by a new terminal: it's opened from the list. */
   here?: boolean;
+  /** Named before sessions had a computer's part (#338). */
+  older?: boolean;
 };
 
 export type KeptSessionList = { tool: KeptTool | null; sessions: KeptSession[] };
@@ -118,7 +120,8 @@ export type KeptSessionList = { tool: KeptTool | null; sessions: KeptSession[] }
 /** What a session is called in the list. */
 export function keptSessionLabel(s: KeptSession): string {
   if (!s.ours) return `${s.name} (another saved server)`;
-  return s.here === false ? `Session ${s.terminal} (another computer)` : `Session ${s.terminal}`;
+  if (s.here !== false) return `Session ${s.terminal}`;
+  return s.older ? `Session ${s.terminal} (from an earlier version)` : `Session ${s.terminal} (another computer)`;
 }
 
 /** Whether it's open, and when it started where the server says. */
@@ -148,3 +151,19 @@ export function endKeptSessions(sessionIds: string[], end: (ids: string[]) => Pr
     new Promise<void>((done) => setTimeout(done, END_ON_CLOSE_MS)),
   ]);
 }
+
+/** A terminal's kept state (keep_session_state). */
+export type KeptTermState = { kept: boolean; running: boolean; tool?: KeptTool | null; session?: number };
+
+/** Show the sessions list of the tab that has this terminal (detail: its id),
+ *  from the terminal tab's menu. */
+export const SHOW_SESSIONS_OF_TERMINAL = "submarine-kept-sessions-of-terminal";
+
+/** What a kept terminal is, for its tab's mark and menu: there when looked
+ *  for, never in the way. */
+export function keptTermSummary(s: KeptTermState): string {
+  const where = s.tool ? ` in ${s.tool}` : "";
+  const which = s.session ? `Session ${s.session}` : "A session";
+  return `${which}, kept on the server${where}. A dropped connection leaves it running, and connecting again brings it back. Closing this terminal ends it.`;
+}
+

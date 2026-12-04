@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   firstKept, keepsSessions, keptSessionDetail, keptSessionLabel, readKeepDefault, readKeepOverride, resolveKeep,
-  sortKeptSessions, writeKeepDefault, writeKeepOverride, type KeptSession,
+  keptTermSummary, sortKeptSessions, writeKeepDefault, writeKeepOverride, type KeptSession,
 } from "../../src/util/keepSession";
 import {
   forgetSessionKeep, readAutoReconnect, readSendKeepalives, writeSessionKeep, AUTO_RECONNECT_KEY, SEND_KEEPALIVES_KEY,
@@ -116,6 +116,16 @@ describe("the sessions list", () => {
       row({ ours: false, terminal: 1, name: "submarine-ffffffff-1" }),
     ]);
     expect(sorted.map((s) => s.name)).toEqual(["submarine-0123abcd-a1b2c3d4-2", "submarine-0123abcd-ffff0000-1", "submarine-ffffffff-1"]);
+  });
+
+  it("says a session from before is from an earlier version", () => {
+    expect(keptSessionLabel(row({ terminal: 2, here: false, older: true }))).toBe("Session 2 (from an earlier version)");
+  });
+
+  it("tells, when looked for, which session a terminal is and how it's kept", () => {
+    expect(keptTermSummary({ kept: true, running: true, tool: "tmux", session: 3 })).toBe(
+      "Session 3, kept on the server in tmux. A dropped connection leaves it running, and connecting again brings it back. Closing this terminal ends it.");
+    expect(keptTermSummary({ kept: true, running: false })).toMatch(/^A session, kept on the server\. /);
   });
 
   it("says whether it's open, and when it started where that's known", () => {
