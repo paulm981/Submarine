@@ -21,7 +21,11 @@
 //!   each goes on the command line single-quoted too; screen's by process id
 //!   as well, as screen matches a bare name by its start.
 //! - **Ending is the user's:** `exit` in the shell ends the session, or End
-//!   in the sessions list. A terminal whose session is gone when it opens
+//!   in the sessions list, or closing it (#336): a closed tab ends its
+//!   terminals' sessions before its connection drops (`keep_session_close`),
+//!   and a terminal closed in a tab that stays open ends its own
+//!   (`keep_session_tab`). Only a dropped connection, Disconnect or locking
+//!   the profile leaves them running, to attach again. A terminal whose session is gone when it opens
 //!   again (a reconnect) gets a plain shell, never a session made anew.
 //! - **On-connect commands** go only into a new session, never typed into one
 //!   still running (`keep_session_state`).
@@ -333,6 +337,39 @@ impl Registry {
     }
 
 
+    /// The sessions of `tab`'s terminals, taken out: the tab is closing
+    /// (#336), and they end with it. Not one that ended already, nor one
+    /// whose tool the server hasn't said yet.
+    fn closing(&mut self, tab: &str) -> Vec<(Tool, SessionName)> {
+        self.tabs.remove(tab);
+        let mut ended = Vec::new();
+        self.terminals.retain(|_, k| {
+            if k.tab != tab {
+                return true;
+            }
+            if let (Some(tool), false) = (k.tool, k.ended) {
+                ended.push((tool, k.name.clone()));
+            }
+            false
+        });
+        ended
+    }
+
+    /// The sessions of `tab`'s terminals that closed while it stays open:
+    /// kept, no longer among `open`. None when `open` is empty: that's the
+    /// tab going (a close went through `closing` first; a lock or the window
+    /// closing leaves its sessions running).
+    fn closed_in(&self, tab: &str, open: &[String]) -> Vec<(Tool, SessionName)> {
+        if open.is_empty() {
+            return Vec::new();
+        }
+        self.terminals
+            .iter()
+            .filter(|(id, k)| k.tab == tab && !k.ended && !open.contains(id))
+            .filter_map(|(_, k)| k.tool.map(|t| (t, k.name.clone())))
+            .collect()
+    }
+
     /// A terminal the wheel scrolls in tmux (#334): kept, in tmux, its
     /// session still there. Its tab and session.
     fn scroll_target(&self, terminal: &str) -> Result<(String, SessionName), String> {
@@ -497,13 +534,80 @@ fn tell_page(app: &tauri::AppHandle, terminal_id: &str, kept: bool, tool: Option
 /// the terminals it has open. Sent when it opens, when either changes, and
 /// with `on` false and no terminals when it closes.
 #[tauri::command]
-pub(crate) fn keep_session_tab(session_id: String, server_uuid: Option<String>, on: bool, terminals: Vec<String>) -> Result<(), String> {
-    let tab = checked_id(&session_id)?;
+pub(crate) async fn keep_session_tab(state: tauri::State<'_, SshState>, session_id: String, server_uuid: Option<String>, on: bool, terminals: Vec<String>) -> Result<(), String> {
+    let closed = tab_update(&session_id, server_uuid.as_deref(), on, &terminals)?;
+    end_sessions(&state, tab_of(&session_id), &closed).await
+}
+
+/// keep_session_tab's checks and record: the sessions of terminals closed
+/// in a tab that stays open, which end (#336).
+fn tab_update(session_id: &str, server_uuid: Option<&str>, on: bool, terminals: &[String]) -> Result<Vec<(Tool, SessionName)>, String> {
+    let tab = checked_id(session_id)?;
     if terminals.len() > MAX_TAB_TERMINALS || terminals.iter().any(|t| checked_id(t).is_err()) {
         return Err("Too many terminals".into());
     }
-    let key = if on { server_uuid.as_deref().and_then(ServerKey::of) } else { None };
-    registry().set_tab(tab, key, &terminals)
+    let key = if on { server_uuid.and_then(ServerKey::of) } else { None };
+    let mut reg = registry();
+    let closed = reg.closed_in(tab, terminals);
+    reg.set_tab(tab, key, terminals)?;
+    Ok(closed)
+}
+
+/// Tabs closing (#336): each one's kept sessions end, before the page drops
+/// its connection. Best-effort: a tab whose server doesn't answer keeps its
+/// sessions (the page waits only so long), and they're listed in Sessions….
+#[tauri::command]
+pub(crate) async fn keep_session_close(state: tauri::State<'_, SshState>, session_ids: Vec<String>) -> Result<(), String> {
+    if session_ids.len() > MAX_TABS || session_ids.iter().any(|t| checked_id(t).is_err()) {
+        return Err("Too many tabs".into());
+    }
+    let closing: Vec<(String, Vec<(Tool, SessionName)>)> = {
+        let mut reg = registry();
+        session_ids.iter().map(|tab| (tab.clone(), reg.closing(tab))).filter(|(_, c)| !c.is_empty()).collect()
+    };
+    // All servers at once: the page waits only so long for the lot.
+    let mut ends = tokio::task::JoinSet::new();
+    for (tab, closed) in closing {
+        let Ok(session) = connection(&state, &tab).await else { continue };
+        ends.spawn(async move { end_on(&session, &closed).await });
+    }
+    while let Some(r) = ends.join_next().await {
+        if let Ok(Err(e)) = r {
+            crate::applog::write_line("keep", &format!("a closed tab's sessions didn't end: {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// One command that ends `closed` (#336), all of them: tmux's by name,
+/// screen's by process id from `probe` (one left out when its id isn't
+/// known). None for nothing to end.
+fn end_all_command(closed: &[(Tool, SessionName)], probe: Option<&Probe>) -> Option<String> {
+    let pid = |name: &SessionName| probe.and_then(|p| p.sessions.iter().find(|l| l.name == *name)).and_then(|l| l.pid);
+    let commands: Vec<String> = closed.iter().filter_map(|(tool, name)| end_command(*tool, name, pid(name)).ok()).collect();
+    (!commands.is_empty()).then(|| commands.join("; "))
+}
+
+/// End `closed` on `tab`'s server: one exec (two where screen needs its
+/// process ids first).
+async fn end_sessions(state: &SshState, tab: &str, closed: &[(Tool, SessionName)]) -> Result<(), String> {
+    if closed.is_empty() {
+        return Ok(());
+    }
+    end_on(&connection(state, tab).await?, closed).await
+}
+
+/// end_sessions on its server's connection.
+async fn end_on(session: &crate::SessionHandleArc, closed: &[(Tool, SessionName)]) -> Result<(), String> {
+    let probe = if closed.iter().any(|(t, _)| *t == Tool::Screen) {
+        let out = crate::exec_with_stdin_capture_upto(session, &probe_command(), None, PROBE_SECS, PROBE_MAX_BYTES).await?;
+        parse_probe(&out)
+    } else {
+        None
+    };
+    let Some(command) = end_all_command(closed, probe.as_ref()) else { return Ok(()) };
+    crate::exec_with_stdin_capture_upto(session, &command, None, PROBE_SECS, 4096).await?;
+    Ok(())
 }
 
 /// A new terminal of this tab, about to open, shows the session `name`
@@ -659,6 +763,81 @@ mod tests {
         let down = scroll_command(&n, -100_000).unwrap();
         assert!(down.contains("'down'") && down.contains(&format!("'{MAX_SCROLL}'")), "{down}");
         assert!(!up.contains('\n'));
+    }
+
+    /// A closing tab (#336) gives up its terminals' sessions to end: only
+    /// its own, not one already ended or not started; the tab no longer keeps.
+    #[test]
+    fn a_closing_tab_hands_over_its_sessions() {
+        let mut reg = Registry::default();
+        reg.set_tab("s1", Some(key()), &["a".into(), "b".into(), "c".into()]).unwrap();
+        let kept = |tab: &str, slot, tool, ended| Kept { tab: tab.into(), name: name(slot), running: true, pinned: false, ended, tool };
+        reg.keep("a", kept("s1", 1, Some(Tool::Tmux), false)).unwrap();
+        reg.keep("b", kept("s1", 2, Some(Tool::Screen), false)).unwrap();
+        reg.keep("c", kept("s1", 3, Some(Tool::Tmux), true)).unwrap();
+        reg.keep("d", kept("s1", 4, None, false)).unwrap();
+        reg.keep("other", kept("s2", 5, Some(Tool::Tmux), false)).unwrap();
+        let mut ended = reg.closing("s1");
+        ended.sort_by_key(|(_, n)| n.0.clone());
+        assert_eq!(ended, vec![(Tool::Tmux, name(1)), (Tool::Screen, name(2))]);
+        assert!(!reg.tabs.contains_key("s1"));
+        assert_eq!(reg.terminals.keys().collect::<Vec<_>>(), vec!["other"]);
+        assert!(reg.closing("s1").is_empty(), "twice ends nothing more");
+    }
+
+    /// A terminal closed in a tab that stays open ends its own session; the
+    /// tab going (no terminals: a lock, the window) ends none; turning the
+    /// choice off leaves them running.
+    #[test]
+    fn a_terminal_closed_in_an_open_tab_ends_only_its_own() {
+        let mut reg = Registry::default();
+        let open: Vec<String> = vec!["a".into(), "b".into()];
+        reg.set_tab("s1", Some(key()), &open).unwrap();
+        for (id, slot) in [("a", 1), ("b", 2)] {
+            reg.keep(id, Kept { tab: "s1".into(), name: name(slot), running: false, pinned: false, ended: false, tool: Some(Tool::Tmux) }).unwrap();
+        }
+        assert!(reg.closed_in("s1", &open).is_empty());
+        assert_eq!(reg.closed_in("s1", &["a".into()]), vec![(Tool::Tmux, name(2))]);
+        assert!(reg.closed_in("s1", &[]).is_empty());
+        // Off: the tab's terminals stay open, so nothing is closed.
+        assert!(reg.closed_in("s1", &open).is_empty());
+        reg.set_tab("s1", None, &open).unwrap();
+        assert!(reg.terminals.is_empty(), "off: no longer kept, left running");
+    }
+
+    #[test]
+    fn closed_sessions_end_in_one_command() {
+        assert_eq!(end_all_command(&[], None), None);
+        let both = end_all_command(&[(Tool::Tmux, name(1)), (Tool::Tmux, name(2))], None).unwrap();
+        assert_eq!(both, format!("tmux kill-session -t '{}'; tmux kill-session -t '{}'", name(1).0, name(2).0));
+        // screen by its process id; without one it's left out.
+        assert_eq!(end_all_command(&[(Tool::Screen, name(3))], None), None);
+        let probe = parse_probe(&format!("__SUB_KEEP:screen\n\t4242.{}\t(Detached)\n__SUB_KEEP:end\n", name(3).0));
+        let cmd = end_all_command(&[(Tool::Screen, name(3))], probe.as_ref()).unwrap();
+        assert_eq!(cmd, format!("screen -S '4242.{}' -X quit", name(3).0));
+    }
+
+    /// The command against a real tmux: the closed sessions end, another
+    /// one stays.
+    #[cfg(unix)]
+    #[test]
+    fn closing_ends_a_real_tmux_session() {
+        use std::process::Command;
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sub-tmux-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |prog: &str, args: &[&str]| Command::new(prog).args(args).env("TMUX_TMPDIR", &dir).env_remove("TMUX").output().unwrap();
+        for slot in [1, 2, 3] {
+            run("tmux", &["new-session", "-d", "-s", &name(slot).0, "sleep 30"]);
+        }
+        let cmd = end_all_command(&[(Tool::Tmux, name(1)), (Tool::Tmux, name(2))], None).unwrap();
+        run("sh", &["-c", &cmd]);
+        let left = String::from_utf8_lossy(&run("tmux", &["list-sessions", "-F", "#{session_name}"]).stdout).to_string();
+        assert_eq!(left.trim(), name(3).0);
+        run("tmux", &["kill-server"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only a terminal kept in tmux, and not ended, is scrolled that way.
@@ -1099,8 +1278,8 @@ mod tests {
         assert!(keep_session_open("s-x".into(), "s-x-term-1".into(), "submarine-0123abcd-1;reboot".into()).is_err());
         assert!(keep_session_open(String::new(), "t".into(), "submarine-0123abcd-1".into()).is_err());
         assert!(keep_session_open("s".into(), "t".repeat(MAX_ID + 1), "submarine-0123abcd-1".into()).is_err());
-        assert!(keep_session_tab("s-y".into(), Some("u".into()), true, vec![String::new()]).is_err());
-        assert!(keep_session_tab("s-y".into(), Some("u".into()), true, vec!["t".into(); MAX_TAB_TERMINALS + 1]).is_err());
+        assert!(tab_update("s-y", Some("u"), true, &[String::new()]).is_err());
+        assert!(tab_update("s-y", Some("u"), true, &vec!["t".into(); MAX_TAB_TERMINALS + 1]).is_err());
         assert_eq!(keep_session_state("nothing-like-it".into()), KeptState::default());
         assert_eq!(tab_of("s1::term-s1-term-3"), "s1");
         assert_eq!(tab_of("s1"), "s1");

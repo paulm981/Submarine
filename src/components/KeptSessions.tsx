@@ -12,8 +12,10 @@ import {
 } from "../util/keepSession";
 
 // Sessions that survive a reconnect (#126): the page's part. Nothing here
-// ever asks: a closed tab detaches, a reconnect attaches again, and a
-// session ends when the user types `exit` in it or ends it in the list.
+// ever asks: a dropped connection leaves it running and a reconnect
+// attaches again; a session ends when the user types `exit` in it, ends it
+// in the list, or closes its tab or terminal (#336, useCloseSessions and
+// keep_session_tab).
 //
 // - KeptSessions: mounted with each server tab (SessionView). Tells the
 //   backend whether the tab's terminals keep their sessions and which are
@@ -147,7 +149,7 @@ export function KeptSessions({ session, terminals, openTerminal }: {
           className="fixed bottom-6 right-6 z-[9999] max-w-[320px] px-3 py-2 rounded-lg bg-shade-15151a border border-primary/30 shadow-2xl text-[12px] text-zinc-200 flex items-start gap-2 cursor-default"
         >
           <History size={13} className="text-primary shrink-0 mt-0.5" />
-          <span>This session keeps running on the server. Type exit to end it.</span>
+          <span>This session keeps running on the server if the connection drops. Closing the tab, or typing exit, ends it.</span>
         </div>,
         document.body,
       )}
@@ -286,7 +288,7 @@ export function KeepSessionSetting() {
         <div className="min-w-0">
           <div className="text-sm font-semibold text-zinc-100">Keep sessions between connections</div>
           <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
-            A dropped connection or a closed tab leaves the terminal running, and connecting again takes you back.
+            A dropped connection leaves the terminal running, and connecting again takes you back. Closing the tab ends it.
           </p>
           <LearnMore>
             New terminals run in tmux on the server, or screen where there's no tmux, so sleep leaves them running
