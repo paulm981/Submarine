@@ -9,6 +9,12 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.5.2-fork.6
+
+- **Each computer keeps its own sessions.** A new terminal used to pick up any kept session waiting on that server, including one another computer, or another person on the same login, left behind after a dropped connection: you could land in someone else's shell. Now each computer only picks up its own. Another computer's sessions are in **Sessions…**, marked "another computer", for you to open on purpose. Sessions started before this update are listed there too. ([#338](https://github.com/paulm981/Submarine/issues/338))
+- **Typing works right after scrolling back in a kept terminal.** Scrolled back with the mouse wheel, tmux used to swallow what you typed until you scrolled to the bottom. Now your keys go to the shell, and tmux leaves its scroll-back first. Scrolling also keeps working after a connection hiccup. ([#340](https://github.com/paulm981/Submarine/issues/340))
+- **See which session a kept terminal is.** Hover over the small mark on its tab, or right-click the tab: it says which session it is, that a dropped connection keeps it running, and that closing ends it. The right-click menu also opens the server's sessions. Sessions from before the last update are labeled "from an earlier version". ([#340](https://github.com/paulm981/Submarine/issues/340))
+
 ## v0.5.2-fork.5
 
 - **Closing a tab ends its kept sessions.** Terminals kept between connections used to keep running on the server after you closed their tab. Now closing the tab, or one of its terminals, ends its tmux or screen session, and what was running in it. Only a dropped connection (or Disconnect, or locking the profile) leaves them running, and connecting again takes you back to them. ([#336](https://github.com/paulm981/Submarine/issues/336))
