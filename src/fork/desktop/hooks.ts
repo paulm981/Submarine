@@ -19,6 +19,7 @@ import { folderTree } from "../../util/folderTree";
 import { readRdpOptions, writeRdpOptions } from "../../util/rdpOptions";
 import { readSessionKeep, writeSessionKeep } from "../../util/sessionKeep";
 import { serverProtocol } from "../../util/serverProtocol";
+import { endKeptSessions } from "../../util/keepSession";
 import {
   type CloseWhich, type DesktopSession, HAS_HOME, START_VIEW, endingTabs, osChecksDue, sessionFor, tabsToClose, waitingTabs, wouldEnd,
 } from "./rules";
@@ -236,6 +237,8 @@ export const useCloseSessions = <S extends { id: string }, T extends { confirmCl
       });
       if (!ok) return false;
     }
+    // Their kept sessions end first, while the connections are up (#336).
+    await endKeptSessions(ids.filter(id => o.statuses[id] === "connected"), (sessionIds) => invoke("keep_session_close", { sessionIds }));
     const closing = new Set(ids);
     for (const id of closing) o.clearTabName(id);
     o.setSessions(prev => prev.filter(s => !closing.has(s.id)));

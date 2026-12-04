@@ -127,3 +127,18 @@ export function keptSessionDetail(s: KeptSession, started: (d: Date) => string =
 export function sortKeptSessions(list: KeptSession[]): KeptSession[] {
   return [...list].sort((a, b) => Number(b.ours) - Number(a.ours) || a.terminal - b.terminal || a.name.localeCompare(b.name));
 }
+
+/** The longest a tab's close waits for its kept sessions to end (#336). */
+export const END_ON_CLOSE_MS = 3000;
+
+/** Tabs closing: their kept sessions end on the server first (#336), before
+ *  the connections drop. Never holds the close up past END_ON_CLOSE_MS, and
+ *  never fails it: a server that doesn't answer keeps them running, listed
+ *  in Sessions…. */
+export function endKeptSessions(sessionIds: string[], end: (ids: string[]) => Promise<unknown>): Promise<void> {
+  if (sessionIds.length === 0) return Promise.resolve();
+  return Promise.race([
+    end(sessionIds).then(() => undefined, () => undefined),
+    new Promise<void>((done) => setTimeout(done, END_ON_CLOSE_MS)),
+  ]);
+}
