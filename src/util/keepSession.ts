@@ -108,13 +108,17 @@ export type KeptSession = {
   ours: boolean;
   /** Its slot, 1 to 16. */
   terminal: number;
+  /** Made by this computer (#338). Another computer's, or one from before,
+   *  isn't picked up by a new terminal: it's opened from the list. */
+  here?: boolean;
 };
 
 export type KeptSessionList = { tool: KeptTool | null; sessions: KeptSession[] };
 
 /** What a session is called in the list. */
 export function keptSessionLabel(s: KeptSession): string {
-  return s.ours ? `Session ${s.terminal}` : `${s.name} (another saved server)`;
+  if (!s.ours) return `${s.name} (another saved server)`;
+  return s.here === false ? `Session ${s.terminal} (another computer)` : `Session ${s.terminal}`;
 }
 
 /** Whether it's open, and when it started where the server says. */
@@ -123,9 +127,11 @@ export function keptSessionDetail(s: KeptSession, started: (d: Date) => string =
   return s.created !== null && s.created > 0 ? `${open} · started ${started(new Date(s.created * 1000))}` : open;
 }
 
-/** The list sorted for showing: this server's first, by slot. */
+/** The list sorted for showing: this server's first, this computer's
+ *  first among them, by slot. */
 export function sortKeptSessions(list: KeptSession[]): KeptSession[] {
-  return [...list].sort((a, b) => Number(b.ours) - Number(a.ours) || a.terminal - b.terminal || a.name.localeCompare(b.name));
+  return [...list].sort((a, b) =>
+    Number(b.ours) - Number(a.ours) || Number(b.here !== false) - Number(a.here !== false) || a.terminal - b.terminal || a.name.localeCompare(b.name));
 }
 
 /** The longest a tab's close waits for its kept sessions to end (#336). */
