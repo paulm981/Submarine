@@ -278,6 +278,9 @@ struct Kept {
     /// Its session was gone when it opened again (`exit`, End): it isn't
     /// made anew for this terminal, which then holds no slot.
     ended: bool,
+    /// What keeps it, once the server has said (None: opened from the
+    /// sessions list, not started yet). The wheel scrolls tmux's (#334).
+    tool: Option<Tool>,
 }
 
 /// What a terminal about to open is to show.
@@ -329,6 +332,13 @@ impl Registry {
             .cloned()
     }
 
+
+    /// A terminal the wheel scrolls in tmux (#334): kept, in tmux, its
+    /// session still there. Its tab and session.
+    fn scroll_target(&self, terminal: &str) -> Result<(String, SessionName), String> {
+        let kept = self.terminals.get(terminal).filter(|k| !k.ended && k.tool == Some(Tool::Tmux)).ok_or("That terminal isn't kept in tmux")?;
+        Ok((kept.tab.clone(), kept.name.clone()))
+    }
 
     fn state(&self, terminal: &str) -> KeptState {
         self.terminals.get(terminal).filter(|k| !k.ended).map_or_else(KeptState::default, |k| KeptState { kept: true, running: k.running })
@@ -442,7 +452,7 @@ fn decide(reg: &mut Registry, tab: &str, terminal: &str, want: Want, probe: Opti
     // on-connect command is typed into what may be.
     let running = listed.is_some() || !probe.complete;
     let command = attach_command(tool, &name, listed);
-    match reg.keep(terminal, Kept { tab: tab.to_string(), name, running, pinned, ended: false }) {
+    match reg.keep(terminal, Kept { tab: tab.to_string(), name, running, pinned, ended: false, tool: Some(tool) }) {
         Ok(()) => Start { command: Some(command), note: None },
         Err(_) => note(NOTE_FULL),
     }
@@ -470,16 +480,17 @@ pub(crate) async fn start(app: &tauri::AppHandle, session: &crate::SessionHandle
         }
         start
     };
-    tell_page(app, terminal_id, start.command.is_some());
+    let tool = start.command.as_ref().and_then(|_| registry().terminals.get(terminal_id).and_then(|k| k.tool));
+    tell_page(app, terminal_id, start.command.is_some(), tool);
     start
 }
 
 /// What the page hears when a terminal turns out kept or not: its mark.
 const KEPT_EVENT: &str = "keep-session";
 
-fn tell_page(app: &tauri::AppHandle, terminal_id: &str, kept: bool) {
+fn tell_page(app: &tauri::AppHandle, terminal_id: &str, kept: bool, tool: Option<Tool>) {
     use tauri::Emitter;
-    let _ = app.emit(KEPT_EVENT, serde_json::json!({ "terminalId": terminal_id, "kept": kept }));
+    let _ = app.emit(KEPT_EVENT, serde_json::json!({ "terminalId": terminal_id, "kept": kept, "tool": tool }));
 }
 
 /// This tab's choice (`on`, for the server with sync id `server_uuid`), and
@@ -502,7 +513,7 @@ pub(crate) fn keep_session_open(session_id: String, terminal_id: String, name: S
     let tab = checked_id(&session_id)?;
     let terminal = checked_id(&terminal_id)?;
     let name = SessionName::parse(&name).ok_or("That isn't one of Submarine's sessions")?;
-    registry().keep(terminal, Kept { tab: tab.to_string(), name, running: false, pinned: true, ended: false })
+    registry().keep(terminal, Kept { tab: tab.to_string(), name, running: false, pinned: true, ended: false, tool: None })
 }
 
 /// Whether a terminal is kept now, and whether, when it last opened, it
@@ -579,6 +590,51 @@ pub(crate) async fn keep_session_end(state: tauri::State<'_, SshState>, session_
     Ok(())
 }
 
+/// The most lines one scroll asks tmux for.
+static MAX_SCROLL: u32 = 500;
+
+/// How the wheel scrolls a kept terminal's tmux (#334), POSIX sh: `$1` the
+/// session, `$2` up or down, `$3` how many lines. In tmux's copy mode, its
+/// own scroll; where a program has the whole screen (less, vim), the arrow
+/// keys, as a terminal sends the wheel there; else up starts copy mode,
+/// which ends by itself back at the bottom (`-e`), and down does nothing.
+/// A tmux too old for any of it says `no`, and the page stops asking.
+const SCROLL: &str = r#"m=$(tmux display-message -p -t "$1" '#{pane_in_mode} #{alternate_on}' 2>/dev/null) || { echo __SUB_SCROLL:no; exit 0; }
+set -- "$1" "$2" "$3" $m
+if [ "$4" = 1 ]; then tmux send-keys -t "$1" -X -N "$3" "scroll-$2" 2>/dev/null || { echo __SUB_SCROLL:no; exit 0; }
+elif [ "$5" = 1 ]; then k=Up; [ "$2" = down ] && k=Down; tmux send-keys -t "$1" -N "$3" "$k" 2>/dev/null || { echo __SUB_SCROLL:no; exit 0; }
+elif [ "$2" = up ]; then tmux copy-mode -e -t "$1" 2>/dev/null && tmux send-keys -t "$1" -X -N "$3" scroll-up 2>/dev/null || { echo __SUB_SCROLL:no; exit 0; }
+fi
+echo __SUB_SCROLL:ok"#;
+
+/// The command that scrolls `name` by `lines` (up when positive), at most
+/// MAX_SCROLL either way; None for no lines.
+fn scroll_command(name: &SessionName, lines: i32) -> Option<String> {
+    let n = lines.unsigned_abs().min(MAX_SCROLL);
+    if n == 0 {
+        return None;
+    }
+    let dir = if lines > 0 { "up" } else { "down" };
+    Some(remote_sh::sh_command(&[], SCROLL, &[name.0.clone(), dir.to_string(), n.to_string()]))
+}
+
+/// The wheel over a kept terminal (#334): tmux's history scrolls by
+/// `lines`, up when positive. Only a terminal kept in tmux, and only its
+/// own session. `Err` where it can't, and the page lets the terminal have
+/// the wheel as before.
+#[tauri::command]
+pub(crate) async fn keep_session_scroll(state: tauri::State<'_, SshState>, terminal_id: String, lines: i32) -> Result<(), String> {
+    let (tab, name) = registry().scroll_target(checked_id(&terminal_id)?)?;
+    let Some(command) = scroll_command(&name, lines) else { return Ok(()) };
+    let session = connection(&state, &tab).await?;
+    let out = crate::exec_with_stdin_capture_upto(&session, &command, None, PROBE_SECS, 4096).await?;
+    if out.lines().any(|l| l.trim() == "__SUB_SCROLL:ok") {
+        Ok(())
+    } else {
+        Err("tmux on this server can't scroll this way".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +646,80 @@ mod tests {
 
     fn name(slot: u8) -> SessionName {
         SessionName::new(&key(), slot).unwrap()
+    }
+
+    /// The wheel's command (#334): its words quoted, its count kept to
+    /// MAX_SCROLL, nothing for no lines.
+    #[test]
+    fn a_scroll_is_one_quoted_command() {
+        let n = name(2);
+        assert_eq!(scroll_command(&n, 0), None);
+        let up = scroll_command(&n, 3).unwrap();
+        assert!(up.contains("'submarine-") && up.contains("'up'") && up.contains("'3'"), "{up}");
+        let down = scroll_command(&n, -100_000).unwrap();
+        assert!(down.contains("'down'") && down.contains(&format!("'{MAX_SCROLL}'")), "{down}");
+        assert!(!up.contains('\n'));
+    }
+
+    /// Only a terminal kept in tmux, and not ended, is scrolled that way.
+    #[test]
+    fn only_a_terminal_kept_in_tmux_scrolls_its_tmux() {
+        let mut reg = Registry::default();
+        let kept = |tool, ended| Kept { tab: "s1".into(), name: name(1), running: true, pinned: false, ended, tool };
+        reg.keep("tmux", kept(Some(Tool::Tmux), false)).unwrap();
+        reg.keep("screen", kept(Some(Tool::Screen), false)).unwrap();
+        reg.keep("unknown", kept(None, false)).unwrap();
+        reg.keep("ended", kept(Some(Tool::Tmux), true)).unwrap();
+        assert_eq!(reg.scroll_target("tmux"), Ok(("s1".to_string(), name(1))));
+        for t in ["screen", "unknown", "ended", "plain"] {
+            assert!(reg.scroll_target(t).is_err(), "{t}");
+        }
+    }
+
+    /// SCROLL against a real tmux, where this machine has one: up starts
+    /// copy mode that far back, down to the bottom ends it, and a program
+    /// with the whole screen gets arrow keys, not copy mode.
+    #[cfg(unix)]
+    #[test]
+    fn the_wheel_scrolls_a_real_tmux() {
+        use std::process::Command;
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("sub-tmux-scroll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmux = |args: &[&str]| {
+            let o = Command::new("tmux").args(args).env("TMUX_TMPDIR", &dir).env_remove("TMUX").output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let scroll = |session: &str, dir_word: &str, n: &str| {
+            let o = Command::new("sh").args(["-c", SCROLL, "sh", session, dir_word, n]).env("TMUX_TMPDIR", &dir).env_remove("TMUX").output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let s = name(1).0;
+        tmux(&["new-session", "-d", "-x", "80", "-y", "24", "-s", &s, "seq 1 300; sleep 30"]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let state = || tmux(&["display-message", "-p", "-t", &s, "#{pane_in_mode} #{scroll_position}"]);
+        assert_eq!(scroll(&s, "up", "10"), "__SUB_SCROLL:ok");
+        assert_eq!(state(), "1 10");
+        assert_eq!(scroll(&s, "up", "5"), "__SUB_SCROLL:ok");
+        assert_eq!(state(), "1 15");
+        assert_eq!(scroll(&s, "down", "15"), "__SUB_SCROLL:ok");
+        assert!(state().starts_with('0'), "back at the bottom, copy mode ends: {}", state());
+        // Down at the bottom does nothing.
+        assert_eq!(scroll(&s, "down", "3"), "__SUB_SCROLL:ok");
+        assert!(state().starts_with('0'));
+        // A program with the whole screen: no copy mode.
+        let full = name(3).0;
+        tmux(&["new-session", "-d", "-x", "80", "-y", "24", "-s", &full, "printf '\\033[?1049h'; sleep 30"]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(tmux(&["display-message", "-p", "-t", &full, "#{alternate_on}"]), "1");
+        assert_eq!(scroll(&full, "up", "4"), "__SUB_SCROLL:ok");
+        assert_eq!(tmux(&["display-message", "-p", "-t", &full, "#{pane_in_mode}"]), "0");
+        // No such session: no, and nothing else happens.
+        assert_eq!(scroll("submarine-ffffffff-9", "up", "1"), "__SUB_SCROLL:no");
+        tmux(&["kill-server"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -961,7 +1091,7 @@ mod tests {
     }
 
     fn keep_into(reg: &mut Registry, tab: &str, terminal: &str, name: &SessionName) {
-        reg.keep(terminal, Kept { tab: tab.into(), name: name.clone(), running: false, pinned: true, ended: false }).unwrap();
+        reg.keep(terminal, Kept { tab: tab.into(), name: name.clone(), running: false, pinned: true, ended: false, tool: None }).unwrap();
     }
 
     #[test]
@@ -988,7 +1118,7 @@ mod tests {
         for i in 0..MAX_TERMINALS {
             keep_into(&mut reg, "s0", &format!("t{i}"), &name(1));
         }
-        assert!(reg.keep("one-more", Kept { tab: "s0".into(), name: name(1), running: false, pinned: true, ended: false }).is_err());
+        assert!(reg.keep("one-more", Kept { tab: "s0".into(), name: name(1), running: false, pinned: true, ended: false, tool: None }).is_err());
     }
 
     #[test]

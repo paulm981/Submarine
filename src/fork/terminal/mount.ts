@@ -17,6 +17,7 @@ import type { TerminalFork, TerminalProps } from './hooks';
 import { CHAR_BUDGET, COUNTED_FINALS, LINE_BUDGET, LINE_FINALS, ROOT_CANCELLED, SHELL_QUIET_MS, titleTooLong } from './rules';
 import { shareWidths } from './widthCache';
 import { forgetFolder, trackFolder } from './fileMenu';
+import { keptWheel } from './keptScroll';
 import { forgetTerminal as forgetOwnTerminal, ownTerminal, tileFeed } from './wallCopy';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -124,6 +125,8 @@ export const mountTerminal = (
   // Plain URLs in the output (not only OSC 8 links) are clickable too, and
   // open the way an OSC 8 link does (the terminal's linkHandler).
   term.loadAddon(new WebLinksAddon((event, uri) => term.options.linkHandler?.activate(event, uri, NO_RANGE)));
+  // In a terminal kept in tmux, the wheel scrolls tmux's history (#334).
+  term.attachCustomWheelEventHandler(keptWheel(terminalId, term));
   // A runaway count (COUNTED_FINALS) is handled here by doing nothing;
   // otherwise xterm's own handler runs. The first one is noted in the log.
   let runawayLogged = false;
