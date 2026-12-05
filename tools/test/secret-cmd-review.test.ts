@@ -249,6 +249,7 @@ describe("the confirm box keeps Run shut until Show command (H6, H7)", () => {
 
   it("disables the Run button by the same lock", () => {
     const code = BOX.replace(/\s+/g, " ");
-    expect(code).toContain("<button onClick={() => close(true)} disabled={confirmLocked}");
+    // The OK button, with the original project's ref for Enter (their #420).
+    expect(code).toMatch(/<button onClick=\{\(\) => close\(true\)\}(?: ref=\{confirmOkRef\})? disabled=\{confirmLocked\}/);
   });
 });

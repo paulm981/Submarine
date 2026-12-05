@@ -218,6 +218,7 @@ async fn run_docker_smart(
 
 /// The `sudo -n` retry ended in sudo itself: no sudo (Alpine, OpenWrt), a
 /// password it may not ask for, or a login it turns away.
+#[cfg(test)] // The fork runs Docker as root through run_as_root, which says it.
 fn sudo_refused(code: i32, out: &str) -> bool {
     let m = out.to_ascii_lowercase();
     code != 0
