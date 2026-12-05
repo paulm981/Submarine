@@ -822,12 +822,22 @@ mod tests {
         let dir = temp_dir("skiplast");
         let path = dir.join("s.log");
         let target = Target { mode: Mode::All, path: path.clone(), append: false, header: String::new() };
-        let (mut log, thread) = SessionLog::start_with(target, 1, |_| {});
+        // The writer waits, once its file is open, until all is written: a
+        // writer that kept up with the last pieces left nothing skipped last,
+        // and the test failed now and then (fork).
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let (mut log, thread) = SessionLog::start_with(target, 1, move |e| {
+            if matches!(e, Event::Opened(_)) {
+                let _ = wait.lock().map(|w| w.recv());
+            }
+        });
         let piece = vec![b'a'; 2048];
         for _ in 0..2000 {
             log.write(&piece);
         }
         drop(log);
+        let _ = go.send(());
         thread.unwrap().join().unwrap();
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.ends_with("of output not logged: the log file was too slow ===\n"), "{}", &written[written.len().saturating_sub(200)..]);
