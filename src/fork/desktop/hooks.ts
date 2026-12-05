@@ -216,6 +216,9 @@ export const useCloseSessions = <S extends { id: string }, T extends { confirmCl
   setSessionStatuses: (f: (prev: Record<string, string>) => Record<string, string>) => void;
   setMergedSessionIds: SetList<string>; broadcast: { removeSession: (id: string) => void };
   unpinSessionFromWall: (id: string) => void; setActiveView: (f: (prev: string) => string) => void;
+  /** The original project's: a closed tab's SFTP script run is forgotten
+   *  (util/sftpScript, their #431). */
+  forgetScriptRun: (id: string) => void;
 }) => {
   const confirm = useConfirm();
   const askCloseSession = () => (!o.confirmClose ? Promise.resolve(true) : confirm({
@@ -254,6 +257,7 @@ export const useCloseSessions = <S extends { id: string }, T extends { confirmCl
     for (const id of closing) {
       o.broadcast.removeSession(id);
       o.unpinSessionFromWall(id);
+      o.forgetScriptRun(id);
     }
     o.setActiveView(prev => (closing.has(prev) ? START_VIEW : prev));
     return true;

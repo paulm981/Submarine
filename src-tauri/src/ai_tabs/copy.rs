@@ -766,9 +766,9 @@ async fn push(app: &tauri::AppHandle, sftp: &russh_sftp::client::SftpSession, jo
         return Outcome::failed(format!("{} has no name to copy it by.", plan.source));
     };
     let ended = if tree.is_dir {
-        crate::sftp_upload_dir(app.clone(), app.state(), job.session_id.clone(), plan.source.clone(), dest.clone(), Some(plan.replace)).await
+        crate::sftp_upload_dir(app.clone(), app.state(), job.session_id.clone(), plan.source.clone(), dest.clone(), Some(plan.replace), None, None).await
     } else {
-        crate::sftp_upload_file(app.clone(), app.state(), job.session_id.clone(), plan.source.clone(), join_remote(&dest, &name), Some(plan.replace)).await
+        crate::sftp_upload_file(app.clone(), app.state(), job.session_id.clone(), plan.source.clone(), join_remote(&dest, &name), Some(plan.replace), None).await
     };
     let there = join_remote(shown, &name);
     let mut out = Outcome { to, ..Outcome::default() };
@@ -848,7 +848,7 @@ async fn pull(
         return Outcome::failed(format!("{} is in a folder this computer runs programs from at login.", local.display()));
     }
     let mut out = Outcome { to, ..Outcome::default() };
-    let ended = crate::sftp_download_file(app.clone(), app.state(), job.session_id.clone(), remote, local.to_string_lossy().into_owned(), Some(false)).await;
+    let ended = crate::sftp_download_file(app.clone(), app.state(), job.session_id.clone(), remote, local.to_string_lossy().into_owned(), Some(false), None, None).await;
     match ended {
         Ok(()) => {
             out.copied = 1;
