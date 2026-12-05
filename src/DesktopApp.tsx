@@ -1257,10 +1257,10 @@ function DesktopApp() {
     try { await ai.persist(); }
     catch (e) {
       const lockAnyway = await confirm({
-        title: "Lock without saving?",
-        message: `The AI assistant's chats and settings couldn't be saved: ${errText(e)}\n\nIf you lock now, what changed in them since the last good save is lost.`,
-        okLabel: "Lock anyway",
-        cancelLabel: "Stay",
+        title: t("Lock without saving?"),
+        message: t("The AI assistant's chats and settings couldn't be saved: {error}\n\nIf you lock now, what changed in them since the last good save is lost.", { error: errText(e) }),
+        okLabel: t("Lock anyway"),
+        cancelLabel: t("Stay"),
         destructive: true,
         safeDefault: true,
       });
@@ -1315,6 +1315,8 @@ function DesktopApp() {
     setNewNode(defaultNode);
     setEditCredData(EMPTY_CRED);
     setEditKeyData(EMPTY_KEY);
+    // Nor this profile's lines in the Activity log: they name its servers.
+    setLogs([]);
     addLog(t("Profile locked."), "info");
   };
 
@@ -1700,13 +1702,15 @@ function DesktopApp() {
   // terminal gets Ctrl+Tab as a plain Tab, so the shell loses nothing). In the
   // capture phase, before a terminal turns the keys into input. Left alone:
   // keys in a remote desktop, which are the remote's own (switching its
-  // windows, say), keys while a dialog is open, and the keys Settings is
-  // taking for a shortcut. In the open-a-server menu, its key closes it (see
-  // OpenServerMenu).
+  // windows, say), keys while a dialog or a form is open, and the keys
+  // Settings is taking for a shortcut. In the open-a-server menu, its key
+  // closes it (see OpenServerMenu).
   const orderedSessionsRef = useRef(orderedSessions);
   orderedSessionsRef.current = orderedSessions;
   const activeViewRef = useRef(activeView);
   activeViewRef.current = activeView;
+  const overlayOpenRef = useRef(overlayOpen);
+  overlayOpenRef.current = overlayOpen;
   const openServerButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1714,7 +1718,7 @@ function DesktopApp() {
       const action = matchShortcut(e, APP_SHORTCUTS);
       if (!action) return;
       if ((e.target as HTMLElement | null)?.closest?.("[data-remote-keys], [data-shortcut-recorder], [data-open-server-menu]")) return;
-      if (document.querySelector('[aria-modal="true"]')) return;
+      if (overlayOpenRef.current || document.querySelector('[aria-modal="true"]')) return;
       if (action === "openServer") {
         const plus = openServerButton.current;
         if (!plus) return;
@@ -2959,12 +2963,9 @@ function DesktopApp() {
                           )}
                           <ErrorBoundary
                             label={tabLabel(sess)}
-                            onReset={() => {
-                              setSessions(prev => prev.filter(s => s.id !== sess.id));
-                              clearTabName(sess.id);
-                              clearOscTitle(sess.id);
-                              if (activeView === sess.id) setActiveView(START_VIEW);
-                            }}
+                            // Closed as by its own close: the split, the Wall,
+                            // broadcast and its status forget it too.
+                            onReset={getCloseHandler(sess.id)}
                           >
                             {sess.protocol === "rdp" ? (
                               <RdpSessionView
