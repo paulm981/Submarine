@@ -57,6 +57,7 @@ mod session_log;
 mod session_log_policy;
 mod vault_backup;
 mod folder_copy;
+mod folder_access;
 mod ai;
 mod gateway;
 // The fork's own modules, each in a file of its own (#136, #163).
@@ -6608,6 +6609,9 @@ async fn teardown_profile(
     // that never answers would otherwise keep its connection, the node's
     // password or key and its events going), and the list is emptied.
     monitor::stop_all(monitor_map.clone()).await;
+    // Their settings were this profile's. The next profile loads its own on
+    // the first `monitor_get_settings`, which reads them only over defaults.
+    *app.state::<SharedSettings>().lock().await = monitor::MonitorSettings::default();
 
     // 1b. Lock sharing too. The account's sharing identity (its secret half
     // is wiped) outlived a lock until now: someone at the picker could take a
@@ -6849,6 +6853,7 @@ async fn folder_copy_choose(app_handle: tauri::AppHandle, name: String) -> Resul
         };
         let Some(dir) = chosen else { return Ok(None) };
         folder_copy::set(&vault, Some(&dir))?;
+        folder_access::remember(&app_handle, &dir);
         // A copy that fails shows in the status, with its reason.
         let _ = folder_copy::copy_now(&vault);
         Ok(Some(folder_copy::status(&vault)))
@@ -8615,8 +8620,11 @@ async fn save_quick_connect_node(
 
 #[tauri::command]
 async fn edit_server(
+    app: tauri::AppHandle,
     state: tauri::State<'_, DbState>,
     ssh_state: tauri::State<'_, SshState>,
+    monitors: tauri::State<'_, MonitorMap>,
+    settings: tauri::State<'_, SharedSettings>,
     id: i32,
     name: String,
     host: String,
@@ -8722,6 +8730,13 @@ async fn edit_server(
             .lock()
             .await
             .remove(&format!("session-{}", id));
+    }
+    // A running monitor of this server logs in again with the new details.
+    // The edit is saved either way.
+    if monitor::list(monitors.inner().clone()).await.iter().any(|m| m.node_id == id && !m.paused) {
+        if let Err(e) = restart_monitor(app, &state, monitors.inner(), settings.inner(), id).await {
+            eprintln!("[monitor] couldn't restart the monitor of server {id} after an edit: {e}");
+        }
     }
     Ok(())
 }
@@ -9771,66 +9786,92 @@ async fn cmd_history_list(
     state: tauri::State<'_, DbState>,
     query: Option<String>,
     limit: Option<u32>,
+    server_id: Option<i32>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
 
     let lim = limit.unwrap_or(200).min(1000) as i64;
     let q = query.unwrap_or_default();
-    let q_trimmed = q.trim();
+    cmd_history_rows(conn, q.trim(), lim, server_id)
+}
 
-    let rows: Vec<serde_json::Value> = if q_trimmed.is_empty() {
-        let mut stmt = conn.prepare(
-            "SELECT id, server_id, server_name, command, ts, exit_code
-             FROM cmd_history
-             ORDER BY ts DESC LIMIT ?1"
-        ).map_err(|e| format!("[DATABASE] CMD_HISTORY_PREP_FAILED: {}", e))?;
-        let mapped = stmt.query_map(rusqlite::params![lim], |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "server_id": row.get::<_, Option<i32>>(1)?,
-                "server_name": row.get::<_, Option<String>>(2)?,
-                "command": row.get::<_, String>(3)?,
-                "ts": row.get::<_, i64>(4)?,
-                "exit_code": row.get::<_, Option<i32>>(5)?,
-            }))
-        }).map_err(|e| format!("[DATABASE] CMD_HISTORY_QUERY_FAILED: {}", e))?;
-        let mut out = Vec::new();
-        for r in mapped {
-            out.push(r.map_err(|e| format!("[DATABASE] CMD_HISTORY_ROW_FAILED: {}", e))?);
+/// The newest `lim` history rows that hold `query` (all when it is empty),
+/// only of server `server_id` when given. The server is picked before the
+/// limit, so a server's commands are found however many ran elsewhere since.
+fn cmd_history_rows(
+    conn: &Connection,
+    query: &str,
+    lim: i64,
+    server_id: Option<i32>,
+) -> Result<Vec<serde_json::Value>, String> {
+    // Escape LIKE metacharacters (%, _, backslash) so the user's raw
+    // input matches literally. Uses `\` as the escape character.
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like = format!("%{}%", escaped);
+    let mut stmt = conn.prepare(
+        "SELECT id, server_id, server_name, command, ts, exit_code
+         FROM cmd_history
+         WHERE command LIKE ?1 ESCAPE '\\'
+           AND (?2 IS NULL OR server_id = ?2)
+         ORDER BY ts DESC LIMIT ?3"
+    ).map_err(|e| format!("[DATABASE] CMD_HISTORY_PREP_FAILED: {}", e))?;
+    let mapped = stmt.query_map(rusqlite::params![like, server_id, lim], |row| {
+        Ok(json!({
+            "id": row.get::<_, i64>(0)?,
+            "server_id": row.get::<_, Option<i32>>(1)?,
+            "server_name": row.get::<_, Option<String>>(2)?,
+            "command": row.get::<_, String>(3)?,
+            "ts": row.get::<_, i64>(4)?,
+            "exit_code": row.get::<_, Option<i32>>(5)?,
+        }))
+    }).map_err(|e| format!("[DATABASE] CMD_HISTORY_QUERY_FAILED: {}", e))?;
+    let mut out = Vec::new();
+    for r in mapped {
+        out.push(r.map_err(|e| format!("[DATABASE] CMD_HISTORY_ROW_FAILED: {}", e))?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod cmd_history_tests {
+    use super::*;
+
+    fn ids(rows: &[serde_json::Value]) -> Vec<i64> {
+        rows.iter().map(|r| r["id"].as_i64().unwrap()).collect()
+    }
+
+    #[test]
+    fn one_server_is_picked_before_the_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE cmd_history (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER,
+             server_name TEXT, command TEXT NOT NULL, ts INTEGER NOT NULL, exit_code INTEGER)",
+            [],
+        ).unwrap();
+        // Server 1 ran two commands long ago, server 2 many since.
+        let add = |sid: i32, cmd: &str, ts: i64| {
+            conn.execute(
+                "INSERT INTO cmd_history (server_id, command, ts) VALUES (?1, ?2, ?3)",
+                rusqlite::params![sid, cmd, ts],
+            ).unwrap();
+        };
+        add(1, "ls 50%_off", 1);
+        add(1, "uptime", 2);
+        for i in 0..10 {
+            add(2, "df -h", 10 + i);
         }
-        out
-    } else {
-        // Escape LIKE metacharacters (%, _, backslash) so the user's raw
-        // input matches literally. Uses `\` as the escape character.
-        let escaped = q_trimmed
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let like = format!("%{}%", escaped);
-        let mut stmt = conn.prepare(
-            "SELECT id, server_id, server_name, command, ts, exit_code
-             FROM cmd_history
-             WHERE command LIKE ?1 ESCAPE '\\'
-             ORDER BY ts DESC LIMIT ?2"
-        ).map_err(|e| format!("[DATABASE] CMD_HISTORY_PREP_FAILED: {}", e))?;
-        let mapped = stmt.query_map(rusqlite::params![like, lim], |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "server_id": row.get::<_, Option<i32>>(1)?,
-                "server_name": row.get::<_, Option<String>>(2)?,
-                "command": row.get::<_, String>(3)?,
-                "ts": row.get::<_, i64>(4)?,
-                "exit_code": row.get::<_, Option<i32>>(5)?,
-            }))
-        }).map_err(|e| format!("[DATABASE] CMD_HISTORY_QUERY_FAILED: {}", e))?;
-        let mut out = Vec::new();
-        for r in mapped {
-            out.push(r.map_err(|e| format!("[DATABASE] CMD_HISTORY_ROW_FAILED: {}", e))?);
-        }
-        out
-    };
-    Ok(rows)
+        let rows = cmd_history_rows(&conn, "", 5, Some(1)).unwrap();
+        assert_eq!(ids(&rows), vec![2, 1]);
+        assert_eq!(cmd_history_rows(&conn, "", 5, None).unwrap().len(), 5);
+        // The search text still matches literally, inside the one server.
+        assert_eq!(ids(&cmd_history_rows(&conn, "50%_", 5, Some(1)).unwrap()), vec![1]);
+        assert!(cmd_history_rows(&conn, "50%_", 5, Some(2)).unwrap().is_empty());
+        assert!(cmd_history_rows(&conn, "5_%", 5, None).unwrap().is_empty());
+    }
 }
 
 #[tauri::command]
@@ -11269,11 +11310,13 @@ async fn resolve_login_user(
 /// Authenticator and the like) turns the password method down even for the
 /// right password: sshd gives the password to the code question too. It takes
 /// keyboard-interactive as well, which asks for the password and then the code
-/// (OpenSSH tries that method first, so it logs in there). So the first
-/// password turned down while the server offers keyboard-interactive isn't
-/// asked for again here: it goes into `handoff`, and this ends with
-/// `Ok(false)`, for the caller's keyboard-interactive to answer the server's
-/// password question with it. A wrong one is asked for again there.
+/// (OpenSSH tries that method first, so it logs in there). So a password
+/// turned down while the server offers keyboard-interactive isn't asked for
+/// again here. The other passwords in hand are tried first (a stale cached one
+/// mustn't hide the right saved one); then the first turned down goes into
+/// `handoff`, and this ends with `Ok(false)`, for the caller's
+/// keyboard-interactive to answer the server's password question with it. A
+/// wrong one is asked for again there.
 #[allow(clippy::too_many_arguments)]
 async fn authenticate_password_prompting<H: russh::client::Handler>(
     session: &mut russh::client::Handle<H>,
@@ -11294,6 +11337,9 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
     let mut prompts_used: u32 = 0;
     // The last typed password was ticked "Save password".
     let mut save_typed = false;
+    // The first password in hand turned down while the server takes
+    // keyboard-interactive, kept while the others are tried.
+    let mut first_turned_down: Option<KbiHandoff> = None;
 
     if nothing_in_hand {
         // An ssh-agent on this device may log in without asking for anything.
@@ -11407,6 +11453,15 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                 password_offered = remaining_methods.contains(&russh::MethodKind::Password);
                 if let Some(handoff) = handoff.as_deref_mut() {
                     if remaining_methods.contains(&russh::MethodKind::KeyboardInteractive) {
+                        // Another password in hand goes to the password method
+                        // first. On a server that asks for a code after the
+                        // password they're all turned down, so the first, the
+                        // likeliest, is the one that goes on.
+                        if source != SecretSource::Prompt && password_offered && !candidates.as_slice().is_empty() {
+                            first_turned_down.get_or_insert(KbiHandoff { password, source, save: false });
+                            rejected = true;
+                            continue;
+                        }
                         ctx.log(
                             if password_offered {
                                 "Password rejected. The server also takes keyboard-interactive, which can ask for a code after the password: trying that."
@@ -11415,7 +11470,11 @@ async fn authenticate_password_prompting<H: russh::client::Handler>(
                             },
                             "info",
                         );
-                        *handoff = Some(KbiHandoff { password, source, save: source == SecretSource::Prompt && save_typed });
+                        *handoff = Some(first_turned_down.take().unwrap_or(KbiHandoff {
+                            password,
+                            source,
+                            save: source == SecretSource::Prompt && save_typed,
+                        }));
                         return Ok(false);
                     }
                 }
@@ -16886,16 +16945,21 @@ async fn list_mirrors(
     Ok(mirror::list(&mirrors, session_id.as_deref()).await)
 }
 
-/// Native OS folder picker. Used by MirrorsPanel to fill in `local`.
+/// Native OS folder picker: a mirror's folder, the RDP shared folder and the
+/// session-log folder.
 #[tauri::command]
-async fn pick_local_directory() -> Result<Option<String>, String> {
+async fn pick_local_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
     #[cfg(mobile)]
     {
+        let _ = app;
         return Err("Folder picker not available on a phone or tablet.".into());
     }
     #[cfg(desktop)]
     {
         let path = rfd::AsyncFileDialog::new().pick_folder().await;
+        if let Some(p) = &path {
+            folder_access::remember(&app, p.path());
+        }
         Ok(path.map(|p| p.path().to_string_lossy().into_owned()))
     }
 }
@@ -17890,10 +17954,12 @@ async fn rdp_builtin_open(
                 }
             }
         };
-        // What the user copied on the server, for the tab to put on this computer's clipboard.
+        // What the user copied on the server, for the tab to put on this
+        // computer's clipboard: its text, or none (an image, files: the tab
+        // only takes note that the server copied last).
         let remote_copy = {
             let (app, attempt, sid) = (app.clone(), attempt.clone(), session_id.clone());
-            move |text: String| {
+            move |text: Option<String>| {
                 if attempt.is_current_now() {
                     let _ = app.emit(&format!("rdp-clipboard-{sid}"), serde_json::json!({"text": text}));
                 }
@@ -18011,6 +18077,17 @@ async fn rdp_builtin_paste(rdp_clients: tauri::State<'_, RdpClients>, session_id
     Ok(())
 }
 
+/// The paste key the tab held back, alone: the server pastes what its
+/// clipboard holds (the user copied there last, or this computer's clipboard
+/// has nothing that can go).
+#[tauri::command]
+async fn rdp_builtin_paste_key(rdp_clients: tauri::State<'_, RdpClients>, session_id: String, keys: rdp_client::PasteKeys) -> Result<(), String> {
+    if let Some((_, tx)) = rdp_clients.lock().await.get(&session_id) {
+        let _ = tx.send(rdp_client::Cmd::PasteKey(keys));
+    }
+    Ok(())
+}
+
 /// The files copied on this computer for the server's clipboard (the tab's
 /// paste, as with text), then the paste key the tab held back. False when no
 /// files are copied here: the tab sends the text instead.
@@ -18064,8 +18141,9 @@ async fn rdp_builtin_stop_files(rdp_clients: tauri::State<'_, RdpClients>, sessi
 }
 
 /// A mark that changes whenever anything goes on this computer's clipboard
-/// (none where that can't be told). The tab takes it when the user copies
-/// files on the server, to tell later whether anything else was copied since.
+/// (none where that can't be told). The RDP and VNC tabs take it when the
+/// user copies on the server, to tell later whether anything was copied here
+/// since (util/rdpClipboard.ts).
 #[tauri::command]
 async fn rdp_builtin_files_mark(app: tauri::AppHandle) -> Result<Option<u64>, String> {
     Ok(file_clipboard::change_mark(&app).await)
@@ -20253,6 +20331,14 @@ fn service_command(manager: ServiceManager, sudo: bool, action: &str, name: &str
     }
 }
 
+/// One chain's rules as the firewall tool lists them. `cut`: the list is
+/// longer than `run_exec_capture` reads (64 KiB) and ends early.
+#[derive(serde::Serialize)]
+struct FwChainText {
+    text: String,
+    cut: bool,
+}
+
 // Two-stage firewall probe (lazy detail fetch). The network section returns
 // a per-chain summary only; this command pulls the raw rules for one chain
 // on user expand. Wire cost stays proportional to what the user actually
@@ -20264,7 +20350,7 @@ async fn ssh_iptables_chain(
     table: String,
     chain: String,
     password: Option<String>,
-) -> Result<String, String> {
+) -> Result<FwChainText, String> {
     // Locked table allow-list; anything not here is rejected. Matches what
     // the probe script iterates over, plus `security` which some hardened
     // distros expose.
@@ -20282,13 +20368,14 @@ async fn ssh_iptables_chain(
         .map(String::from);
     if password.is_none() {
         let direct = sh_user_command(&format!("{} 2>/dev/null", remote_sh::quote_words(&args)));
-        let out = run_exec_capture(&state, &session_id, &direct, 15).await?;
-        if !out.trim().is_empty() {
-            return Ok(out);
+        let (text, cut) = run_exec_capture_cut(&state, &session_id, &direct, 15).await?;
+        if !text.trim().is_empty() {
+            return Ok(FwChainText { text, cut });
         }
     }
-    let (_, out, _) = run_as_root(&state, &session_id, &args, password, 15).await?;
-    Ok(out)
+    let (_, text, _) = run_as_root(&state, &session_id, &args, password, 15).await?;
+    let cut = text.len() >= root_ssh::ROOT_OUTPUT_MAX;
+    Ok(FwChainText { text, cut })
 }
 
 #[tauri::command]
@@ -20299,7 +20386,7 @@ async fn ssh_nft_chain(
     table: String,
     chain: String,
     password: Option<String>,
-) -> Result<String, String> {
+) -> Result<FwChainText, String> {
     if !matches!(family.as_str(), "ip" | "ip6" | "inet" | "arp" | "bridge" | "netdev") {
         return Err("invalid family".to_string());
     }
@@ -20309,13 +20396,14 @@ async fn ssh_nft_chain(
     let args = ["nft", "list", "chain", family.as_str(), table.as_str(), chain.as_str()].map(String::from);
     if password.is_none() {
         let direct = sh_user_command(&format!("{} 2>/dev/null", remote_sh::quote_words(&args)));
-        let out = run_exec_capture(&state, &session_id, &direct, 15).await?;
-        if !out.trim().is_empty() {
-            return Ok(out);
+        let (text, cut) = run_exec_capture_cut(&state, &session_id, &direct, 15).await?;
+        if !text.trim().is_empty() {
+            return Ok(FwChainText { text, cut });
         }
     }
-    let (_, out, _) = run_as_root(&state, &session_id, &args, password, 15).await?;
-    Ok(out)
+    let (_, text, _) = run_as_root(&state, &session_id, &args, password, 15).await?;
+    let cut = text.len() >= root_ssh::ROOT_OUTPUT_MAX;
+    Ok(FwChainText { text, cut })
 }
 
 #[cfg(all(test, unix))]
@@ -20545,6 +20633,16 @@ async fn run_exec_capture(
     cmd: &str,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    Ok(run_exec_capture_cut(state, session_id, cmd, timeout_secs).await?.0)
+}
+
+/// `run_exec_capture`, and whether the output went past the 64 KiB it reads.
+async fn run_exec_capture_cut(
+    state: &SshState,
+    session_id: &str,
+    cmd: &str,
+    timeout_secs: u64,
+) -> Result<(String, bool), String> {
     use tokio::io::AsyncReadExt;
     use std::sync::Arc;
 
@@ -20558,13 +20656,17 @@ async fn run_exec_capture(
     remote_sh::run_script(&channel, &with_info_path(cmd), deadline).await?;
     let mut stream = channel.into_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut cut = false;
     let read_fut = async {
         let mut tmp = [0u8; 4096];
         loop {
             match stream.read(&mut tmp).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if buf.len() + n > 64 * 1024 { break; }
+                    if buf.len() + n > 64 * 1024 {
+                        cut = true;
+                        break;
+                    }
                     buf.extend_from_slice(&tmp[..n]);
                 }
             }
@@ -20573,7 +20675,7 @@ async fn run_exec_capture(
     tokio::time::timeout_at(deadline, read_fut)
         .await
         .map_err(|_| format!("exec timed out after {}s", timeout_secs))?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok((String::from_utf8_lossy(&buf).into_owned(), cut))
 }
 
 fn parse_exit_marker(raw: &str) -> (i32, String) {
@@ -25746,9 +25848,10 @@ async fn local_rename(from: String, to: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn select_local_folder() -> Result<Option<String>, String> {
+async fn select_local_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
     #[cfg(mobile)]
     {
+        let _ = app;
         return Err("Folder picker not available on a phone or tablet.".into());
     }
     #[cfg(desktop)]
@@ -25757,6 +25860,9 @@ async fn select_local_folder() -> Result<Option<String>, String> {
             .set_title("Choose Local Directory")
             .pick_folder()
             .await;
+        if let Some(p) = &folder {
+            folder_access::remember(&app, p.path());
+        }
         Ok(folder.map(|p| p.path().to_string_lossy().to_string()))
     }
 }
@@ -26252,6 +26358,12 @@ struct MonitorRow {
     connected: bool,
     last_error: Option<String>,
     last_sample_ts: Option<u64>,
+    /// The live failure streak. `outage_since_ms` (its first failure) is
+    /// there once the streak reaches the outage threshold, as the outage
+    /// event fires: the card's "outage" chip and "Offline 3m" strip. A failed
+    /// poll before that shows as an error only.
+    consecutive_failures: u32,
+    outage_since_ms: Option<u64>,
 }
 
 fn load_settings_from_db(conn: &rusqlite::Connection) -> monitor::MonitorSettings {
@@ -26324,6 +26436,7 @@ async fn monitor_set_settings(
 async fn monitor_list(
     db_state: tauri::State<'_, DbState>,
     map: tauri::State<'_, MonitorMap>,
+    settings: tauri::State<'_, SharedSettings>,
 ) -> Result<Vec<MonitorRow>, String> {
     // Pull DB rows first so we always include configured-but-paused entries
     // even if they have no live MonitorEntry yet.
@@ -26372,6 +26485,7 @@ async fn monitor_list(
     let live_by_id: std::collections::HashMap<i32, monitor::MonitorInfo> =
         live.into_iter().map(|m| (m.node_id, m)).collect();
 
+    let threshold = settings.lock().await.outage_threshold;
     Ok(configs.into_iter().map(|(node_id, name, host, port, metrics, customs, paused)| {
         let live = live_by_id.get(&node_id);
         MonitorRow {
@@ -26384,6 +26498,8 @@ async fn monitor_list(
             connected: live.map(|l| l.connected).unwrap_or(false),
             last_error: live.and_then(|l| l.last_error.clone()),
             last_sample_ts: live.and_then(|l| l.last_sample_ts),
+            consecutive_failures: live.map(|l| l.consecutive_failures).unwrap_or(0),
+            outage_since_ms: live.filter(|l| l.consecutive_failures >= threshold).and_then(|l| l.outage_since_ms),
         }
     }).collect())
 }
@@ -26481,36 +26597,32 @@ async fn monitor_resume(
     if let Some(on) = use_ssh_agent {
         monitor::set_use_agent(on);
     }
-    let (auth, metrics, customs, name) = {
+    {
         let guard = db_state.conn.lock().map_err(|_| "lock")?;
         let conn = guard.as_ref().ok_or("db not ready")?;
         let (metrics, customs, _) = load_monitor_config(conn, node_id)
             .ok_or_else(|| format!("Node {} is not in the monitor list", node_id))?;
         upsert_monitor_config(conn, node_id, &metrics, &customs, false)?;
+    }
+    save_vault_internal(&db_state)?;
+    // Always a new poller: a paused one keeps the login it was started with,
+    // and the server may have been edited since.
+    restart_monitor(app, &db_state, map.inner(), settings.inner(), node_id).await
+}
+
+/// Starts `node_id`'s poller again with what the vault holds now. A poller
+/// keeps the login it was started with, so an edited server needs a new one.
+async fn restart_monitor(app: tauri::AppHandle, db_state: &DbState, map: &MonitorMap, settings: &SharedSettings, node_id: i32) -> Result<(), String> {
+    let (auth, metrics, customs, name) = {
+        let guard = db_state.conn.lock().map_err(|_| "lock")?;
+        let conn = guard.as_ref().ok_or("db not ready")?;
+        let (metrics, customs, _) = load_monitor_config(conn, node_id).unwrap_or((default_metrics(), vec![], false));
         let name = fetch_node_name(conn, node_id);
         // Commands held for this device's OK don't run (see approvals.rs).
         let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
         (resolve_node_auth_for_monitor(conn, node_id)?, metrics, customs, name)
     };
-    save_vault_internal(&db_state)?;
-
-    // If a poller already exists, just hot-flip paused; otherwise spawn one.
-    if monitor::set_paused(map.inner().clone(), node_id, false).await.is_err() {
-        let db_arc = std::sync::Arc::clone(&db_state.conn);
-        let settings_arc: SharedSettings = (*settings.inner()).clone();
-        monitor::start_monitor(
-            app,
-            map.inner().clone(),
-            db_arc,
-            settings_arc,
-            node_id,
-            name,
-            auth,
-            metrics,
-            customs,
-            false,
-        ).await;
-    }
+    monitor::start_monitor(app, map.clone(), std::sync::Arc::clone(&db_state.conn), settings.clone(), node_id, name, auth, metrics, customs, false).await;
     Ok(())
 }
 
@@ -26572,43 +26684,24 @@ async fn monitor_resume_all(
     };
     save_vault_internal(&db_state)?;
 
-    // Start (or hot-resume) each one. One server that can't be reached as set
-    // up (its jump host was deleted, say) mustn't stop the rest from
-    // starting; it stays paused, and is named in the answer.
+    // A new poller for each paused or missing one (a paused one keeps the
+    // login it was started with); running ones go on as they are.
+    let running: std::collections::HashSet<i32> =
+        monitor::list(map.inner().clone()).await.into_iter().filter(|m| !m.paused).map(|m| m.node_id).collect();
+    // One that can't start (its jump host was deleted, say) doesn't keep the
+    // rest from starting; it stays paused, and is named in the answer.
     let mut skipped: Vec<(i32, String)> = Vec::new();
     for node_id in node_ids {
-        if monitor::set_paused(map.inner().clone(), node_id, false).await.is_err() {
-            let (auth, metrics, customs, name) = {
-                let guard = db_state.conn.lock().map_err(|_| "lock")?;
-                let conn = guard.as_ref().ok_or("db not ready")?;
-                let (metrics, customs, _) = load_monitor_config(conn, node_id)
-                    .unwrap_or((default_metrics(), vec![], false));
-                let name = fetch_node_name(conn, node_id);
-                // Commands held for this device's OK don't run (see approvals.rs).
-                let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
-                match resolve_node_auth_for_monitor(conn, node_id) {
-                    Ok(auth) => (auth, metrics, customs, name),
-                    Err(e) => {
-                        crate::applog::write_line("monitor", &jump_gone::resume_skipped_line(&name, &e));
-                        skipped.push((node_id, name));
-                        continue;
-                    }
-                }
-            };
-            let db_arc = std::sync::Arc::clone(&db_state.conn);
-            let settings_arc: SharedSettings = (*settings.inner()).clone();
-            monitor::start_monitor(
-                app.clone(),
-                map.inner().clone(),
-                db_arc,
-                settings_arc,
-                node_id,
-                name,
-                auth,
-                metrics,
-                customs,
-                false,
-            ).await;
+        if !running.contains(&node_id) {
+            if let Err(e) = restart_monitor(app.clone(), &db_state, map.inner(), settings.inner(), node_id).await {
+                let name = {
+                    let guard = db_state.conn.lock().map_err(|_| "lock")?;
+                    let conn = guard.as_ref().ok_or("db not ready")?;
+                    fetch_node_name(conn, node_id)
+                };
+                crate::applog::write_line("monitor", &jump_gone::resume_skipped_line(&name, &e));
+                skipped.push((node_id, name));
+            }
         }
     }
     jump_gone::resume_skipped(&db_state, skipped)
@@ -26902,6 +26995,8 @@ pub fn run() {
             keep_app_data_out_of_backups(app.handle());
             let cloud_state = cloud::CloudState::new(&app.handle());
             app.manage(cloud_state);
+            // The Mac App Store build: the folders the user picked before.
+            folder_access::restore(app.handle());
             // The agent gateway: off unless this device's settings say on.
             #[cfg(desktop)]
             gateway::hub::setup(app.handle());
@@ -26975,7 +27070,7 @@ pub fn run() {
             add_ssh_key, edit_ssh_key, delete_ssh_key,
             pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file,
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
-            initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
+            initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
             telnet_connect, telnet_open_terminal, ftp_connect, vnc_open, vnc_input, vnc_resize, vnc_paste, vnc_shown, screen_ack,
             start_tunnel, stop_tunnel, list_tunnels, restart_session_tunnels, persist_session_tunnels,

@@ -193,7 +193,7 @@ mod tests {
                 ("open", "crate::session_log_policy::owner_only_dir(fs::DirBuilder::new().recursive(true)).create(parent)?", 1),
                 ("open", "fs::create_dir_all", 0),
                 ("open", "-> std::io::Result<crate::session_log_policy::Capped<File>>", 1),
-                ("open", "crate::session_log_policy::open(&mut options, &target.path)", 1),
+                ("open", "crate::session_log_policy::open(&mut options, path)", 1),
                 ("target", "crate::session_log_policy::check_name(&folder, &path)?", 1),
             ],
         );

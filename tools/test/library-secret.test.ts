@@ -92,8 +92,10 @@ describe("running a secret", () => {
     expect(box).toContain("confirmRevealed && state.opts.revealableText ? state.opts.revealableText : state.opts.message");
     const prime = box.slice(box.indexOf("const primeText"), box.indexOf("}, []);", box.indexOf("const primeText")));
     expect(prime).toContain("setConfirmRevealed(false)");
-    // Enter on the Show command toggle flips it and never answers the box.
-    expect(box).toContain("isPanelControl(e.target, confirmPanelRef.current)");
+    // Enter on the Show command toggle flips it and never answers the box
+    // (the original project's own handling, their #420).
+    expect(box).toContain("if (focused === confirmRevealRef.current) {");
+    expect(box).toContain("setConfirmRevealed((r) => !r);");
   });
 });
 

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -427,8 +428,9 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
 
   const availableToAdd = useMemo(
     // Only an SSH server has a shell to read numbers from (not RDP, issue
-    // #3, or telnet, #179).
-    () => servers.filter((s: any) => (s.protocol ?? "ssh") === "ssh" && !rows.some((r) => r.node_id === s.id)),
+    // #3, or telnet, #179), and one reached directly: the poller doesn't go
+    // through a jump host.
+    () => servers.filter((s: any) => (s.protocol ?? "ssh") === "ssh" && !s.jump_host_id && !rows.some((r) => r.node_id === s.id)),
     [servers, rows]
   );
   const addMatches = useMemo(() => {
@@ -534,8 +536,9 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
         )}
       </div>
 
-      {/* Floating toast */}
-      {toast && (
+      {/* Floating toast. On the page itself, not in this view: an outage
+          toast comes while another view shows, and this one is hidden then. */}
+      {toast && createPortal(
         <div className="fixed bottom-5 right-6 z-[60] pointer-events-none">
           <div className={`px-3.5 py-2.5 rounded-lg shadow-2xl border font-mono text-[12px] flex items-start gap-2 max-w-[420px] ${
             toast.tone === "err" ? "bg-rose-950/90 border-rose-500/50 text-rose-100" :
@@ -547,7 +550,8 @@ const MonitoringPanel = ({ servers, addLog, active = true }: Props) => {
                                     <Bell size={14} className="mt-0.5 shrink-0" />}
             <span>{toast.msg}</span>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       {/* Configure slide-over */}
@@ -964,7 +968,13 @@ const SettingsModal = ({ onClose, onSaved }: {
 const NumberRow = ({ label, hint, value, min, max, step, suffix, onChange }: {
   label: string; hint: string; value: number; min: number; max: number; step: number; suffix?: string;
   onChange: (v: number) => void;
-}) => (
+}) => {
+  // The box keeps what is typed. Clamped on each key, the "1" of "15" turned
+  // into the minimum 2 and "5" then made 25; a number out of range is
+  // clamped when the box is left.
+  const [text, setText] = useState(String(value));
+  useEffect(() => { setText(String(value)); }, [value]);
+  return (
   <div className="px-3 py-2 rounded bg-white/[0.03] border border-white/10">
     <div className="flex items-center justify-between gap-3">
       <div className="min-w-0">
@@ -975,11 +985,17 @@ const NumberRow = ({ label, hint, value, min, max, step, suffix, onChange }: {
         <input
           type="number"
           min={min} max={max} step={step}
-          value={value}
+          value={text}
           onChange={(e) => {
+            setText(e.target.value);
             const v = parseInt(e.target.value);
-            if (isNaN(v)) return;
-            onChange(Math.max(min, Math.min(max, v)));
+            if (v >= min && v <= max) onChange(v);
+          }}
+          onBlur={() => {
+            const v = parseInt(text);
+            const kept = isNaN(v) ? value : Math.max(min, Math.min(max, v));
+            setText(String(kept));
+            if (kept !== value) onChange(kept);
           }}
           className="w-20 h-8 px-2 bg-black/40 border border-white/10 rounded text-[12px] font-mono font-bold text-zinc-50 outline-none focus:border-primary/40 text-right"
         />
@@ -987,7 +1003,8 @@ const NumberRow = ({ label, hint, value, min, max, step, suffix, onChange }: {
       </div>
     </div>
   </div>
-);
+  );
+};
 
 // ---------- ConfigureSlideover ----------------------------------------------
 

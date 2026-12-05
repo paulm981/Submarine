@@ -165,13 +165,13 @@ const ACTION_LABELS: Record<string, string> = {
 // An action's result as a whole line per action, so a translation needn't put
 // the English command word into its own sentence.
 const ACTION_OK: Record<string, string> = {
-  start: tk("start ok"), pause: tk("pause ok"), stop: tk("stop ok"), restart: tk("restart ok"),
+  start: tk("start ok"), pause: tk("pause ok"), unpause: tk("resume ok"), stop: tk("stop ok"), restart: tk("restart ok"),
 };
 const ACTION_OK_SUDO: Record<string, string> = {
-  start: tk("start ok (via sudo)"), pause: tk("pause ok (via sudo)"), stop: tk("stop ok (via sudo)"), restart: tk("restart ok (via sudo)"),
+  start: tk("start ok (via sudo)"), pause: tk("pause ok (via sudo)"), unpause: tk("resume ok (via sudo)"), stop: tk("stop ok (via sudo)"), restart: tk("restart ok (via sudo)"),
 };
 const ACTION_FAILED: Record<string, string> = {
-  start: tk("start failed"), pause: tk("pause failed"), stop: tk("stop failed"), restart: tk("restart failed"),
+  start: tk("start failed"), pause: tk("pause failed"), unpause: tk("resume failed"), stop: tk("stop failed"), restart: tk("restart failed"),
 };
 
 // Mobile-first sizing: h-9 (36 px) keeps the tap target above 32 px on
@@ -426,9 +426,12 @@ const ContainersView = ({
   if (state.error) return <ErrorBanner err={state.error} />;
   if (!state.data) return null;
 
+  // A paused container is still up, as `docker ps` lists it: it stays in the
+  // running list, where it can be resumed.
+  const up = (c: Container) => c.state === "running" || c.state === "paused";
   const filtered = state.data.filter(c => {
-    if (stateFilter === "running" && c.state !== "running") return false;
-    if (stateFilter === "stopped" && c.state === "running") return false;
+    if (stateFilter === "running" && !up(c)) return false;
+    if (stateFilter === "stopped" && up(c)) return false;
     if (filter.trim()) {
       const f = filter.toLowerCase();
       if (!c.names.toLowerCase().includes(f) && !c.image.toLowerCase().includes(f) && !c.id.toLowerCase().includes(f)) return false;
@@ -437,8 +440,8 @@ const ContainersView = ({
   });
 
   const counts = {
-    running: state.data.filter(c => c.state === "running").length,
-    stopped: state.data.filter(c => c.state !== "running").length,
+    running: state.data.filter(up).length,
+    stopped: state.data.filter(c => !up(c)).length,
     all: state.data.length,
   };
 
@@ -518,9 +521,15 @@ const ContainersView = ({
                     )}
                     {isRunning && (
                       <>
-                        <ActionBtn title={t("Pause")} disabled={!!busyAction} onClick={() => doAction(c, "pause")}>
-                          {busyAction === "pause" ? <Loader2 size={11} className="animate-spin" /> : <Pause size={11} />}
-                        </ActionBtn>
+                        {c.state === "paused" ? (
+                          <ActionBtn title={t("Resume")} disabled={!!busyAction} tone="green" onClick={() => doAction(c, "unpause")}>
+                            {busyAction === "unpause" ? <Loader2 size={11} className="animate-spin" /> : <Play size={11} />}
+                          </ActionBtn>
+                        ) : (
+                          <ActionBtn title={t("Pause")} disabled={!!busyAction} onClick={() => doAction(c, "pause")}>
+                            {busyAction === "pause" ? <Loader2 size={11} className="animate-spin" /> : <Pause size={11} />}
+                          </ActionBtn>
+                        )}
                         <ActionBtn title={t("Stop")} disabled={!!busyAction} tone="amber" onClick={() => doAction(c, "stop", true)}>
                           {busyAction === "stop" ? <Loader2 size={11} className="animate-spin" /> : <Square size={11} />}
                         </ActionBtn>
@@ -959,10 +968,10 @@ const ContainerDetailsModal = ({
     // knows this stream only once the start has returned, so until then this
     // function is the one that has to end it.
     const wanted = () => liveStreamIdRef.current === sid;
-    // Pre-load current tail so the viewer isn't empty until something new
-    // is written. The follow stream will append to whatever's there.
-    if (!logs) await fetchLogs(logsTail);
-    if (!wanted()) return;
+    // The follow starts with the last `logsTail` lines, and they take the
+    // place of what is shown: from "now" on, it missed what was written
+    // since the last load.
+    let first = true;
     const unlisteners: (() => void)[] = [];
     // Clean up listeners when live ends or modal closes.
     const cleanup = () => {
@@ -981,8 +990,10 @@ const ContainerDetailsModal = ({
             const chunk = logBufRef.current;
             logBufRef.current = "";
             if (!chunk) return;
+            const replace = first;
+            first = false;
             setLogs(prev => {
-              const next = prev + chunk;
+              const next = replace ? chunk : prev + chunk;
               // Trim from the front: every update lays all of this text out
               // again, so what a long live tail holds is what the page pays
               // for, up to 60 times a second.
@@ -995,7 +1006,7 @@ const ContainerDetailsModal = ({
         setLive(false);
         liveStreamIdRef.current = null;
       }));
-      if (wanted()) await dockerInvoke("ssh_docker_logs_start", { sessionId, streamId: sid, container: name, tail: 0 });
+      if (wanted()) await dockerInvoke("ssh_docker_logs_start", { sessionId, streamId: sid, container: name, tail: logsTail });
       if (wanted()) {
         (liveStreamIdRef as any).cleanup = cleanup;
       } else {

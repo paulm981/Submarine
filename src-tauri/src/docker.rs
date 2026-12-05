@@ -216,6 +216,19 @@ async fn run_docker_smart(
     Ok((code == 0, out, true))
 }
 
+/// The `sudo -n` retry ended in sudo itself: no sudo (Alpine, OpenWrt), a
+/// password it may not ask for, or a login it turns away.
+#[cfg(test)] // The fork runs Docker as root through run_as_root, which says it.
+fn sudo_refused(code: i32, out: &str) -> bool {
+    let m = out.to_ascii_lowercase();
+    code != 0
+        && (crate::sudo_missing(code, out)
+            || m.trim_start().starts_with("sudo:")
+            || m.contains("not in the sudoers")
+            || m.contains("may not run sudo")
+            || m.contains("is not allowed to execute"))
+}
+
 #[derive(Serialize)]
 pub struct DockerActionResult {
     pub success: bool,
@@ -945,6 +958,20 @@ mod stream_tests {
         streams.stop_all().await;
         assert!(b.await.unwrap_err().is_cancelled());
         assert!(streams.streams.lock().await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sudo_retry_tests {
+    use super::sudo_refused;
+
+    #[test]
+    fn a_sudo_that_cannot_run_leaves_dockers_own_answer() {
+        assert!(sudo_refused(1, "sudo: a password is required"));
+        assert!(sudo_refused(127, "sh: sudo: not found"));
+        assert!(sudo_refused(1, "someone is not in the sudoers file.  This incident will be reported."));
+        assert!(!sudo_refused(1, "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"));
+        assert!(!sudo_refused(0, "sudo: unable to resolve host x\nCONTAINER ID"));
     }
 }
 
