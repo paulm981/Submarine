@@ -8617,8 +8617,11 @@ async fn save_quick_connect_node(
 
 #[tauri::command]
 async fn edit_server(
+    app: tauri::AppHandle,
     state: tauri::State<'_, DbState>,
     ssh_state: tauri::State<'_, SshState>,
+    monitors: tauri::State<'_, MonitorMap>,
+    settings: tauri::State<'_, SharedSettings>,
     id: i32,
     name: String,
     host: String,
@@ -8724,6 +8727,13 @@ async fn edit_server(
             .lock()
             .await
             .remove(&format!("session-{}", id));
+    }
+    // A running monitor of this server logs in again with the new details.
+    // The edit is saved either way.
+    if monitor::list(monitors.inner().clone()).await.iter().any(|m| m.node_id == id && !m.paused) {
+        if let Err(e) = restart_monitor(app, &state, monitors.inner(), settings.inner(), id).await {
+            eprintln!("[monitor] couldn't restart the monitor of server {id} after an edit: {e}");
+        }
     }
     Ok(())
 }
@@ -26506,36 +26516,32 @@ async fn monitor_resume(
     if let Some(on) = use_ssh_agent {
         monitor::set_use_agent(on);
     }
-    let (auth, metrics, customs, name) = {
+    {
         let guard = db_state.conn.lock().map_err(|_| "lock")?;
         let conn = guard.as_ref().ok_or("db not ready")?;
         let (metrics, customs, _) = load_monitor_config(conn, node_id)
             .ok_or_else(|| format!("Node {} is not in the monitor list", node_id))?;
         upsert_monitor_config(conn, node_id, &metrics, &customs, false)?;
+    }
+    save_vault_internal(&db_state)?;
+    // Always a new poller: a paused one keeps the login it was started with,
+    // and the server may have been edited since.
+    restart_monitor(app, &db_state, map.inner(), settings.inner(), node_id).await
+}
+
+/// Starts `node_id`'s poller again with what the vault holds now. A poller
+/// keeps the login it was started with, so an edited server needs a new one.
+async fn restart_monitor(app: tauri::AppHandle, db_state: &DbState, map: &MonitorMap, settings: &SharedSettings, node_id: i32) -> Result<(), String> {
+    let (auth, metrics, customs, name) = {
+        let guard = db_state.conn.lock().map_err(|_| "lock")?;
+        let conn = guard.as_ref().ok_or("db not ready")?;
+        let (metrics, customs, _) = load_monitor_config(conn, node_id).unwrap_or((default_metrics(), vec![], false));
         let name = fetch_node_name(conn, node_id);
         // Commands held for this device's OK don't run (see approvals.rs).
         let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
         (resolve_node_auth_for_monitor(conn, node_id)?, metrics, customs, name)
     };
-    save_vault_internal(&db_state)?;
-
-    // If a poller already exists, just hot-flip paused; otherwise spawn one.
-    if monitor::set_paused(map.inner().clone(), node_id, false).await.is_err() {
-        let db_arc = std::sync::Arc::clone(&db_state.conn);
-        let settings_arc: SharedSettings = (*settings.inner()).clone();
-        monitor::start_monitor(
-            app,
-            map.inner().clone(),
-            db_arc,
-            settings_arc,
-            node_id,
-            name,
-            auth,
-            metrics,
-            customs,
-            false,
-        ).await;
-    }
+    monitor::start_monitor(app, map.clone(), std::sync::Arc::clone(&db_state.conn), settings.clone(), node_id, name, auth, metrics, customs, false).await;
     Ok(())
 }
 
@@ -26597,43 +26603,24 @@ async fn monitor_resume_all(
     };
     save_vault_internal(&db_state)?;
 
-    // Start (or hot-resume) each one. One server that can't be reached as set
-    // up (its jump host was deleted, say) mustn't stop the rest from
-    // starting; it stays paused, and is named in the answer.
+    // A new poller for each paused or missing one (a paused one keeps the
+    // login it was started with); running ones go on as they are.
+    let running: std::collections::HashSet<i32> =
+        monitor::list(map.inner().clone()).await.into_iter().filter(|m| !m.paused).map(|m| m.node_id).collect();
+    // One that can't start (its jump host was deleted, say) doesn't keep the
+    // rest from starting; it stays paused, and is named in the answer.
     let mut skipped: Vec<(i32, String)> = Vec::new();
     for node_id in node_ids {
-        if monitor::set_paused(map.inner().clone(), node_id, false).await.is_err() {
-            let (auth, metrics, customs, name) = {
-                let guard = db_state.conn.lock().map_err(|_| "lock")?;
-                let conn = guard.as_ref().ok_or("db not ready")?;
-                let (metrics, customs, _) = load_monitor_config(conn, node_id)
-                    .unwrap_or((default_metrics(), vec![], false));
-                let name = fetch_node_name(conn, node_id);
-                // Commands held for this device's OK don't run (see approvals.rs).
-                let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
-                match resolve_node_auth_for_monitor(conn, node_id) {
-                    Ok(auth) => (auth, metrics, customs, name),
-                    Err(e) => {
-                        crate::applog::write_line("monitor", &jump_gone::resume_skipped_line(&name, &e));
-                        skipped.push((node_id, name));
-                        continue;
-                    }
-                }
-            };
-            let db_arc = std::sync::Arc::clone(&db_state.conn);
-            let settings_arc: SharedSettings = (*settings.inner()).clone();
-            monitor::start_monitor(
-                app.clone(),
-                map.inner().clone(),
-                db_arc,
-                settings_arc,
-                node_id,
-                name,
-                auth,
-                metrics,
-                customs,
-                false,
-            ).await;
+        if !running.contains(&node_id) {
+            if let Err(e) = restart_monitor(app.clone(), &db_state, map.inner(), settings.inner(), node_id).await {
+                let name = {
+                    let guard = db_state.conn.lock().map_err(|_| "lock")?;
+                    let conn = guard.as_ref().ok_or("db not ready")?;
+                    fetch_node_name(conn, node_id)
+                };
+                crate::applog::write_line("monitor", &jump_gone::resume_skipped_line(&name, &e));
+                skipped.push((node_id, name));
+            }
         }
     }
     jump_gone::resume_skipped(&db_state, skipped)

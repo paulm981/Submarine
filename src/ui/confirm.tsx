@@ -69,12 +69,6 @@ export const useFocusTrap = (openId: number | null, panelRef: React.RefObject<HT
   }, [openId, panelRef]);
 };
 
-// Whether a key event's target is one of a prompt panel's own controls (a
-// button, a box, a field). Those handle Enter themselves.
-const isPanelControl = (target: EventTarget | null, panel: HTMLElement | null) =>
-  !!panel && target instanceof Element && panel.contains(target) &&
-  !!target.closest('button, input, select, textarea, a[href], [role="button"], [role="checkbox"]');
-
 // Themed replacement for the browser-native `confirm()` dialog. Anywhere in
 // the tree, `useConfirm()` returns a function that opens the modal and
 // resolves to true / false. Cross-platform (pure React + CSS), no native
@@ -232,6 +226,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
   // determine "inside vs outside" for the Tab-cycle logic.
   const owPanelRef = useRef<HTMLDivElement | null>(null);
   const confirmPanelRef = useRef<HTMLDivElement | null>(null);
+  const confirmOkRef = useRef<HTMLButtonElement | null>(null);
   const confirmRevealRef = useRef<HTMLButtonElement | null>(null);
   const tpPanelRef = useRef<HTMLDivElement | null>(null);
   const usPanelRef = useRef<HTMLDivElement | null>(null);
@@ -346,22 +341,27 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
 
   // Esc cancels, Enter confirms — matches the native dialog conventions so
   // muscle memory keeps working. A key still held down from before (auto
-  // repeat) answers nothing: it was not pressed for this prompt. When focus
-  // is on one of the panel's own controls (Cancel, ✕, the "Don't ask again"
-  // box, the Show command toggle), Enter does what that control does
-  // natively: on the toggle it only flips the reveal, and
-  // tabbing to Cancel and pressing Enter cancels. Only an Enter with focus on
-  // none of them takes the default: OK, or Cancel in a prompt whose default
-  // is Cancel (`safeDefault`), so an Enter alone never says yes there.
+  // repeat) answers nothing: it was not pressed for this prompt. Enter does
+  // what the focused button does: on Cancel or X it says no. With the focus
+  // elsewhere it says yes, except in a prompt whose default is Cancel
+  // (`safeDefault`), so there an Enter alone never says yes. The reveal
+  // toggle is not a dialog answer: Enter on it only flips the reveal, it
+  // never confirms or cancels the prompt.
   useEffect(() => {
     if (!state) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); if (!e.repeat) close(false); }
       if (e.key === "Enter")  {
-        if (e.repeat) { e.preventDefault(); return; }
-        if (isPanelControl(e.target, confirmPanelRef.current)) return;
         e.preventDefault();
-        close(!state.opts.safeDefault);
+        if (!e.repeat) {
+          const focused = document.activeElement;
+          if (focused === confirmRevealRef.current) {
+            setConfirmRevealed((r) => !r);
+            return;
+          }
+          const onButton = focused instanceof HTMLButtonElement && !!confirmPanelRef.current?.contains(focused);
+          close(onButton ? focused === confirmOkRef.current : !state.opts.safeDefault);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
@@ -370,18 +370,19 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
   }, [state]);
 
   // Same Esc/Enter wiring for the overwrite modal. Esc cancels the whole
-  // batch; Enter picks "Overwrite" (the most common "yes I meant it" path),
-  // unless focus is on one of its buttons: then Enter presses that one, so
-  // Enter on Skip skips.
+  // batch; Enter does what the focused button does, and Overwrite has the
+  // focus at first (the most common "yes I meant it" path).
   useEffect(() => {
     if (!owState) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); if (!e.repeat) closeOverwrite("cancel"); }
       if (e.key === "Enter")  {
-        if (e.repeat) { e.preventDefault(); return; }
-        if (isPanelControl(e.target, owPanelRef.current)) return;
         e.preventDefault();
-        closeOverwrite("overwrite");
+        if (e.repeat) return;
+        const focused = document.activeElement;
+        const choice = focused instanceof HTMLElement && owPanelRef.current?.contains(focused) ? focused.dataset.choice : undefined;
+        const known: OverwriteChoice[] = ["overwrite", "skip", "overwrite-all", "skip-all", "cancel"];
+        closeOverwrite(known.find((c) => c === choice) ?? "overwrite");
       }
     };
     window.addEventListener("keydown", onKey);
@@ -451,7 +452,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                   {owState.opts.direction === "download" ? t("Local file exists") : t("Remote file exists")}
                 </span>
               </div>
-              <button aria-label={t("Close")}onClick={() => closeOverwrite("cancel")} className="p-[14px] -m-[14px] sm:p-0 sm:m-0 text-zinc-500 hover:text-white shrink-0">
+              <button aria-label={t("Close")} data-choice="cancel" onClick={() => closeOverwrite("cancel")} className="p-[14px] -m-[14px] sm:p-0 sm:m-0 text-zinc-500 hover:text-white shrink-0">
                 <X size={12} />
               </button>
             </div>
@@ -464,21 +465,21 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
               {visibleName(owState.opts.name)}
             </p>
             <div className="grid grid-cols-2 gap-2">
-              <button onClick={() => closeOverwrite("overwrite")} data-default-focus
+              <button data-choice="overwrite" onClick={() => closeOverwrite("overwrite")} data-default-focus
                       className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-primary/15 border border-primary/40 text-primary hover:bg-primary/25">
                 {t("Overwrite")}
               </button>
-              <button onClick={() => closeOverwrite("skip")}
+              <button data-choice="skip" onClick={() => closeOverwrite("skip")}
                       className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white">
                 {t("Skip")}
               </button>
               {owState.opts.batchSize > 1 && (
                 <>
-                  <button onClick={() => closeOverwrite("overwrite-all")}
+                  <button data-choice="overwrite-all" onClick={() => closeOverwrite("overwrite-all")}
                           className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-primary/10 border border-primary/30 text-primary hover:bg-primary/20">
                     {t("Overwrite all")}
                   </button>
-                  <button onClick={() => closeOverwrite("skip-all")}
+                  <button data-choice="skip-all" onClick={() => closeOverwrite("skip-all")}
                           className="h-10 sm:h-9 rounded text-[12px] font-semibold bg-white/[0.03] border border-white/10 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200">
                     {t("Skip all")}
                   </button>
@@ -486,7 +487,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
               )}
             </div>
             <div className="mt-3 flex justify-end">
-              <button onClick={() => closeOverwrite("cancel")}
+              <button data-choice="cancel" onClick={() => closeOverwrite("cancel")}
                       className="px-3 h-7 rounded text-[11px] font-semibold bg-rose-500/10 border border-rose-500/30 text-rose-300 hover:bg-rose-500/20">
                 {t("Cancel batch")}
               </button>
@@ -550,7 +551,7 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                       className="px-3 h-10 sm:h-8 rounded text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white">
                 {state.opts.cancelLabel || t("Cancel")}
               </button>
-              <button onClick={() => close(true)}
+              <button onClick={() => close(true)} ref={confirmOkRef}
                       disabled={confirmLocked}
                       data-default-focus={state.opts.safeDefault ? undefined : true}
                       className={`px-3 h-10 sm:h-8 rounded text-[12px] font-semibold border ${
