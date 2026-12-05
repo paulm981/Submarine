@@ -19,6 +19,7 @@ const LABELS: Record<ShortcutAction, string> = {
   openServer: tk("Open a server"),
   nextTab: tk("Next tab"),
   previousTab: tk("Previous tab"),
+  detachTab: tk("Open the tab in a new window"),
   closeTab: tk("Close tab"),
   newTerminal: tk("New terminal"),
   closeTerminal: tk("Close terminal"),
@@ -34,6 +35,7 @@ const LABELS: Record<ShortcutAction, string> = {
 // A line under an action's name, where the name alone says too little.
 const NOTES: Partial<Record<ShortcutAction, string>> = {
   openServer: tk("The + after the last tab: find a saved server and open it."),
+  detachTab: tk("The open tab moves into a window of its own, still connected. In that window, the same keys take it back."),
   closeTab: tk("Keys close the open tab; a click closes the tab under the pointer. A connected tab asks first."),
   newTerminal: tk("Another terminal on the same server."),
   copy: tk("With nothing selected, a key the terminal uses, such as {keys}, still goes to it."),

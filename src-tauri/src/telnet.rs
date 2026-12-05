@@ -16,7 +16,7 @@
 //! 23 nothing is asked first (a mail or web server would take the requests
 //! for garbage), as the classic telnet client does: it only answers.
 
-use crate::ssh_manager::{page_end, ClientHandler, Outflow, PageDrawn, PtySize, TerminalCommand};
+use crate::ssh_manager::{emit_terminal_closed, page_end, ClientHandler, Outflow, PageDrawn, PtySize, TerminalCommand};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
@@ -574,7 +574,7 @@ pub async fn run_pump(
     if page.superseded() {
         return;
     }
-    let _ = app.emit(&format!("terminal-closed-{terminal_id}"), serde_json::json!({ "generation": generation }));
+    emit_terminal_closed(&app, &terminal_id, serde_json::json!({ "generation": generation }));
     if server_ended {
         let reason = if raw {
             // Unplugged, or the port failed.

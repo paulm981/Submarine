@@ -9,6 +9,7 @@ import { writeTerminal } from '../../util/terminalWrite';
 import { leaveFirst } from './keptScroll';
 import { LOCAL_COMMANDS, SHELL_FIRST_OUTPUT_MS, SHELL_READY_CAP_MS, SSH_COMMANDS } from './rules';
 import { markContainer } from './fileMenu';
+import { fenceReached } from './move';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The fork's state in a terminal, as one hook TerminalView calls in one line
@@ -74,7 +75,8 @@ export const useTerminal = ({
   // Syntax highlighting of the output (src/ui/highlight.ts).
   const highlightRef = useRef<HighlightStream | null>(null);
   const outputChannel = () => {
-    const ch: Channel<ArrayBuffer> = new Channel<ArrayBuffer>((buf) => outputRef.current?.(new Uint8Array(buf)));
+    // An empty message is the line a move to another window draws (move.ts).
+    const ch: Channel<ArrayBuffer> = new Channel<ArrayBuffer>((buf) => (buf.byteLength ? outputRef.current?.(new Uint8Array(buf)) : fenceReached(terminalId)));
     return ch;
   };
   // A new shell: nothing the old one set (a full-screen program, colors)

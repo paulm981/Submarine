@@ -19,6 +19,8 @@ export type SessionTerminal = {
   ownLogin?: boolean;
   /** The assistant's terminal (upstream's AI tab): no shell runs in it. */
   ai?: boolean;
+  /** In a window of its own (#344, util/detach): that window's label. */
+  away?: string;
 };
 
 /** What the fork reads of a server tab's session (DesktopApp's Session). */
