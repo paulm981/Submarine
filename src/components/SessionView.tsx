@@ -2068,7 +2068,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           {([
             { id: 'sftp',    icon: Folder,  label: t("SFTP"),    hint: t("SFTP — file browser") },
             { id: 'tunnels', icon: Network, label: t("Ports"),   hint: t("Ports — port forwarding") },
-            { id: 'cmds',    icon: Library, label: t("Library"), hint: t("Library — commands & notes") },
+            { id: 'cmds',    icon: Library, label: t("Library"), hint: t("Library — commands, notes & scripts") },
             { id: 'info',    icon: Info,    label: t("Info"),    hint: t("Info — server overview") },
             { id: 'ai',      icon: Sparkles, label: t("AI"),     hint: t("AI — the assistant for this server") },
           ] as const).map(({ id, icon: Icon, label, hint }) => {
@@ -2728,6 +2728,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
                 headerActions={fullToggle}
                 serverId={session.serverId}
                 serverName={session.serverName}
+                sessionId={session.id}
+                connected={status === 'connected'}
               />
             </ErrorBoundary>
           )}
