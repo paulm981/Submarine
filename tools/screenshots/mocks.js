@@ -215,6 +215,7 @@ mockIPC((cmd, args = {}) => {
     case "get_ssh_keys": return [];
     case "get_commands": return [];
     case "get_notes": return [];
+    case "get_scripts": return [];
     case "highlight_rules_list": return highlightRules;
     case "list_system_fonts": return [];
     case "list_local_shells":

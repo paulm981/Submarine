@@ -143,9 +143,11 @@ describe("what can never see a secret", () => {
   it("the page doesn't log it either", () => {
     for (const p of ["/src/components/CmdsPanel.tsx", "/src/util/pasteText.ts", "/src/ui/confirm.tsx", "/src/components/SecretTextarea.tsx", "/src/util/commandTags.ts"]) {
       const text = code(one(p));
-      // CmdsPanel's two console.error calls log the error, never a command.
+      // CmdsPanel's console.error calls log the error, never a command (the
+      // original project's get_scripts, their #431, logs only why the
+      // scripts didn't load).
       expect(text.match(/console\.\w+\([^)]*\)/g) ?? [], p).toEqual(
-        p === "/src/components/CmdsPanel.tsx" ? ['console.error("Failed to fetch Library data:", e)', 'console.error("Clipboard write failed:", e)'] : [],
+        p === "/src/components/CmdsPanel.tsx" ? ['console.error("get_scripts", e)', 'console.error("Failed to fetch Library data:", e)', 'console.error("Clipboard write failed:", e)'] : [],
       );
       expect(text, p).not.toMatch(/addLog|app_log|cmd_history_add|ai_audit/);
     }
