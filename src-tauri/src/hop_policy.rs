@@ -253,7 +253,10 @@ pub(crate) fn pool_key(hop: &crate::Hop, via: Option<crate::jump_pool::Via>, use
     let part = |s: Option<&str>| -> zeroize::Zeroizing<Vec<u8>> {
         zeroize::Zeroizing::new(s.map_or(vec![0], |s| [&[1u8][..], s.as_bytes()].concat()))
     };
+    // A hop that leaves by another network card is another login (netcard.rs).
+    let card = hop.card.as_ref().map(|c| format!("{c:?}"));
     let cred = crate::jump_pool::digest(&[
+        &part(card.as_deref()),
         &part(hop.password.as_deref()),
         &part(key),
         &part(passphrase),

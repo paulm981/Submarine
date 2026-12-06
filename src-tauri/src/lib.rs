@@ -16,6 +16,7 @@ use ssh_key::{private::{Ed25519Keypair, Ed25519PrivateKey}, PrivateKey};
 mod ssh_manager;
 mod tunnel;
 mod dial;
+mod netcard;
 mod telnet;
 mod ftp;
 mod ftp_sftp;
@@ -7873,6 +7874,10 @@ async fn setup_master_db_with(
     }
     if foreign {
         approvals::hold_foreign(&conn)?;
+        // The network cards chosen on the device it came from are that
+        // device's (netcard.rs), not this one's: its servers go the usual
+        // way here until a card is chosen on this device.
+        let _ = conn.execute("DELETE FROM server_network_cards", []);
         needs_resave = true;
     }
 
@@ -8985,6 +8990,156 @@ async fn set_server_jump_host(state: tauri::State<'_, DbState>, id: i32, value: 
     Ok(())
 }
 
+// A server's network card (netcard.rs): this device's choice, kept by the
+// server's sync id and never synced, since a card belongs to one device.
+
+fn create_server_cards(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS server_network_cards (node TEXT PRIMARY KEY, card TEXT NOT NULL, name TEXT NOT NULL)")
+}
+
+/// What a server's own settings on this device are kept by: its sync id.
+fn server_node_key(conn: &rusqlite::Connection, server_id: i64) -> Option<String> {
+    conn.query_row("SELECT COALESCE(uuid, CAST(id AS TEXT)) FROM servers WHERE id = ?1", [server_id], |r| r.get(0)).ok()
+}
+
+/// The network card chosen for `server_id` on this device; none: the
+/// system's way (Automatic).
+fn server_card_choice(conn: &rusqlite::Connection, server_id: i32) -> Option<netcard::Choice> {
+    conn.query_row(
+        "SELECT n.card, n.name FROM server_network_cards n
+         JOIN servers s ON n.node = COALESCE(s.uuid, CAST(s.id AS TEXT))
+         WHERE s.id = ?1",
+        [server_id],
+        |r| Ok(netcard::Choice { id: r.get(0)?, name: r.get(1)? }),
+    )
+    .ok()
+}
+
+/// Chooses `server_id`'s network card on this device (None: Automatic).
+/// Whether anything changed.
+fn write_server_card(conn: &rusqlite::Connection, server_id: i64, card: Option<&netcard::Choice>) -> Result<bool, String> {
+    let node = server_node_key(conn, server_id).ok_or("Server not found")?;
+    create_server_cards(conn).map_err(|e| format!("[DATABASE] SERVER_CARD_FAILED: {e}"))?;
+    let changed = match card {
+        Some(c) => conn.execute(
+            "INSERT INTO server_network_cards (node, card, name) VALUES (?1, ?2, ?3)
+             ON CONFLICT(node) DO UPDATE SET card = excluded.card, name = excluded.name
+             WHERE card IS NOT excluded.card OR name IS NOT excluded.name",
+            rusqlite::params![node, c.id, c.name],
+        ),
+        None => conn.execute("DELETE FROM server_network_cards WHERE node = ?1", [node]),
+    }
+    .map_err(|e| format!("[DATABASE] SERVER_CARD_FAILED: {e}"))?;
+    Ok(changed > 0)
+}
+
+/// Forgets the network cards of servers that are gone.
+fn forget_gone_server_cards(conn: &rusqlite::Connection) {
+    let _ = conn.execute(
+        "DELETE FROM server_network_cards WHERE node NOT IN (SELECT COALESCE(uuid, CAST(id AS TEXT)) FROM servers)",
+        [],
+    );
+}
+
+/// The card `choice` (the one chosen for `whose`: "this server", "the
+/// jump host x") names, as this device has it now: none for Automatic, an
+/// error when it isn't there.
+async fn chosen_card(choice: Option<&netcard::Choice>, whose: &str) -> Result<Option<netcard::Found>, String> {
+    let Some(choice) = choice else { return Ok(None) };
+    match netcard::find(choice).await {
+        Ok(Some(found)) => Ok(Some(found)),
+        Ok(None) => Err(netcard::missing(&choice.name, whose)),
+        Err(e) => Err(format!("This device's network cards can't be read: {e}")),
+    }
+}
+
+/// The network card chosen for a server (`choice`), looked for now and
+/// named in its tab's log; the error is the tab's failure reason.
+async fn server_card_now(choice: Option<&netcard::Choice>, log: impl Fn(&str, &str)) -> Result<Option<netcard::Found>, String> {
+    let card = chosen_card(choice, "this server").await?;
+    if let Some(c) = &card {
+        log(&format!("Network card: leaving by {}.", c.describe()), "info");
+    }
+    Ok(card)
+}
+
+/// A connect failure's reason, with the network card it went by.
+fn by_card(reason: String, card: Option<&netcard::Found>) -> String {
+    match card {
+        Some(c) => format!("{reason} (by the network card {})", c.card.name),
+        None => reason,
+    }
+}
+
+/// What a ProxyCommand route says when a network card was chosen: the command
+/// connects on its own, so the card can't be used, and nothing goes out
+/// another way instead.
+const CARD_WITH_PROXY_COMMAND: &str = "~/.ssh/config reaches this server through a ProxyCommand, which connects on its own, so the network card chosen for it can't be used. Choose Automatic for it, or take the ProxyCommand out.";
+
+/// This device's network cards, for the server form (netcard.rs).
+#[tauri::command]
+async fn network_cards() -> Result<Vec<netcard::Card>, String> {
+    Ok(netcard::list().await?.into_iter().map(|f| f.card).collect())
+}
+
+/// The network card chosen for a server on this device, if any.
+#[tauri::command]
+async fn get_server_network_card(state: tauri::State<'_, DbState>, id: i32) -> Result<Option<netcard::Choice>, String> {
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    Ok(server_card_choice(conn, id))
+}
+
+/// Chooses a server's network card on this device; none is Automatic.
+/// Written through its own command, like set_server_jump_host.
+#[tauri::command]
+async fn set_server_network_card(
+    state: tauri::State<'_, DbState>,
+    id: i32,
+    card: Option<netcard::Choice>,
+    persist: Option<bool>,
+) -> Result<(), String> {
+    let card = card.map(netcard::Choice::checked).transpose()?;
+    let changed = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        write_server_card(conn, i64::from(id), card.as_ref())?
+    };
+    if changed {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod server_card_tests {
+    use super::{forget_gone_server_cards, server_card_choice, write_server_card};
+    use crate::netcard::Choice;
+
+    #[test]
+    fn a_servers_card_is_kept_by_its_sync_id_on_this_device() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE servers(id INTEGER PRIMARY KEY, uuid TEXT); INSERT INTO servers VALUES (1, 'aa'), (2, NULL), (3, 'cc');").unwrap();
+        assert_eq!(server_card_choice(&conn, 1), None, "Automatic before anything is chosen (no table yet)");
+        let wifi = Choice { id: "{GUID-1}".into(), name: "Wi-Fi".into() };
+        assert!(write_server_card(&conn, 1, Some(&wifi)).unwrap());
+        assert!(!write_server_card(&conn, 1, Some(&wifi)).unwrap(), "the same choice again changes nothing");
+        assert!(write_server_card(&conn, 2, Some(&Choice { id: "eth0".into(), name: "eth0".into() })).unwrap());
+        assert_eq!(server_card_choice(&conn, 1), Some(wifi.clone()));
+        assert_eq!(server_card_choice(&conn, 2).map(|c| c.id), Some("eth0".into()), "a row without a sync id goes by its id");
+        assert_eq!(server_card_choice(&conn, 3), None);
+        let node: String = conn.query_row("SELECT node FROM server_network_cards WHERE card = '{GUID-1}'", [], |r| r.get(0)).unwrap();
+        assert_eq!(node, "aa");
+        assert!(write_server_card(&conn, 1, None).unwrap(), "back to Automatic");
+        assert_eq!(server_card_choice(&conn, 1), None);
+        assert!(write_server_card(&conn, 9, Some(&wifi)).is_err(), "no such server");
+        conn.execute("DELETE FROM servers WHERE id = 2", []).unwrap();
+        forget_gone_server_cards(&conn);
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM server_network_cards", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "the card of a deleted server goes with it");
+    }
+}
+
 /// What a node is that isn't an SSH server, for messages: "an RDP" (issue #3)
 /// or "a telnet" (#179); `None` for an SSH server.
 fn non_ssh_kind(protocol: Option<&str>) -> Option<&'static str> {
@@ -9038,6 +9193,10 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
     let new_id = clone_server_row(conn, id)?;
+    // It goes out by the same network card on this device.
+    if let Some(card) = server_card_choice(conn, id) {
+        let _ = write_server_card(conn, new_id, Some(&card));
+    }
     drop(conn_guard);
     save_vault_internal(&state)?;
     Ok(new_id)
@@ -9068,6 +9227,7 @@ async fn delete_server(
     tx.execute("DELETE FROM servers WHERE id=?1", rusqlite::params![id])
         .map_err(|e| format!("[DATABASE] SERVER_DELETE_FAILED: {}", e))?;
     tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
+    forget_gone_server_cards(conn);
 
     drop(conn_guard);
     save_vault_internal(&state)?;
@@ -9392,6 +9552,7 @@ async fn delete_folder(
         let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         tree_moves::delete_folder_tree(conn, &folder_ids)?;
+        forget_gone_server_cards(conn);
     }
     save_vault_internal(&state)?;
     Ok(())
@@ -13940,6 +14101,10 @@ struct Hop {
     /// A saved server set to log in with an ssh-agent's keys: the agent is
     /// used whatever the device's setting says.
     via_agent: bool,
+    /// The network card it's reached by, when this device reaches it itself
+    /// (netcard.rs): the one chosen for the server the route opens, else the
+    /// jump host's own.
+    card: Option<netcard::Found>,
 }
 
 /// More hops than this in one route is a loop in `~/.ssh/config`.
@@ -14073,20 +14238,36 @@ mod hop_channel_tests {
 /// through the SAME frontend prompt as the target (events emitted under the
 /// target's `session_id`, keyed by a distinct nonce), and it supports the full
 /// key → password → keyboard-interactive auth ladder.
+///
+/// `card` is the network card chosen for the server the route opens: the
+/// connection to the jump host leaves by it. Without one, by the jump host's
+/// own (netcard.rs).
 async fn connect_jump_host(
     ctx: &HopCtx<'_>,
     jump_server_id: i32,
+    card: Option<&netcard::Found>,
 ) -> Result<Vec<hop_policy::HopHandle>, String> {
     // Resolve the bastion synchronously and drop the DB guard before any await
     // (rusqlite Connection is not Send).
-    let ((host, port, user, password, key_data, agent_server), jump_name) = {
+    let ((host, port, user, password, key_data, agent_server), jump_name, own_card) = {
         let guard = ctx.db.lock().map_err(|_| "[STATE] LOCK_FAILED".to_string())?;
         let conn = guard
             .as_ref()
             .ok_or_else(|| "[STATE] DATABASE_NOT_INITIALIZED".to_string())?;
         match resolve_jump_auth(conn, jump_server_id)? {
-            Some(v) => (v, server_display_name(conn, jump_server_id)),
+            Some(v) => (v, server_display_name(conn, jump_server_id), server_card_choice(conn, jump_server_id)),
             None => return Err("jump host not found".into()),
+        }
+    };
+    let card = match card {
+        Some(c) => Some(c.clone()),
+        None => {
+            let whose = format!("the jump host {}", jump_name.as_deref().unwrap_or(&host));
+            let own = chosen_card(own_card.as_ref(), &whose).await.map_err(|e| ctx.network_error(e))?;
+            if let Some(c) = &own {
+                ctx.log(&format!("Network card: leaving for the jump host by {}.", c.describe()), "info");
+            }
+            own
         }
     };
     // What ~/.ssh/config says about the bastion (its alias, agent, proxy).
@@ -14097,7 +14278,7 @@ async fn connect_jump_host(
     // A typed password isn't saved for a server set to log in with an
     // ssh-agent's keys, on a phone (no agent) either.
     let save_to = if key_data.is_none() && !agent_server { SaveTarget::for_server(ctx.app, jump_server_id) } else { None };
-    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to, via_agent: cfg!(desktop) && agent_server };
+    let hop = Hop { target, password, key_data, cache_id: format!("jump{jump_server_id}"), save_to, via_agent: cfg!(desktop) && agent_server, card };
     // The saved jump host is a hop of the route: 1.
     reach_hop(ctx, hop, route, 1).await
 }
@@ -14110,11 +14291,13 @@ type HopChain<'a> =
 /// hop's own config applies (its alias, user, agent); the first one is reached
 /// the way its config says (directly, its ProxyCommand, or its own ProxyJump),
 /// each later one through the one before. A hop logs in with an ssh-agent key,
-/// else a password asked for (cached for the tab like a saved bastion's).
+/// else a password asked for (cached for the tab like a saved bastion's). The
+/// first one is reached by `card` (netcard.rs), when given.
 fn config_jump_chain<'a>(
     ctx: &'a HopCtx<'a>,
     spec: &'a str,
     depth: usize,
+    card: Option<&'a netcard::Found>,
 ) -> HopChain<'a> {
     Box::pin(async move {
         hop_policy::refuse_tokens(spec)?; // fork (#43, D7): no % tokens yet
@@ -14157,6 +14340,8 @@ fn config_jump_chain<'a>(
                 key_data: None,
                 save_to: None,
                 via_agent: false,
+                // Only the first is reached from this device.
+                card: if i == 0 { card.cloned() } else { None },
             };
             if i == 0 {
                 chain = reach_hop(ctx, hop, route, depth).await?;
@@ -14185,13 +14370,16 @@ fn reach_hop<'a>(
         match route {
             Some(ssh_config::Proxy::Jump(spec)) => {
                 ctx.log(&format!("~/.ssh/config: reaching the jump host {host} through ProxyJump {spec}..."), "info");
-                let mut chain = config_jump_chain(ctx, &spec, depth).await?;
+                let mut chain = config_jump_chain(ctx, &spec, depth, hop.card.as_ref()).await?;
                 let via = chain.last().ok_or("ProxyJump: no hops")?;
                 let _turn = match hop_policy::hop_turn(ctx, &hop, hop_policy::Via::Previous).await? { hop_policy::HopTurn::Shared(h) => { chain.push(h); return Ok(chain) } t => t }; // fork (#43, D1; #237): login queue per hop, or a shared login
                 let stream = hop_channel(via, &host, port).await.map_err(|e| ctx.network_error(e))?;
                 let handle = login_hop(ctx, hop, HopStream::Channel(stream), None).await?;
                 chain.push(handle);
                 Ok(chain)
+            }
+            Some(ssh_config::Proxy::Command(_)) if hop.card.is_some() => {
+                Err(format!("the jump host {host}: {CARD_WITH_PROXY_COMMAND}"))
             }
             Some(ssh_config::Proxy::Command(command)) => {
                 ctx.log(
@@ -14206,14 +14394,15 @@ fn reach_hop<'a>(
             _ => {
                 let _turn = match hop_policy::hop_turn(ctx, &hop, hop_policy::Via::Direct).await? { hop_policy::HopTurn::Shared(h) => return Ok(vec![h]), t => t }; // fork (#43, D1; #237): login queue per hop, or a shared login
                 ctx.log(&format!("Connecting to jump host {host}:{port}..."), "info");
-                let tcp = match tokio::time::timeout(Duration::from_secs(10), dial::connect((host.as_str(), port))).await {
+                let tcp = match tokio::time::timeout(Duration::from_secs(10), dial::connect_via(&host, port, hop.card.as_ref())).await {
                     Ok(Ok(s)) => {
                         let _ = s.set_nodelay(true);
                         if ctx.tcp_keepalive { apply_tcp_keepalive(&s); }
                         s
                     }
                     Ok(Err(e)) => {
-                        return Err(ctx.network_error(humanize_network_err(&e.to_string(), &host, i32::from(port), "Jump host connection")))
+                        let reason = humanize_network_err(&e.to_string(), &host, i32::from(port), "Jump host connection");
+                        return Err(ctx.network_error(by_card(reason, hop.card.as_ref())))
                     }
                     Err(_) => return Err(ctx.network_error(format!("jump host {host}:{port} did not respond within 10 seconds"))),
                 };
@@ -14231,7 +14420,8 @@ async fn login_hop(
     proxy_watch: Option<proxy_command::Watch>,
 ) -> Result<hop_policy::HopHandle, String> {
     use tokio::time::Duration;
-    let Hop { mut target, password, key_data, cache_id, save_to, via_agent } = hop;
+    // The card was for reaching it (reach_hop); the login doesn't need it.
+    let Hop { mut target, password, key_data, cache_id, save_to, via_agent, card: _ } = hop;
     let identity_agent = target.identity_agent();
     let (host, port, user) = (target.host.clone(), target.port, target.user.clone());
     let identities = target.identities(&user);
@@ -14903,6 +15093,13 @@ async fn initiate_connection(
             return Err("Server not found".into());
         }
     };
+    // This device's network card for the server (netcard.rs), looked for in
+    // the worker. A quick connect has none.
+    let card_choice = if quick_auth.is_some() {
+        None
+    } else {
+        db_state.conn.lock().ok().and_then(|g| g.as_ref().and_then(|c| server_card_choice(c, server_id)))
+    };
     // A server set to log in with an ssh-agent's keys uses the agent whatever
     // the device's "Use keys from an ssh-agent" setting says. A password typed
     // for it isn't saved, on a phone (no agent) either.
@@ -15077,6 +15274,22 @@ async fn initiate_connection(
             emit_log("[DEBUG] No SSH Key was loaded from database for this session.", "info");
         }
 
+        // The network card chosen for the server on this device: one that
+        // isn't there now fails the connect (worth retrying: it may come back),
+        // and nothing goes out another way.
+        let card = match chosen_card(card_choice.as_ref(), "this server").await {
+            Ok(card) => card,
+            Err(e) => {
+                emit_log(&e, "error");
+                cleanup().await;
+                emit_connection_failed(&app, &attempt, &session_id_clone, serde_json::json!({"reason": e, "retry": true})).await;
+                return;
+            }
+        };
+        if let Some(c) = &card {
+            emit_log(&format!("Network card: leaving by {}.", c.describe()), "info");
+        }
+
         // Set up generic stream based on proxy configuration
         trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
         impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> AsyncStream for T {}
@@ -15141,11 +15354,11 @@ async fn initiate_connection(
         let chain: Option<Result<Vec<hop_policy::HopHandle>, String>> = match &route {
             ConnectRoute::Jump(jid) => {
                 emit_log(&format!("ProxyJump: routing through jump host (server id {})...", jid), "info");
-                Some(connect_jump_host(&hop_ctx, *jid).await)
+                Some(connect_jump_host(&hop_ctx, *jid, card.as_ref()).await)
             }
             ConnectRoute::ConfigJump(spec) => {
                 emit_log(&format!("~/.ssh/config: connecting through ProxyJump {spec}..."), "info");
-                Some(config_jump_chain(&hop_ctx, spec, 0).await)
+                Some(config_jump_chain(&hop_ctx, spec, 0, card.as_ref()).await)
             }
             _ => None,
         };
@@ -15170,6 +15383,8 @@ async fn initiate_connection(
                     Err(format!("ProxyJump: {}", e))
                 }
             }
+        } else if let (ConnectRoute::Command(_), Some(_)) = (&route, &card) {
+            Err(CARD_WITH_PROXY_COMMAND.to_string())
         } else if let ConnectRoute::Command(command) = &route {
             emit_log(
                 &format!("~/.ssh/config: connecting through ProxyCommand ({})...", proxy_command::program_name(command)),
@@ -15202,10 +15417,9 @@ async fn initiate_connection(
                 };
                 emit_log(&format!("Connecting via SOCKS5 Proxy {}:{}...", p_host, p_port), "info");
                 
-                let proxy_addr = format!("{}:{}", p_host, p_port);
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    dial::socks5(proxy_addr.as_str(), (host.as_str(), port as u16))
+                    dial::socks5(p_host, p_port, (host.as_str(), port as u16), card.as_ref())
                 ).await {
                     Ok(Ok(stream)) => {
                         emit_log("SOCKS5 Proxy tunnel established successfully.", "success");
@@ -15215,7 +15429,7 @@ async fn initiate_connection(
                         Ok(Box::new(stream))
                     }
                     Ok(Err(e)) => {
-                        Err(humanize_network_err(&e.to_string(), &host, port, "SOCKS5 proxy"))
+                        Err(by_card(humanize_network_err(&e.to_string(), &host, port, "SOCKS5 proxy"), card.as_ref()))
                     }
                     Err(_) => {
                         Err(format!("SOCKS5 proxy {}:{} did not respond in time", p_host, p_port))
@@ -15236,10 +15450,9 @@ async fn initiate_connection(
                 };
                 emit_log(&format!("Connecting via HTTP Proxy {}:{}...", p_host, p_port), "info");
 
-                let proxy_addr = format!("{}:{}", p_host, p_port);
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    dial::connect(proxy_addr)
+                    dial::connect_via(p_host, p_port, card.as_ref())
                 ).await {
                     Ok(Ok(mut tcp_stream)) => {
                         // Disable Nagle: SSH is heavily interactive (keystrokes,
@@ -15273,7 +15486,7 @@ async fn initiate_connection(
                         }
                     }
                     Ok(Err(e)) => {
-                        Err(humanize_network_err(&e.to_string(), p_host, p_port as i32, "HTTP proxy"))
+                        Err(by_card(humanize_network_err(&e.to_string(), p_host, p_port as i32, "HTTP proxy"), card.as_ref()))
                     }
                     Err(_) => {
                         Err(format!("HTTP proxy {}:{} did not respond in time", p_host, p_port))
@@ -15284,7 +15497,7 @@ async fn initiate_connection(
                 emit_log(&format!("Connecting directly to {}:{}...", host, port), "info");
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    dial::connect((host.as_str(), port as u16))
+                    dial::connect_via(&host, port as u16, card.as_ref())
                 ).await {
                     Ok(Ok(stream)) => {
                         // See HTTP-proxy branch — SSH wants every packet on the
@@ -15295,7 +15508,7 @@ async fn initiate_connection(
                         Ok(Box::new(stream))
                     }
                     Ok(Err(e)) => {
-                        Err(humanize_network_err(&e.to_string(), &host, port, "Connection"))
+                        Err(by_card(humanize_network_err(&e.to_string(), &host, port, "Connection"), card.as_ref()))
                     }
                     Err(_) => {
                         Err(format!("{}:{} did not respond within 10 seconds", host, port))
@@ -17312,7 +17525,7 @@ async fn initiate_rdp(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let ((name, host, port, user, node_key, protocol, jump_id, jump_name), password, login_key, shared_profile) = {
+    let ((name, host, port, user, node_key, protocol, jump_id, jump_name), password, login_key, shared_profile, card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         // Its jump host was deleted: never directly without asking (jump_gone.rs).
@@ -17340,7 +17553,7 @@ async fn initiate_rdp(
             },
         )
         .map_err(|_| "Server not found".to_string())?;
-        (row, rdp_saved_password(conn, server_id), rdp_login_key(conn, server_id), approvals::profile_is_shared(conn))
+        (row, rdp_saved_password(conn, server_id), rdp_login_key(conn, server_id), approvals::profile_is_shared(conn), server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("rdp") {
         return Err(format!("{name} isn't an RDP server"));
@@ -17351,6 +17564,11 @@ async fn initiate_rdp(
     rdp::check_user(&user)?;
     let port = u16::try_from(port).ok().filter(|p| *p > 0).unwrap_or(rdp::DEFAULT_PORT);
     let target = rdp::address(&host, port);
+    // A network card chosen for it, straight: the RDP app can't be told which
+    // card to use, so the tab opens it in its own client (RdpSessionView).
+    if jump_id.is_none() && card_choice.is_some() {
+        return Err(rdp::CARD_OPENS_IN_TAB.to_string());
+    }
     // What the forward is named by: where this node first went through an SSH
     // server keeps its address, anywhere else gets another one.
     let forward_key = match jump_id {
@@ -17380,6 +17598,14 @@ async fn initiate_rdp(
             }
         };
         log(&format!("Opening the RDP server {target}..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": e})).await;
+                return;
+            }
+        };
         if moved {
             log(&rdp::moved_note(&shared_for, &target), "warning");
             let _ = app.emit(&format!("rdp-moved-{session_id}"), serde_json::json!({"was": shared_for, "now": target}));
@@ -17408,7 +17634,7 @@ async fn initiate_rdp(
                     use_agent,
                     queues: Default::default(),
                 };
-                let chain = match connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned) {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned) {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -17702,7 +17928,7 @@ async fn rdp_builtin_open(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let ((name, host, port, user, password, protocol, jump_id, jump_name), shared_profile) = {
+    let ((name, host, port, user, password, protocol, jump_id, jump_name), shared_profile, card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         // Its jump host was deleted: never directly without asking (jump_gone.rs).
@@ -17731,7 +17957,7 @@ async fn rdp_builtin_open(
             },
         )
         .map_err(|_| "Server not found".to_string())?;
-        (row, approvals::profile_is_shared(conn))
+        (row, approvals::profile_is_shared(conn), server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("rdp") {
         return Err(format!("{name} isn't an RDP server"));
@@ -17772,6 +17998,15 @@ async fn rdp_builtin_open(
             }
         };
         log(&format!("Opening the RDP server {target} in this tab..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                forget_screen_client(&clients, &session_id, generation).await;
+                fail(e).await;
+                return;
+            }
+        };
         if let Some(chosen) = graphics.describe() {
             log(&chosen, "info");
         }
@@ -17827,10 +18062,10 @@ async fn rdp_builtin_open(
         type Route = (tokio::io::DuplexStream, std::net::SocketAddr, Vec<russh::client::Handle<ssh_manager::ClientHandler>>, tokio::task::JoinHandle<()>);
         let (stream, client_addr, route, mut carrier): Route = match jump_id {
             None => {
-                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect((host.as_str(), port))).await {
+                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect_via(&host, port, card.as_ref())).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        let reason = format!("Couldn't reach {target}: {e}");
+                        let reason = by_card(format!("Couldn't reach {target}: {e}"), card.as_ref());
                         log(&reason, "error");
                         forget_screen_client(&clients, &session_id, generation).await;
                         fail(reason).await;
@@ -17878,7 +18113,7 @@ async fn rdp_builtin_open(
                     use_agent,
                     queues: Default::default(),
                 };
-                let chain = match connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned) {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned) {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -18522,12 +18757,12 @@ async fn telnet_connect(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let (name, host, port, protocol, jump_id, jump_name) = {
+    let ((name, host, port, protocol, jump_id, jump_name), card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         // Its jump host was deleted: never directly without asking (jump_gone.rs).
         jump_gone::refuse(conn, i64::from(server_id))?;
-        conn.query_row(
+        let row = conn.query_row(
             "SELECT s.name, s.host, s.port, s.protocol, s.jump_host_id, j.name
              FROM servers s
              LEFT JOIN servers j ON j.id = s.jump_host_id
@@ -18544,7 +18779,8 @@ async fn telnet_connect(
                 ))
             },
         )
-        .map_err(|_| "Server not found".to_string())?
+        .map_err(|_| "Server not found".to_string())?;
+        (row, server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("telnet") {
         return Err(format!("{name} isn't a telnet server"));
@@ -18568,9 +18804,17 @@ async fn telnet_connect(
         };
         let target = telnet::address(&host, port);
         log(&format!("Opening the telnet server {target}..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                emit_connection_failed(&app, &attempt, &session_id, serde_json::json!({"reason": e})).await;
+                return;
+            }
+        };
 
         let (stream, route, via) = match jump_id {
-            None => match telnet::connect_direct(&host, port).await {
+            None => match telnet::connect_direct(&host, port, card.as_ref()).await {
                 Ok(stream) => (stream, Vec::new(), None),
                 Err(e) => {
                     log(&e, "error");
@@ -18599,7 +18843,7 @@ async fn telnet_connect(
                     use_agent,
                     queues: Default::default(),
                 };
-                let chain = match connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned) {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned) {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -18783,11 +19027,11 @@ async fn ftp_connect(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let (name, host, port, user, password, protocol, jump_id, jump_name, proxy) = {
+    let ((name, host, port, user, password, protocol, jump_id, jump_name, proxy), card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         jump_gone::refuse(conn, i64::from(server_id))?; // fork: never directly without asking
-        conn.query_row(
+        let row = conn.query_row(
             "SELECT s.name, s.host, s.port,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.username ELSE s.username END,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.password ELSE s.password END,
@@ -18811,7 +19055,8 @@ async fn ftp_connect(
                 ))
             },
         )
-        .map_err(|_| "Server not found".to_string())?
+        .map_err(|_| "Server not found".to_string())?;
+        (row, server_card_choice(conn, server_id))
     };
     let security = ftp::Security::of_protocol(protocol.as_deref()).ok_or_else(|| format!("{name} isn't an FTP server"))?;
     // Through an SSH server, the proxy isn't used (as for an SSH server's own
@@ -18848,6 +19093,14 @@ async fn ftp_connect(
             ftp::Security::Implicit => "FTPS, TLS from the start",
         };
         log(&format!("Opening the FTP server {target} ({how})..."), "info");
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                fail(e, false).await;
+                return;
+            }
+        };
         if let Some(earlier) = earlier {
             let gauge = std::sync::Arc::clone(&earlier.gauge);
             drop(earlier);
@@ -18905,11 +19158,11 @@ async fn ftp_connect(
         // SSH server.
         let (dial, via): (ftp::Dial, Option<String>) = match jump_id {
             None => match proxy {
-                None => (ftp::dial_direct(&host), None),
+                None => (ftp::dial_direct(&host, card.clone()), None),
                 Some(p) => {
                     let through = p.describe();
                     log(&format!("Going through {through}..."), "info");
-                    (ftp::dial_proxy(p, &host), Some(through))
+                    (ftp::dial_proxy(p, &host, card.clone()), Some(through))
                 }
             },
             Some(jid) => {
@@ -18932,7 +19185,7 @@ async fn ftp_connect(
                     use_agent,
                     queues: Default::default(),
                 };
-                match connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned) {
+                match connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned) {
                     Ok(chain) => (ftp::dial_through(Arc::new(chain), &host), Some(via_name)),
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -19171,12 +19424,12 @@ async fn vnc_open(
     // Only the server's own password (see above): with a saved login chosen,
     // none is used, and the tab asks for the VNC password when the server
     // wants one.
-    let (name, host, port, password, protocol, jump_id, jump_name, uses_saved_login) = {
+    let ((name, host, port, password, protocol, jump_id, jump_name, uses_saved_login), card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         // Its jump host was deleted: never directly without asking (jump_gone.rs).
         jump_gone::refuse(conn, i64::from(server_id))?;
-        conn.query_row(
+        let row = conn.query_row(
             "SELECT s.name, s.host, s.port,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN NULL ELSE s.password END,
                     s.protocol, s.jump_host_id, j.name,
@@ -19198,7 +19451,8 @@ async fn vnc_open(
                 ))
             },
         )
-        .map_err(|_| "Server not found".to_string())?
+        .map_err(|_| "Server not found".to_string())?;
+        (row, server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("vnc") {
         return Err(format!("{name} isn't a VNC server"));
@@ -19233,6 +19487,15 @@ async fn vnc_open(
         let target = telnet::address(&host, port);
         log(&format!("Opening the VNC server {target} in this tab..."), "info");
         if uses_saved_login { log(secret_policy::VNC_NO_SAVED_LOGIN, "warning"); }
+        let card = match server_card_now(card_choice.as_ref(), &log).await {
+            Ok(card) => card,
+            Err(e) => {
+                log(&e, "error");
+                forget_screen_client(&clients, &session_id, generation).await;
+                fail(e).await;
+                return;
+            }
+        };
         if let Some(chosen) = options.describe() {
             log(&chosen, "info");
         }
@@ -19243,10 +19506,10 @@ async fn vnc_open(
         let (stream, route, mut carrier, via): Route = match jump_id {
             None => {
                 log("VNC isn't encrypted: the screen and what is typed cross the network as they are. Through an SSH server, it's private up to that server.", "warning");
-                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect((host.as_str(), port))).await {
+                let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect_via(&host, port, card.as_ref())).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        let reason = format!("Couldn't reach {target}: {e}");
+                        let reason = by_card(format!("Couldn't reach {target}: {e}"), card.as_ref());
                         log(&reason, "error");
                         forget_screen_client(&clients, &session_id, generation).await;
                         fail(reason).await;
@@ -19289,7 +19552,7 @@ async fn vnc_open(
                     use_agent,
                     queues: Default::default(),
                 };
-                let chain = match connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned) {
+                let chain = match connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned) {
                     Ok(chain) => chain,
                     Err(e) => {
                         let reason = format!("The SSH server {via_name}: {e}");
@@ -26428,6 +26691,8 @@ fn resolve_node_auth_for_monitor(
             .map_err(|e| format!("its jump host: {}", e))?;
         // Reached directly, as connect_jump_host does.
         jump.proxy_type = "none".into();
+        // By the card chosen for the server, else the jump host's own (netcard.rs).
+        jump.card = auth.card.clone().or(jump.card);
         auth.jump = Some(Box::new(jump));
     }
     Ok(auth)
@@ -26518,6 +26783,7 @@ fn resolve_node_auth_row(
             name: server_display_name(conn, node_id),
             known_hosts: Default::default(),
             via_agent: auth_type == "agent",
+            card: server_card_choice(conn, node_id),
         },
         jump_host_id,
     ))
@@ -27287,7 +27553,7 @@ pub fn run() {
             accept_share, import_shared_profile, restore_personal_profile, share_set_role, share_revoke, share_leave, share_delete,
             profile_share_status, stop_sharing, profile_sync_stats, share_key_state, accept_share_key, share_replace_key, held_deletions_list, resolve_held_deletions, cloud_resume_profile, profile_copies, restore_profile_copy, folder_copy_status, folder_copy_choose, folder_copy_stop, folder_copy_now,
             set_editor_label,
-            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_jump_host, set_server_protocol, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
+            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
             get_credentials, generate_ssh_key,
             add_folder, rename_folder, delete_folder, get_folders,
             tree_moves::move_servers, tree_moves::move_folder, tree_moves::delete_tree_items,

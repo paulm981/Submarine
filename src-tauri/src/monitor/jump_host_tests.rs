@@ -48,6 +48,7 @@ fn node(host: &str, port: u16, jump: Option<NodeAuth>) -> NodeAuth {
         name: None,
         known_hosts: KnownHosts::default(),
         via_agent: false,
+        card: None,
     }
 }
 

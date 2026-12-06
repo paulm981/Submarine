@@ -234,6 +234,10 @@ pub struct NodeAuth {
     /// whatever the device's "Use keys from an ssh-agent" setting says.
     #[serde(default)]
     pub via_agent: bool,
+    /// The network card chosen for the node on this device (netcard.rs),
+    /// looked for at every check: one that isn't there fails the check.
+    #[serde(default)]
+    pub card: Option<crate::netcard::Choice>,
 }
 
 // The fork's own, in monitor/fork.rs (#215).
@@ -907,6 +911,10 @@ impl tokio::io::AsyncWrite for StreamBox {
 /// Same matrix as the interactive connect path, kept narrow to the three
 /// kinds we already support there.
 async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Box<dyn AsyncStream>, String> {
+    let card = match &auth.card {
+        Some(choice) => Some(crate::netcard::find(choice).await?.ok_or_else(|| crate::netcard::missing(&choice.name, "this server"))?),
+        None => None,
+    };
     match auth.proxy_type.as_str() {
         "socks5" => {
             let p_host = auth.proxy_host.as_deref().filter(|s| !s.is_empty())
@@ -915,7 +923,7 @@ async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Bo
             let proxy_addr = format!("{}:{}", p_host, p_port);
             let stream = tokio::time::timeout(
                 connect_timeout,
-                crate::dial::socks5(proxy_addr.as_str(), (auth.host.as_str(), auth.port)),
+                crate::dial::socks5(p_host, p_port, (auth.host.as_str(), auth.port), card.as_ref()),
             )
             .await
             .map_err(|_| format!("SOCKS5 proxy {} timed out", proxy_addr))?
@@ -931,7 +939,7 @@ async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Bo
             let proxy_addr = format!("{}:{}", p_host, p_port);
             let mut tcp = tokio::time::timeout(
                 connect_timeout,
-                crate::dial::connect(proxy_addr.as_str()),
+                crate::dial::connect_via(p_host, p_port, card.as_ref()),
             )
             .await
             .map_err(|_| format!("HTTP proxy {} timed out", proxy_addr))?
@@ -953,7 +961,7 @@ async fn open_transport(auth: &NodeAuth, connect_timeout: Duration) -> Result<Bo
         _ => {
             let stream = tokio::time::timeout(
                 connect_timeout,
-                crate::dial::connect((auth.host.as_str(), auth.port)),
+                crate::dial::connect_via(&auth.host, auth.port, card.as_ref()),
             )
             .await
             .map_err(|_| format!("TCP connect to {}:{} timed out", auth.host, auth.port))?
@@ -2186,6 +2194,7 @@ mod login_tests {
             proxy_port: None,
             jump: None, name: None, known_hosts: Default::default(),
             via_agent: false,
+            card: None,
         }
     }
 
