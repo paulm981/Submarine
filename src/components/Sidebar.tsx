@@ -7,7 +7,7 @@ import { useT } from "../i18n";
 // a 360px-wide viewport. The parent in DesktopApp uses `flex-col-reverse` on
 // mobile so this component visually lands at the bottom while staying first
 // in DOM order (keyboard tab-order stays intuitive).
-export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileName, syncing, agentsOn, agentsWaiting = 0, treeOpen, onToggleTree, hasHome }: any) => {
+export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileName, syncing, agentsOn, agentsWaiting = 0, treeOpen, onToggleTree, hasHome, hideAi = false }: any) => {
   const t = useT();
   // The profile rail is deliberately apart from the content rails below. Those
   // switch what you're looking at INSIDE the open profile; this one is about the
@@ -139,7 +139,7 @@ export const Sidebar = ({ activeTab, setActiveTab, isMobile, onLogout, profileNa
             menu and from Settings → AI. */}
         {/* The Agents page shows only while the gateway is on (Settings → AI
             agents), or while something still waits there. */}
-        {[...items, { id: 'ai', icon: Sparkles, label: 'AI assistant' }, ...(agentsOn || agentsWaiting > 0 ? [{ id: 'agents', icon: Bot, label: agentsWaiting > 0 ? `AI agents — ${agentsWaiting} waiting` : 'AI agents' }] : [])].map((item) => (
+        {[...items, ...(hideAi ? [] : [{ id: 'ai', icon: Sparkles, label: 'AI assistant' }]), ...(agentsOn || agentsWaiting > 0 ? [{ id: 'agents', icon: Bot, label: agentsWaiting > 0 ? `AI agents — ${agentsWaiting} waiting` : 'AI agents' }] : [])].map((item) => (
           <button
             key={item.id}
             onClick={() => setActiveTab(item.id)}

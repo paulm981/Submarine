@@ -1420,6 +1420,8 @@ function DesktopApp() {
   });
   const [allTabsOpen, setAllTabsOpen, titleTabs] = Fork.useTabKeys({ isUnlocked, sessions });
   Fork.useBroadcastWall({ broadcast, frontTerminals: sessionActiveTerm, wallItems, setWallItems, activeView, setActiveView });
+  const hideApiAi = Fork.useHideApiAssistant();
+  Fork.useHideAiRailView(hideApiAi, activeView, setActiveView);
 
   // The AI page's ways out: "All chats" shows it, and "Open the server" opens
   // a server chat's session, then its AI tab on that chat.
@@ -2691,7 +2693,7 @@ function DesktopApp() {
         // (terminal gains the ~50px the vertical rail used to eat).
         <Suspense fallback={null}>
         <div inert={overlayOpen ? "" : undefined} className={`flex-1 flex ${isMobile ? 'flex-col-reverse' : ''} overflow-hidden pt-10`}>
-          <Sidebar activeTab={activeView.startsWith('session-') ? 'nodes' : activeView} setActiveTab={setActiveView} isMobile={isMobile} onLogout={handleLogout} profileName={activeProfile} syncing={cloudSyncing} agentsOn={agentsState.enabled} agentsWaiting={agentsState.waiting} hasHome={Fork.HAS_HOME}
+          <Sidebar activeTab={activeView.startsWith('session-') ? 'nodes' : activeView} setActiveTab={setActiveView} isMobile={isMobile} onLogout={handleLogout} profileName={activeProfile} syncing={cloudSyncing} agentsOn={agentsState.enabled} agentsWaiting={agentsState.waiting} hasHome={Fork.HAS_HOME} hideAi={hideApiAi}
             treeOpen={tree.open} onToggleTree={isMobile ? undefined : () => tree.setOpen((v) => !v)} />
           <Fork.DesktopSessionTree tree={tree} side="left" isMobile={isMobile} />
 
@@ -3599,11 +3601,13 @@ function DesktopApp() {
 
             {/* The AI page stays mounted too: a reply that is still coming in
                 keeps its Channel and its place while another view is open. */}
-            <div className={`flex-1 flex flex-col overflow-hidden ${activeView === "ai" ? "" : "hidden"}`}>
-              <ErrorBoundary label="AI">
-                <AiPage active={activeView === "ai"} openSessions={aiSessions} serverNames={aiServerNames} />
-              </ErrorBoundary>
-            </div>
+            {!hideApiAi && (
+              <div className={`flex-1 flex flex-col overflow-hidden ${activeView === "ai" ? "" : "hidden"}`}>
+                <ErrorBoundary label="AI">
+                  <AiPage active={activeView === "ai"} openSessions={aiSessions} serverNames={aiServerNames} />
+                </ErrorBoundary>
+              </div>
+            )}
 
             {/* The Agents page (desktop) stays mounted as well: it hears a new
                 request while another view is open, and the rail counts it. */}

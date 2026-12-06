@@ -12,7 +12,18 @@ import { findAiTools, sharedWith, useAi } from "../../util/ai";
 import { withoutPasteControls } from "../../util/pasteText";
 import { writeTerminal } from "../../util/terminalWrite";
 import { IS_ANDROID } from "../../util/platform";
+import { useHideApiAssistant } from "../apiAiPref";
 import { type AddLog, JUMP_GONE, type LogEntry, type SessionInfo, type SessionTerminal } from "./rules";
+
+/** Returns whether upstream's built-in API assistant is hidden, closing its
+ *  panel if it is currently active (#347). */
+export const useHideApiAi = (activeTool: string | null, setActiveTool: (t: null) => void): boolean => {
+  const hidden = useHideApiAssistant();
+  useEffect(() => {
+    if (hidden && activeTool === "ai") setActiveTool(null);
+  }, [hidden, activeTool, setActiveTool]);
+  return hidden;
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The fork's state in a server's tab, as hooks SessionView calls in one line

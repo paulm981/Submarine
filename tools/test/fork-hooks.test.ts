@@ -42,6 +42,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
       "Fork.TabAiMarker", "Fork.AllTabsButton", "Fork.AiTitleButtons", "Fork.TabMoveItems", "Fork.TabCloseItems",
       "Fork.DesktopSessionTree", "Fork.DesktopAiSide", "Fork.PingPanel", "Fork.DesktopAiPanel", "Fork.AiTrustModal", "Fork.TerminalTurn",
       "Fork.BulkTransfer", "Fork.BulkTabItems", "Fork.BroadcastBar", "Fork.BroadcastTileChips", "Fork.BroadcastTab", "Fork.shownTabs",
+      "Fork.useHideApiAssistant", "Fork.useHideAiRailView",
       // The original project's shortcuts table (#374): the early return for plain
       // typing, and Next tab and Previous tab in the fork's order.
       "if (!Fork.mayBeShortcut(e)) return", "Fork.tabStepList(orderedSessionsRef.current",
@@ -60,6 +61,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
       "jumpRowRef",
     ], times: { "Fork.rowKey": 5, "forkImport.setSkipped": 5, "forkImport.setDone": 2, "forkImport.done": 4, "jumpRowRef": 2 },
   },
+  { file: "src/components/agents/AgentSettings.tsx", imports: ["../../fork/agentSnippets"], uses: ["<ExtraAgentSnippets"] },
   { file: "src/components/DockerTab.tsx", imports: ["../ui/rootInvoke", "../util/infoFont"] },
   { file: "src/components/Feedback.tsx", imports: ["../fork/feedback"], uses: ["if (feedbackOnGithub"] },
   { file: "src/components/FilePanel.tsx", imports: ["../util/fileName", "../fork/terminal/here"], uses: ["TerminalHereItem"], times: { "TerminalHereItem": 3 } },
@@ -90,7 +92,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
     // `Fork.…`, and what its hooks give (`jumpGone.…`, `split.…`, onShellReadyFor).
     imports: ["../fork/session"],
     uses: [
-      "Fork.useJumpGone", "Fork.useTermDrag", "Fork.useShareWithAi", "Fork.useOnConnect", "Fork.diagnoseConnect",
+      "Fork.useJumpGone", "Fork.useTermDrag", "Fork.useShareWithAi", "Fork.useOnConnect", "Fork.diagnoseConnect", "Fork.useHideApiAi",
       "Fork.splitShown", "Fork.splitActions", "Fork.stripLook", "Fork.termTabProps", "Fork.termTabLook",
       "Fork.termCloseLook", "Fork.paneLook", "Fork.TermTabLabel", "Fork.SplitButton", "Fork.ShareWithAiButton",
       "Fork.SplitBesideItems", "Fork.AiBesideItems", "Fork.KeptSessions", "Fork.TermMoveItems", "Fork.ShareWithAiMenu",

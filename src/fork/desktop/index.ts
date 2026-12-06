@@ -24,3 +24,5 @@ export { COMPACT_TAB_NAME, COMPACT_TAB_PAD, NewsDot } from "../../ui/tabStyle";
 // The original project's "bold in bright colors" and "keep text readable",
 // which the fork's terminal colors (ui/terminalThemes) read and keep.
 export { BOLD_BRIGHT_KEY, MIN_CONTRAST_KEY, readBoldBright, readMinContrast } from "../../ui/terminalThemes";
+export { useHideApiAssistant, useHideAiRailView } from "../apiAiPref";
+
