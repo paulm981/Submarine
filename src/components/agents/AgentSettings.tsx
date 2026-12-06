@@ -6,6 +6,7 @@ import { Bot, Copy, Check } from "lucide-react";
 import { errText } from "../../util/aiApi";
 import { gateway, DURATIONS, minutesText, setupCommands, type GatewayOverview } from "../../util/gatewayApi";
 import { copyText } from "../../util/clipboard";
+import { ExtraAgentSnippets } from "../../fork/agentSnippets";
 
 export const AgentSettings = ({ onOpenPanel }: { onOpenPanel?: () => void }) => {
   const [ov, setOv] = useState<GatewayOverview | null>(null);
@@ -97,6 +98,7 @@ export const AgentSettings = ({ onOpenPanel }: { onOpenPanel?: () => void }) => 
         <div className="space-y-2">
           <div className="text-[12px] text-zinc-300">Add Submarine to an agent</div>
           <Snippet label="Claude Code" text={cmds.claudeCode} copied={copied === "cc"} onCopy={() => copy("cc", cmds.claudeCode)} />
+          <ExtraAgentSnippets program={ov.program} flatpak={ov.flatpak} copied={copied} onCopy={copy} />
           <Snippet label="Claude Desktop, Cursor, VS Code and others (their MCP settings)" text={cmds.json} copied={copied === "json"} onCopy={() => copy("json", cmds.json)} />
           <p className="text-[11px] text-zinc-500 leading-relaxed">
             What you allow an agent to see goes to the agent, and from there to the AI service it uses.

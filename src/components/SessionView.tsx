@@ -878,6 +878,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   }, [status]);
 
   const [activeTool, setActiveTool] = useState<'sftp' | 'tunnels' | 'mirrors' | 'cmds' | 'info' | 'ai' | null>(null);
+  const hideApiAi = Fork.useHideApiAi(activeTool, setActiveTool);
   // A tool panel closed: its button keeps the focus, or the focus falls to the
   // page when the control went with the panel, and typing lands nowhere (#298).
   // Switching to another tool isn't a close. Nor does its toolbar button give up
@@ -2071,7 +2072,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
             { id: 'cmds',    icon: Library, label: t("Library"), hint: t("Library — commands, notes & scripts") },
             { id: 'info',    icon: Info,    label: t("Info"),    hint: t("Info — server overview") },
             { id: 'ai',      icon: Sparkles, label: t("AI"),     hint: t("AI — the assistant for this server") },
-          ] as const).map(({ id, icon: Icon, label, hint }) => {
+          ] as const).filter(({ id }) => !(hideApiAi && id === 'ai')).map(({ id, icon: Icon, label, hint }) => {
             const on = activeTool === id;
             return (
               <button
@@ -2758,7 +2759,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
             </ErrorBoundary>
           </div>
 
-          {aiOpened && (
+          {!hideApiAi && aiOpened && (
             <div className={`flex-1 flex flex-col overflow-hidden ${activeTool === 'ai' ? '' : 'hidden'}`}>
               <ErrorBoundary label="AI assistant" onReset={() => setActiveTool(null)}>
                 <AiPanel

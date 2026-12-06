@@ -11,6 +11,7 @@ import { ForkSettings } from "./ForkSettings";
 import { AiSettings } from "../ai/AiSettings";
 import { AgentSettings } from "../agents/AgentSettings";
 import { t } from "../../i18n";
+import { useHideApiAssistant } from "../../fork/apiAiPref";
 
 const ICONS: Record<SettingsTab, LucideIcon> = {
   general: Palette,
@@ -95,8 +96,11 @@ const tabOf = (card: ReactNode): SettingsTab =>
  *  ForkSettings, which picks its own. A `contents` box, so the cards stay in
  *  the page's columns. */
 export function InTab({ tab, children }: { tab: SettingsTab; children: ReactNode }) {
+  const hideApiAi = useHideApiAssistant();
   const shown = Children.toArray(children).filter(
-    (card) => (isValidElement(card) && card.type === ForkSettings) || tabOf(card) === tab,
+    (card) =>
+      !(hideApiAi && isValidElement(card) && card.type === AiSettings) &&
+      ((isValidElement(card) && card.type === ForkSettings) || tabOf(card) === tab),
   );
   return (
     <div role="tabpanel" id={PANEL_ID} aria-labelledby={tabId(tab)} className="contents">

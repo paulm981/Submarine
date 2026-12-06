@@ -46,6 +46,7 @@
 //!   shared with the server tab's own root access, either way. It's never in
 //!   the output, the AI's answer, the audit log, the app log or an error.
 
+mod agy;
 mod ask_server;
 mod audit;
 mod boundary;

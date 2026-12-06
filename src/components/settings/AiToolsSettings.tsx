@@ -9,6 +9,7 @@ import { Bot, FolderPlus, X } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { AiTrustOverview } from "../AiTrust";
 import { LearnMore, SettingsSection, SwitchRow } from "./parts";
+import { useHideApiAssistant, writeHideApiAssistant } from "../../fork/apiAiPref";
 
 interface AiToolInfo { id: string; label: string; path: string | null }
 interface AiSettings { enabled: boolean; flash: boolean; tools: AiToolInfo[]; pull_folders: string[]; available: boolean }
@@ -25,6 +26,7 @@ const CLAUDE_KEYS_OUT = JSON.stringify({
 function AiToolsSettings() {
   const [info, setInfo] = useState<AiSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const hideApiAi = useHideApiAssistant();
   useEffect(() => {
     invoke<AiSettings>("ai_settings").then(setInfo).catch((e) => setError(String(e)));
   }, []);
@@ -77,7 +79,8 @@ function AiToolsSettings() {
           <LearnMore>
             <p className="text-amber-200/80">
               Each command's output, with the secrets Submarine recognises hidden, is sent to the AI tool and on to its
-              provider: for Claude Code, Anthropic, or the cloud you've set it to use; for Codex, OpenAI.
+              provider: for Claude Code, Anthropic, or the cloud you've set it to use; for Codex, OpenAI; for
+              Antigravity (agy), Google.
             </p>
           </LearnMore>
         </div>
@@ -101,8 +104,8 @@ function AiToolsSettings() {
         </p>
         <LearnMore label="What the AI can see">
           <p>
-            Each tool starts already connected to Submarine, and doesn't ask a second time before it uses Submarine's
-            tools: Submarine asks you before each command itself.
+            Claude Code and Codex start configured so they don't ask a second time before using Submarine's tools:
+            Submarine asks you before each command itself. In Antigravity, you can allow <span className="font-mono">mcp(submarine-ssh-bridge/*)</span> in <span className="font-mono">/permissions</span> to skip the extra CLI prompt while keeping local guardrails.
           </p>
           <p>
             What the AI gets back is filtered: private keys, password and token values, password hashes, access keys and
@@ -135,6 +138,15 @@ function AiToolsSettings() {
           onToggle={toggleFlash}
         />
       </div>
+      <div className="pt-3 border-t border-white/5">
+        <SwitchRow
+          small
+          title="Hide built-in API assistant"
+          line="Hide Submarine's API-key AI assistant (the AI sidebar button, each server's AI tab, and AI Assistant settings) when you only use local tools."
+          on={hideApiAi}
+          onToggle={() => writeHideApiAssistant(!hideApiAi)}
+        />
+      </div>
       {info.available && (
         <div className="pt-3 border-t border-white/5 space-y-2">
           <div className="text-sm font-semibold text-zinc-100">Folders the AI may copy into</div>
@@ -144,9 +156,11 @@ function AiToolsSettings() {
             the AI can't copy anything here.
           </p>
           <LearnMore>
-            A folder of its own is best, such as one for AI downloads, rather than your home folder. Copies to your servers
-            can come from anywhere on this computer, as you allow each one on its card. Kept on this computer only; the AI
-            can't change this list.
+            <p>
+              A folder of its own is best, such as one for AI downloads, rather than your home folder. Copies to your servers
+              can come from anywhere on this computer, as you allow each one on its card. Kept on this computer only; the AI
+              can't change this list.
+            </p>
           </LearnMore>
           {info.pull_folders.length > 0 && (
             <ul className="space-y-1">
@@ -182,8 +196,10 @@ function AiToolsSettings() {
           audit log, and Stop ends it.
         </p>
         <LearnMore>
-          A shared profile can't change it, and the AI can't either. A profile file exported or copied to another
-          computer arrives asking every time, with only its always-ask list.
+          <p>
+            A shared profile can't change it, and the AI can't either. A profile file exported or copied to another
+            computer arrives asking every time, with only its always-ask list.
+          </p>
         </LearnMore>
         <AiTrustOverview />
       </div>

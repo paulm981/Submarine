@@ -3,13 +3,14 @@
 //!
 //! Each starts already connected to Submarine's MCP server
 //! (`submarine --mcp`, helper.rs), the way that tool takes one: Claude Code
-//! with `--mcp-config` (claude.rs), Codex with `-c` settings (codex.rs). The
+//! with `--mcp-config` (claude.rs), Codex with `-c` settings (codex.rs),
+//! Antigravity via `ai-workspace/.agents/mcp_config.json` (agy.rs). The
 //! channel's address and token are never on its command line or in a file:
 //! the tool passes them from its own environment, where Submarine put them,
 //! to the MCP server it starts. And each is told that Submarine's tools need
 //! no second prompt: Submarine asks before each command itself (#116).
 
-use super::{claude, codex};
+use super::{agy, claude, codex};
 use std::path::{Path, PathBuf};
 
 /// The MCP server's name in every tool's settings. Not plain "submarine",
@@ -20,6 +21,7 @@ pub(crate) const SERVER: &str = "submarine-ssh-bridge";
 enum Kind {
     Claude,
     Codex,
+    Agy,
 }
 
 /// An AI tool in the list.
@@ -36,6 +38,7 @@ pub(crate) struct Tool {
 pub(crate) static TOOLS: &[Tool] = &[
     Tool { id: super::CLAUDE_ID, label: "Claude Code", short: "Claude", kind: Kind::Claude },
     Tool { id: "ai:codex", label: "Codex", short: "Codex", kind: Kind::Codex },
+    Tool { id: "ai:agy", label: "Antigravity", short: "Antigravity", kind: Kind::Agy },
 ];
 
 pub(crate) fn by_id(id: &str) -> Option<&'static Tool> {
@@ -48,6 +51,7 @@ impl Tool {
         match self.kind {
             Kind::Claude => claude::find(),
             Kind::Codex => codex::find(),
+            Kind::Agy => agy::find(),
         }
     }
 
@@ -57,6 +61,7 @@ impl Tool {
         match self.kind {
             Kind::Claude => claude::launch(program, helper, data_dir),
             Kind::Codex => codex::launch(program, helper),
+            Kind::Agy => agy::launch(program, helper, data_dir),
         }
     }
 }
@@ -133,7 +138,7 @@ mod tests {
 
     #[test]
     fn each_tool_has_its_own_id_and_name() {
-        assert_eq!(TOOLS.len(), 2);
+        assert_eq!(TOOLS.len(), 3);
         for (i, t) in TOOLS.iter().enumerate() {
             assert!(t.id.starts_with("ai:"));
             assert!(TOOLS[i + 1..].iter().all(|o| o.id != t.id && o.short != t.short), "{}", t.id);
@@ -141,6 +146,7 @@ mod tests {
         }
         assert_eq!(by_id(super::super::CLAUDE_ID).unwrap().label, "Claude Code");
         assert_eq!(by_id("ai:codex").unwrap().label, "Codex");
+        assert_eq!(by_id("ai:agy").unwrap().label, "Antigravity");
         assert!(by_id("ai:other").is_none());
     }
 
