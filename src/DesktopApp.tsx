@@ -42,7 +42,7 @@ import { readServerNetworkCard, writeServerNetworkCard, type NetworkCardChoice }
 import { Sidebar } from "./components/Sidebar";
 import * as Fork from "./fork/desktop";
 import { OpenServerMenu } from "./components/OpenServerMenu";
-import { APP_SHORTCUTS, matchShortcut } from "./util/shortcuts";
+import { APP_SHORTCUTS, TAB_CLICKS, matchClick, matchShortcut } from "./util/shortcuts";
 import { accentOf } from "./util/serverLook";
 import { folderTree } from "./util/folderTree";
 import { CommandScope, describeScope, parseCommandScope, scopeToJson } from "./util/commandScope";
@@ -1804,12 +1804,15 @@ function DesktopApp() {
     question: (opened) => unsavedQuestion("key", !opened.id, opened.name),
   });
 
-  // Closing a tab, from its ×, a middle click, its menu or the phone's list:
+  // Closing a tab, from its ×, its keys or click (a middle click by default;
+  // Settings → Keyboard shortcuts), its menu or the phone's list:
   // the connection goes, with the tab's name and its broadcast, split and
   // Wall places. With `ask`, a live connection is asked about first.
   // fork: through the fork's close (Fork.useCloseSessions): "Don't ask
   // again", and back to Home.
   const closeTab = async (sid: string, ask: boolean) => { await closeSessions([sid], ask); };
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
 
   // The shortcuts that work anywhere in the window (util/shortcuts; Settings →
   // Keyboard shortcuts): open a server (the + after the last tab), and the
@@ -1840,6 +1843,15 @@ function DesktopApp() {
         e.preventDefault();
         e.stopPropagation();
         if (!e.repeat) setOpenServerAnchor(plus);
+        return;
+      }
+      if (action === "closeTab") {
+        const id = activeViewRef.current;
+        if (!orderedSessionsRef.current.some((s) => s.id === id)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        void closeTabRef.current(id, true);
         return;
       }
       const list = Fork.tabStepList(orderedSessionsRef.current); // fork: Home, Broadcast's tab, then the servers
@@ -2152,14 +2164,17 @@ function DesktopApp() {
                 if (!mergedSessionIds.includes(s.id)) setMergedSessionIds([]);
                 setActiveView(s.id);
               }}
-              // A middle click closes the tab, as in a browser, asking first
-              // for a live connection. The wheel button's own scrolling
-              // doesn't start.
+              // A middle click (Settings → Keyboard shortcuts) closes the
+              // tab by default, as in a browser, asking first for a live
+              // connection; or it moves the tab into a window of its own.
+              // The wheel button's own scrolling never starts on a tab, set
+              // or not: it would take the next click to end it.
               onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
               onAuxClick={(e) => {
-                if (e.button !== 1) return;
+                const action = matchClick(e.nativeEvent, TAB_CLICKS);
+                if (!action) return;
                 e.preventDefault();
-                void closeTab(s.id, true);
+                if (action === "closeTab") void closeTab(s.id, true);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
