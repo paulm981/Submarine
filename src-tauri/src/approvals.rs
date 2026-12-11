@@ -203,7 +203,8 @@ pub struct Target {
 impl Target {
     /// In words, as the review shows it.
     fn words(&self, conn: &Connection) -> String {
-        let mut out = format!("{}:{}", self.host, self.port);
+        // A serial port (#451) is its name alone: it has no network port.
+        let mut out = if self.protocol == "serial" { self.host.clone() } else { format!("{}:{}", self.host, self.port) };
         if self.protocol != "ssh" {
             out += &format!(" ({})", self.protocol.to_uppercase());
         }
@@ -1171,6 +1172,7 @@ mod tests {
     fn all_that_decides_where_a_server_goes_counts_as_a_move() {
         for (set, now) in [
             ("port=2222", "old.example:2222"),
+            ("protocol='serial', host='COM3'", "COM3 (SERIAL)"),
             ("proxy_type='socks5', proxy_host='p.example', proxy_port=1080", "old.example:22 through the proxy socks5 p.example:1080"),
             ("jump_host_id=2", "old.example:22 through jump"),
         ] {
