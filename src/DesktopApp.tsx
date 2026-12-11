@@ -21,7 +21,7 @@ import { useConfirm, useTextPrompt } from "./ui/confirm";
 import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
-import { SHOW_RECENT_KEY, forgetAllRecent, readRecent, readShowRecent, withRecent, writeRecent, type RecentServer } from "./util/recentServers";
+import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { useIsNarrow } from "./hooks/useViewport";
 import { IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
@@ -587,7 +587,8 @@ function DesktopApp() {
     // util/updateChannel.
     updateBeta: readUpdateBeta(),
     ...Fork.readForkSettings(),
-    // On by default: the Recent row on the Servers page. See util/recentServers.
+    // On by default: the recent servers for the row on the Servers page
+    // (the pinned ones show either way). See util/recentServers.
     showRecentServers: readShowRecent(),
   });
 
@@ -1028,20 +1029,33 @@ function DesktopApp() {
 
   // The servers this device connected to last (the Recent row on the Servers
   // page): a server goes first each time a tab of it reaches "connected".
-  // Nothing is kept while Settings has the row off.
+  // Nothing is kept while Settings has "Keep recent servers" off.
   // Read and written through storage, so a late caller (a quick connect's
   // save) still works on the newest list.
   const [recentServers, setRecentServers] = useState<RecentServer[]>([]);
-  useEffect(() => { setRecentServers(activeProfile ? readRecent(activeProfile) : []); }, [activeProfile]);
+  // The ones pinned in front of them: kept with the switch off too.
+  const [pinnedServers, setPinnedServers] = useState<string[]>([]);
+  useEffect(() => {
+    setRecentServers(activeProfile ? readRecent(activeProfile) : []);
+    setPinnedServers(activeProfile ? readPinned(activeProfile) : []);
+  }, [activeProfile]);
   const showRecent = appSettings.showRecentServers !== false;
   const noteRecent = useCallback((uuid: string) => {
     if (!activeProfile || !showRecent) return;
     const known = new Set<string>(servers.map((s) => s.uuid).filter(Boolean));
-    const next = withRecent(readRecent(activeProfile), uuid, Date.now(), known);
+    const next = withRecent(readRecent(activeProfile), uuid, Date.now(), known, new Set(readPinned(activeProfile)));
     writeRecent(activeProfile, next);
     setRecentServers(next);
   }, [activeProfile, servers, showRecent]);
-  // Turned off: the row goes, with every profile's list on this device.
+  const pinServer = useCallback((uuid: string, pin: boolean) => {
+    if (!activeProfile) return;
+    const known = new Set<string>(servers.map((s) => s.uuid).filter(Boolean));
+    const next = withPin(readPinned(activeProfile), uuid, pin, known);
+    writePinned(activeProfile, next);
+    setPinnedServers(next);
+  }, [activeProfile, servers]);
+  // Turned off: the recent servers go, with every profile's list on this
+  // device. The pinned ones stay.
   useEffect(() => {
     if (showRecent) return;
     forgetAllRecent();
@@ -1075,6 +1089,7 @@ function DesktopApp() {
     if (activeProfile) forgetServerBookmarks(activeProfile, s.id);
     if (s.uuid) {
       forgetRecent(s.uuid);
+      pinServer(s.uuid, false);
       forgetRdpOptions(s.uuid);
       forgetSessionKeep(s.uuid);
       forgetServerLogChoice(s.uuid);
@@ -2765,6 +2780,8 @@ function DesktopApp() {
                 serverTabs={serverTabs}
                 recentServers={recentServers}
                 onForgetRecent={forgetRecent}
+                pinnedServers={pinnedServers}
+                onPinServer={pinServer}
                 activeFolderId={activeFolderId}
                 onActiveFolderChange={setActiveFolderId}
                 onOpenServer={openServer}
