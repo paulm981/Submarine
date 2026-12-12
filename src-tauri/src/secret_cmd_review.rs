@@ -95,6 +95,18 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("[DATABASE] SECRET_REVIEW_SCHEMA_FAILED: {}", e))
 }
 
+/// A secret command an import brought (their #465, from a file): its text
+/// came from outside, as a synced one's does, so Run waits for **Show
+/// command** here too. Called once the row is in.
+pub(crate) fn hold_imported(conn: &Connection, command_id: i64, content: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO secret_cmd_pending_review(command_id, content) VALUES (?1, ?2)",
+        rusqlite::params![command_id, content],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("[DATABASE] SECRET_REVIEW_HOLD_FAILED: {}", e))
+}
+
 /// Clear the device-local pending sync review record for `command_id` after the
 /// user revealed and ran it, only if the text that ran still matches the saved text.
 pub(crate) fn mark_reviewed(conn: &Connection, command_id: i64, ran_content: &str) -> Result<bool, String> {
@@ -215,6 +227,26 @@ mod tests {
             conn.execute("INSERT INTO sync_meta(key, value) VALUES('editor_label', ?1)", [lbl]).unwrap();
         }
         conn
+    }
+
+    /// A secret command from an imported file (their #465) waits for Show
+    /// command, as a synced one does; a plain one doesn't.
+    #[test]
+    fn an_imported_secret_waits_to_be_shown() {
+        let conn = test_db(false, None);
+        let file: Vec<crate::ImportedCommand> = serde_json::from_str(
+            r#"[{"title":"wipe","content":"rm -rf /srv/app","is_secret":true},{"title":"disk","content":"df -h"}]"#,
+        )
+        .unwrap();
+        assert_eq!(crate::add_imported_commands(&conn, &file).unwrap(), 2);
+        let held: Vec<(String, String)> = conn
+            .prepare("SELECT c.title, p.content FROM secret_cmd_pending_review p JOIN commands c ON c.id = p.command_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(held, vec![("wipe".to_string(), "rm -rf /srv/app".to_string())]);
     }
 
     fn set_merging(conn: &Connection, on: bool) {
@@ -454,6 +486,7 @@ mod hook_tests {
                 ("get_commands", "secret_cmd_review::list_commands(conn, my_node.as_deref())", 1),
                 ("secret_cmd_reviewed", "secret_cmd_review::mark_reviewed(conn, id, &ran_text)", 1),
                 ("", "secret_cmd_reviewed,", 1),
+                ("add_imported_commands", "secret_cmd_review::hold_imported(&tx, tx.last_insert_rowid(), &c.content)?;", 1),
             ],
         );
         assert_hooks(

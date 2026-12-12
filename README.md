@@ -273,7 +273,9 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Import** from PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
 - **Quick connect** for a host you haven't saved yet — it is added to your root folder (with what you typed, password or key included), so remove it afterwards if you don't want it kept
 - **At startup**: a server's tab can open and connect when you unlock the profile (SSH servers), or open and wait for you to press **Connect** (any kind of server)
-- **Per-server notes** and **per-server commands** (or commands for all servers); a command can be **secret** (hidden until you show it, and run, never pasted) and carry **tags** to filter by
+- **Per-server notes** and **per-server commands** (or commands for all servers); a command can be **secret** (hidden until you show it, and run, never pasted) and carry **tags**
+- **Folders in the Library**: a tag is a folder, and `Web/Nginx` is a folder in another one. Search in one folder or in all of them, drag a command onto a folder, rename a folder with everything in it
+- **Import and export commands** as CSV or JSON, with their titles, tags and folders; commands you already have aren't added twice, and secret ones are only written to a file when you tick them
 
 ### Login methods
 
