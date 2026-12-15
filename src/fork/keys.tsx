@@ -7,7 +7,7 @@
 //     through the title bar as the fork shows it;
 //   - RESERVED_KEYS and ReservedKeysNote: the fork's keys beside the table,
 //     which it won't let an action take.
-import { comboTextLabel, readShortcuts, type ShortcutTable } from "../util/shortcuts";
+import { comboTextLabel, isClick, readShortcuts, type ShortcutTable } from "../util/shortcuts";
 
 // What the table holds that a key without Ctrl or ⌘ could match: a key set
 // with Alt alone (Alt+B, say), or an F-key set with no modifier but Shift.
@@ -22,7 +22,8 @@ const reread = (table: ShortcutTable) => {
   fKeys = false;
   for (const combos of Object.values(table)) {
     for (const c of combos) {
-      if (c.ctrl || c.meta) continue;
+      // A click (the middle button, their #438) is no key.
+      if (c.ctrl || c.meta || isClick(c)) continue;
       if (c.alt) altOnly = true;
       else if (c.key !== "Insert") fKeys = true;
     }

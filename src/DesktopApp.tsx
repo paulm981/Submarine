@@ -30,6 +30,7 @@ import { BG_COLOR_KEY, PRIMARY_COLOR_KEY, applyTheme, readBackgroundColor, readP
 import { SCROLLBACK_KEY, readScrollback } from "./util/terminalScrollback";
 import { USE_LOCAL_SHELL_KEY, readUseLocalShell } from "./util/terminalShell";
 import { SHOW_TERMINAL_TITLES_KEY, readShowTerminalTitles } from "./util/terminalTitle";
+import { SERVER_COPY_KEY, readServerCopy } from "./util/osc52";
 import { USE_SSH_AGENT_KEY, readUseSshAgent } from "./util/sshAgent";
 import { type LogChoice, forgetServerLogChoice, readServerLogChoice, writeServerLogChoice } from "./util/sessionLog";
 import { AUTO_RECONNECT_KEY, DEFAULT_SESSION_KEEP, SEND_KEEPALIVES_KEY, forgetSessionKeep, readAutoReconnectDefault, readSendKeepalivesDefault, readSessionKeep, writeSessionKeep } from "./util/sessionKeep";
@@ -41,7 +42,7 @@ import { readServerNetworkCard, writeServerNetworkCard, type NetworkCardChoice }
 import { Sidebar } from "./components/Sidebar";
 import * as Fork from "./fork/desktop";
 import { OpenServerMenu } from "./components/OpenServerMenu";
-import { APP_SHORTCUTS, matchShortcut } from "./util/shortcuts";
+import { APP_SHORTCUTS, TAB_CLICKS, matchClick, matchShortcut } from "./util/shortcuts";
 import { accentOf } from "./util/serverLook";
 import { folderTree } from "./util/folderTree";
 import { CommandScope, describeScope, parseCommandScope, scopeToJson } from "./util/commandScope";
@@ -558,6 +559,9 @@ function DesktopApp() {
     // On by default: tabs show the title a program sets after their name. See
     // util/terminalTitle.
     showTerminalTitles: readShowTerminalTitles(),
+    // Off by default: a program on the server may put what it copies on this
+    // device's clipboard (OSC 52). See util/osc52.
+    serverCopy: readServerCopy(),
     // On by default: logins may use keys from an ssh-agent on this computer.
     // See util/sshAgent.
     useSshAgent: readUseSshAgent(),
@@ -594,6 +598,7 @@ function DesktopApp() {
     localStorage.setItem(MIN_CONTRAST_KEY, appSettings.terminalMinContrast ? 'on' : 'off');
     localStorage.setItem(USE_LOCAL_SHELL_KEY, appSettings.useLocalShell ? 'on' : 'off');
     localStorage.setItem(SHOW_TERMINAL_TITLES_KEY, appSettings.showTerminalTitles === false ? 'off' : 'on');
+    localStorage.setItem(SERVER_COPY_KEY, appSettings.serverCopy ? 'on' : 'off');
     localStorage.setItem(USE_SSH_AGENT_KEY, appSettings.useSshAgent ? 'on' : 'off');
     // Monitoring reads it at each connect, in the background. A phone or
     // tablet has no ssh-agent (see readUseSshAgentForMonitor).
@@ -1799,12 +1804,15 @@ function DesktopApp() {
     question: (opened) => unsavedQuestion("key", !opened.id, opened.name),
   });
 
-  // Closing a tab, from its ×, a middle click, its menu or the phone's list:
+  // Closing a tab, from its ×, its keys or click (a middle click by default;
+  // Settings → Keyboard shortcuts), its menu or the phone's list:
   // the connection goes, with the tab's name and its broadcast, split and
   // Wall places. With `ask`, a live connection is asked about first.
   // fork: through the fork's close (Fork.useCloseSessions): "Don't ask
   // again", and back to Home.
   const closeTab = async (sid: string, ask: boolean) => { await closeSessions([sid], ask); };
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
 
   // The shortcuts that work anywhere in the window (util/shortcuts; Settings →
   // Keyboard shortcuts): open a server (the + after the last tab), and the
@@ -1835,6 +1843,15 @@ function DesktopApp() {
         e.preventDefault();
         e.stopPropagation();
         if (!e.repeat) setOpenServerAnchor(plus);
+        return;
+      }
+      if (action === "closeTab") {
+        const id = activeViewRef.current;
+        if (!orderedSessionsRef.current.some((s) => s.id === id)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        void closeTabRef.current(id, true);
         return;
       }
       const list = Fork.tabStepList(orderedSessionsRef.current); // fork: Home, Broadcast's tab, then the servers
@@ -2147,14 +2164,17 @@ function DesktopApp() {
                 if (!mergedSessionIds.includes(s.id)) setMergedSessionIds([]);
                 setActiveView(s.id);
               }}
-              // A middle click closes the tab, as in a browser, asking first
-              // for a live connection. The wheel button's own scrolling
-              // doesn't start.
+              // A middle click (Settings → Keyboard shortcuts) closes the
+              // tab by default, as in a browser, asking first for a live
+              // connection; or it moves the tab into a window of its own.
+              // The wheel button's own scrolling never starts on a tab, set
+              // or not: it would take the next click to end it.
               onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
               onAuxClick={(e) => {
-                if (e.button !== 1) return;
+                const action = matchClick(e.nativeEvent, TAB_CLICKS);
+                if (!action) return;
                 e.preventDefault();
-                void closeTab(s.id, true);
+                if (action === "closeTab") void closeTab(s.id, true);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();

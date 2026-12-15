@@ -280,6 +280,7 @@ describe("the title bar's tabs (the original project's classic tabs, #339)", () 
 
   it("closes a tab, from its ×, a middle click, its menu or the phone's list, through the fork's close", () => {
     expect(code).toMatch(/const closeTab = async \(sid: string, ask: boolean\) => \{ await closeSessions\(\[sid\], ask\); \};/);
-    expect(code).toMatch(/onAuxClick=\{\(e\) => \{\s*if \(e\.button !== 1\) return;\s*e\.preventDefault\(\);\s*void closeTab\(s\.id, true\);/);
+    // The click is the original project's setting (their #438; a middle click by default).
+    expect(code).toMatch(/onAuxClick=\{\(e\) => \{\s*const action = matchClick\(e\.nativeEvent, TAB_CLICKS\);\s*if \(!action\) return;\s*e\.preventDefault\(\);\s*if \(action === "closeTab"\) void closeTab\(s\.id, true\);/);
   });
 });

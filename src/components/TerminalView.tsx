@@ -23,8 +23,8 @@ import { readUseSshAgent } from '../util/sshAgent';
 import { readSendKeepalives } from '../util/sessionKeep';
 import { IS_MOBILE, IS_ANDROID, IS_IOS, IS_MAC } from '../util/platform';
 import {
-  TERMINAL_SHORTCUTS, comboOf, isWebviewEditKey, leftToWebview, matchShortcut, reachesTerminal, shortcutFor,
-  type ShortcutAction,
+  TERMINAL_SHORTCUTS, comboOf, isWebviewEditKey, leftToWebview, matchClick, matchShortcut, reachesTerminal,
+  shortcutFor, type Combo, type ShortcutAction,
 } from '../util/shortcuts';
 import { lastInputWasTouch } from '../util/lastInput';
 import { allText, cellCount, isBefore, ordered, wordAt, type Cell, type CellRange } from '../util/touchSelect';
@@ -34,6 +34,7 @@ import { parseOsc1337, parseOsc7, type ShellFolder } from '../util/shellFolder';
 import { titleReporter, type TitleReporter } from '../util/terminalTitle';
 import { tn, useT } from '../i18n';
 import { readClipboardText, copyText } from '../util/clipboard';
+import { copyFromServer, osc52Copies, parseOsc52, readServerCopy, takeServerCopyHint } from '../util/osc52';
 
 // Does the recent remote OUTPUT look like a no-echo password / passphrase
 // prompt? Used to skip command-history capture so typed secrets (sudo, su,
@@ -143,6 +144,8 @@ const PTY_SIZE_SETTLE_MS = 150;
 // output comes in. The backend hands it no more than it draws (Outflow in
 // ssh_manager.rs), so a flood waits there, bounded, not in this page.
 const DRAWN_REPORT_MS = 50;
+// How long a hint toast stays: long enough to read a sentence.
+const HINT_TOAST_MS = 8000;
 // The end of the output that the password-prompt check looks at.
 const PROMPT_TAIL = 2048;
 // xterm parses a write in one go and only looks at the clock (12 ms, then the
@@ -960,12 +963,13 @@ const TerminalView = ({
   // keeps the component self-contained without a global toast provider.
   // The colour scheme's background also fills the padding around xterm.
   const [termBg, setTermBg] = useState(() => Fork.schemeForServer(serverId).theme.background);
-  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" } | null>(null);
+  // A toast given its own time (a hint to read) wraps instead of being cut.
+  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" | "info"; long: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const notify = (msg: string, tone: "ok" | "err" = "ok") => {
-    setToast({ msg, tone });
+  const notify = (msg: string, tone: "ok" | "err" | "info" = "ok", ms?: number) => {
+    setToast({ msg, tone, long: ms !== undefined });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 1400);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), ms ?? 1400);
   };
 
   // A long press on a touch screen (see longPress): on text it selects the
@@ -1141,6 +1145,19 @@ const TerminalView = ({
     };
     term.parser.registerOscHandler(7, (data) => { folder(parseOsc7(data)); return true; });
     term.parser.registerOscHandler(1337, (data) => folder(parseOsc1337(data)));
+    // Text a program copied (OSC 52), when Settings lets programs copy (off
+    // unless turned on), and only from the terminal in use: one out of sight
+    // doesn't change the clipboard. A read gets no answer. While Settings
+    // doesn't let programs copy, the first copy on this device says where to
+    // allow it (not on an iPhone or iPad, which have no such setting).
+    term.parser.registerOscHandler(52, (data) => {
+      if (!document.hasFocus() || document.activeElement !== term.textarea) return true;
+      if (readServerCopy()) copyFromServer(parseOsc52(data));
+      else if (!IS_IOS && osc52Copies(data) && takeServerCopyHint()) {
+        notify(t("A program on the server tried to copy to the clipboard. You can allow it in Settings, under Terminal configuration."), 'info', HINT_TOAST_MS);
+      }
+      return true;
+    });
     // The title a program sets itself (OSC 0/2, #391): xterm reads the
     // sequence; the parent shows the title on the tabs.
     const titles = titleReporter((title) => onTitleRef.current?.(terminalId, title));
@@ -1492,6 +1509,16 @@ const TerminalView = ({
     // they're broadcast and recorded exactly like typed input.
     inputRef.current = handleData;
     const onDataDisposable = term.onData(handleData);
+    // Mouse reports in the old form (a program that turned on 9 or 1000
+    // without 1006) come from xterm here, not through onData: one character
+    // per byte, past 127 from column 96 on. They go out as those bytes, not
+    // as UTF-8. Like the other reports they're for this program alone: no
+    // broadcast, no history, and none while the old program's modes are
+    // still on after a reconnect.
+    const onBinaryDisposable = term.onBinary((data) => {
+      if (disabledRef.current || staleModesRef.current) return;
+      writeTerminal(terminalId, Array.from(data, (c) => c.charCodeAt(0) & 0xff));
+    });
 
     // With a modifier on, the first letter of a composition is the key it
     // combines with, so it doesn't wait for the word to end.
@@ -2266,7 +2293,13 @@ const TerminalView = ({
         return undefined;
       }
       if (leftToWebview(action, combo)) return true;
-      const first = !ev.repeat;
+      if (!runAction(action, combo, !ev.repeat)) return true;
+      ev.preventDefault();
+      return false;
+    };
+    // An action, on its keys or its click. False when it leaves them to the
+    // terminal after all (copy, with nothing selected).
+    const runAction = (action: ShortcutAction, combo: Combo, first: boolean): boolean => {
       switch (action) {
         case 'closeTerminal':
           if (first) onCloseRef.current?.();
@@ -2284,7 +2317,7 @@ const TerminalView = ({
           });
           break;
         case 'history':
-          if (local) return undefined; // fork: a local shell keeps no history, and keeps the key
+          if (local) return false; // fork: a local shell keeps no history, and keeps the key
           setShowHistory(true);
           break;
         case 'clear':
@@ -2299,7 +2332,7 @@ const TerminalView = ({
           // After a copy on such keys the selection goes, so the next press
           // reaches the program again.
           if (!selectedText().trim()) {
-            if (reachesTerminal(combo)) return true;
+            if (reachesTerminal(combo)) return false;
           } else if (first) {
             void copySelectionIfAny();
             if (reachesTerminal(combo)) term.clearSelection();
@@ -2310,8 +2343,40 @@ const TerminalView = ({
           if (first) void pasteClipboard(false);
           break;
       }
+      return true;
+    };
+    // A middle click set for one of these actions (none by default): on the
+    // terminal under the pointer, even one without the keyboard (a split's
+    // other pane). Taken in the capture phase, before xterm sends it to a
+    // program that takes the mouse (htop, vim) or, on Linux, pastes the
+    // selected text with it; the wheel button's own scrolling doesn't start,
+    // and the focus stays where it was. It acts on the button's release, as a
+    // browser's middle click does, and not at all when the pointer left the
+    // terminal before. Copy with nothing selected leaves the click to the
+    // terminal, as it does its keys.
+    let clickTaken = false;
+    const clickAction = (ev: MouseEvent): ShortcutAction | null => {
+      const action = matchClick(ev, TERMINAL_SHORTCUTS);
+      return action === 'copy' && !selectedText().trim() ? null : action;
+    };
+    const onMiddleDown = (ev: MouseEvent) => {
+      clickTaken = ev.button === 1 && !!clickAction(ev);
+      if (!clickTaken) return;
       ev.preventDefault();
-      return false;
+      ev.stopPropagation();
+    };
+    const onMiddleUp = (ev: MouseEvent) => {
+      if (ev.button !== 1 || !clickTaken) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    const onMiddleClick = (ev: MouseEvent) => {
+      if (ev.button !== 1 || !clickTaken) return;
+      clickTaken = false;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const action = clickAction(ev);
+      if (action) runAction(action, { ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey, meta: ev.metaKey, key: 'Middle' }, true);
     };
     term.attachCustomKeyEventHandler((ev) => {
       if (Fork.appHotkey(ev)) return false; // the app's own shortcuts (jump to a tab, the AI side pane)
@@ -2353,6 +2418,9 @@ const TerminalView = ({
     // on (htop, vim) those send the click to the program and stop it there.
     // The new-terminal click goes first, so it can keep the copy out.
     terminalRef.current.addEventListener('mousedown', onNewTerminalClick, true);
+    terminalRef.current.addEventListener('mousedown', onMiddleDown, true);
+    terminalRef.current.addEventListener('mouseup', onMiddleUp, true);
+    terminalRef.current.addEventListener('auxclick', onMiddleClick, true);
     terminalRef.current.addEventListener('mousedown', onMouseDown, true);
     document.addEventListener('mouseup', onDocMouseUp, true);
     window.addEventListener('blur', onWindowBlur);
@@ -2600,6 +2668,7 @@ const TerminalView = ({
       window.removeEventListener('submarine-settings-changed', handleSettingsChange);
       resizeObserver.disconnect();
       onDataDisposable.dispose();
+      onBinaryDisposable.dispose();
       titleDisposable.dispose();
       titlesRef.current = null;
       if (titles.dispose()) onTitleRef.current?.(terminalId, "");
@@ -2623,6 +2692,9 @@ const TerminalView = ({
       window.clearTimeout(drawnTimer);
       if (container) {
         container.removeEventListener('mousedown', onNewTerminalClick, true);
+        container.removeEventListener('mousedown', onMiddleDown, true);
+        container.removeEventListener('mouseup', onMiddleUp, true);
+        container.removeEventListener('auxclick', onMiddleClick, true);
         container.removeEventListener('mousedown', onMouseDown, true);
         container.removeEventListener('pointerdown', onPointerDown, true);
         container.removeEventListener('contextmenu', onContextMenu, true);
@@ -2862,12 +2934,15 @@ const TerminalView = ({
           Pointer-events off so a stray hover never blocks selection /
           right-click. */}
       {toast && (
-        <div className="absolute bottom-3 right-3 z-20 max-w-[calc(100%-1.5rem)] pointer-events-none">
+        <div className={`absolute bottom-3 right-3 z-20 pointer-events-none ${toast.long ? 'max-w-[min(28rem,calc(100%-1.5rem))]' : 'max-w-[calc(100%-1.5rem)]'}`}>
           <span
-            className={`block truncate px-2.5 py-1 rounded text-[11.5px] font-mono border ${
+            role={toast.long ? 'status' : undefined}
+            className={`block ${toast.long ? 'whitespace-normal leading-snug' : 'truncate'} px-2.5 py-1 rounded text-[11.5px] font-mono border ${
               toast.tone === 'err'
                 ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
-                : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                : toast.tone === 'info'
+                  ? 'bg-zinc-900/95 border-white/10 text-zinc-200'
+                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
             }`}
           >
             {toast.msg}
