@@ -12,7 +12,7 @@ fn db() -> rusqlite::Connection {
         "CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT,
             credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT,
             auth_type TEXT, key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT, color TEXT, notes TEXT,
-            run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, terminal_theme TEXT, highlight TEXT, protocol TEXT,
+            run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, terminal_theme TEXT, highlight TEXT, protocol TEXT, serial TEXT,
             position INTEGER NOT NULL DEFAULT 0, uuid TEXT);
          CREATE TABLE sync_tombstones(uuid TEXT PRIMARY KEY);
          CREATE TRIGGER s_ai AFTER INSERT ON servers WHEN NEW.uuid IS NULL
@@ -56,4 +56,30 @@ fn a_failed_copy_leaves_nothing_behind() {
     assert_eq!(count(&conn, "SELECT COUNT(*) FROM sync_tombstones"), 0);
     // And nothing is left open: the next change commits as usual.
     assert!(conn.is_autocommit());
+}
+
+#[test]
+fn a_serial_port_keeps_its_line_settings() {
+    let conn = db();
+    conn.execute("UPDATE servers SET protocol = 'serial', host = 'COM3', serial = '{\"baud\":115200}' WHERE id = 1", []).unwrap();
+    let new_id = clone_server_row(&conn, 1).unwrap();
+    let serial: Option<String> = conn.query_row("SELECT serial FROM servers WHERE id = ?1", [new_id], |r| r.get(0)).unwrap();
+    assert_eq!(serial.as_deref(), Some("{\"baud\":115200}"));
+}
+
+/// Every column a server syncs is copied, but those a copy starts without:
+/// so a column the original project adds fails here until the copy takes it
+/// (their clone_server lists its columns too, and the fork's is this one).
+#[test]
+fn the_copy_takes_every_synced_column() {
+    // Its own place at the end of the folder, its own edit, and not opened at startup.
+    static NOT_COPIED: &[&str] = &["position", "edited_by", "auto_open"];
+    let src = include_str!("clone_server.rs");
+    let start = src.find("INSERT INTO servers (").expect("the copy's INSERT") + "INSERT INTO servers (".len();
+    let end = start + src[start..].find(')').expect("its column list");
+    let copied: Vec<&str> = src[start..end].split(',').map(str::trim).collect();
+    let servers = ENTITIES.iter().find(|e| e.table == "servers").expect("servers sync");
+    for col in servers.cols.iter().chain(servers.fks.iter().map(|f| &f.col)) {
+        assert!(copied.contains(col) || NOT_COPIED.contains(col), "a duplicate doesn't copy {col}");
+    }
 }
