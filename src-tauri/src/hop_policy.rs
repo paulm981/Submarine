@@ -660,11 +660,11 @@ mod tests {
                 ("initiate_connection", "leases: hop_ctx.queues.take_leases()", 1),
                 // RDP, telnet, FTP and VNC through a jump host keep logins of
                 // their own.
-                ("initiate_rdp", "connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned)", 1),
-                ("rdp_builtin_open", "connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned)", 1),
-                ("telnet_connect", "connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned)", 1),
-                ("ftp_connect", "connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned)", 1),
-                ("vnc_open", "connect_jump_host(&ctx, jid).await.and_then(hop_policy::owned)", 1),
+                ("initiate_rdp", "connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned)", 1),
+                ("rdp_builtin_open", "connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned)", 1),
+                ("telnet_connect", "connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned)", 1),
+                ("ftp_connect", "connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned)", 1),
+                ("vnc_open", "connect_jump_host(&ctx, jid, card.as_ref()).await.and_then(hop_policy::owned)", 1),
                 ("", "mod jump_pool;", 1),
                 ("", "jump_pool::get_jump_sharing, jump_pool::set_jump_sharing,", 1),
             ],
