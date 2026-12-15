@@ -21,7 +21,7 @@ import { useConfirm, useTextPrompt } from "./ui/confirm";
 import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
-import { SHOW_RECENT_KEY, forgetAllRecent, readRecent, readShowRecent, withRecent, writeRecent, type RecentServer } from "./util/recentServers";
+import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { useIsNarrow } from "./hooks/useViewport";
 import { IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
@@ -51,6 +51,7 @@ import type { HeldDeletion } from "./components/HeldDeletions";
 import { ScriptsTab, type ScriptItem, type ScriptsTabHandle } from "./components/ScriptsTab";
 import { forgetScriptRun, forgetScriptRuns } from "./util/sftpScript";
 import { isFtp, serverProtocol, type ServerProtocol } from "./util/serverProtocol";
+import { DEFAULT_SERIAL, SERIAL_ROW_PORT, serialOf } from "./util/serialSettings";
 import { startupChoice } from "./util/startupChoice";
 import { ai, errText, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiOpenServerDetail } from "./util/aiApi";
 import { setAiServers, AI_CONNECT_EVENT, type AiConnectDetail, type AiServerState } from "./util/aiServers";
@@ -400,7 +401,8 @@ function DesktopApp() {
   const defaultNode = {
     id: null as number | null,
     // "ssh", "rdp" (issue #3: it opens in the system's RDP app), "telnet"
-    // (#179: it opens in a terminal, over telnet), "vnc" (its screen in the tab)
+    // (#179: it opens in a terminal, over telnet), "serial" (#451: a terminal
+    // on a serial port of this computer), "vnc" (its screen in the tab)
     // or one of the FTP kinds (its files in the tab; util/serverProtocol).
     protocol: "ssh" as ServerProtocol,
     // An RDP server's window and sharing on this device (util/rdpOptions).
@@ -411,6 +413,9 @@ function DesktopApp() {
     logChoice: "default",
     // A VNC server's speed and quality on this device (util/vncOptions).
     vncOptions: { ...DEFAULT_VNC_OPTIONS },
+    // A serial port's line settings (#451): synced with the node
+    // (util/serialSettings); its name is the host.
+    serial: { ...DEFAULT_SERIAL },
     // The network card its connections leave by on this device; null is
     // Automatic (util/networkCards).
     networkCard: null as NetworkCardChoice | null,
@@ -582,7 +587,8 @@ function DesktopApp() {
     // util/updateChannel.
     updateBeta: readUpdateBeta(),
     ...Fork.readForkSettings(),
-    // On by default: the Recent row on the Servers page. See util/recentServers.
+    // On by default: the recent servers for the row on the Servers page
+    // (the pinned ones show either way). See util/recentServers.
     showRecentServers: readShowRecent(),
   });
 
@@ -1023,20 +1029,33 @@ function DesktopApp() {
 
   // The servers this device connected to last (the Recent row on the Servers
   // page): a server goes first each time a tab of it reaches "connected".
-  // Nothing is kept while Settings has the row off.
+  // Nothing is kept while Settings has "Keep recent servers" off.
   // Read and written through storage, so a late caller (a quick connect's
   // save) still works on the newest list.
   const [recentServers, setRecentServers] = useState<RecentServer[]>([]);
-  useEffect(() => { setRecentServers(activeProfile ? readRecent(activeProfile) : []); }, [activeProfile]);
+  // The ones pinned in front of them: kept with the switch off too.
+  const [pinnedServers, setPinnedServers] = useState<string[]>([]);
+  useEffect(() => {
+    setRecentServers(activeProfile ? readRecent(activeProfile) : []);
+    setPinnedServers(activeProfile ? readPinned(activeProfile) : []);
+  }, [activeProfile]);
   const showRecent = appSettings.showRecentServers !== false;
   const noteRecent = useCallback((uuid: string) => {
     if (!activeProfile || !showRecent) return;
     const known = new Set<string>(servers.map((s) => s.uuid).filter(Boolean));
-    const next = withRecent(readRecent(activeProfile), uuid, Date.now(), known);
+    const next = withRecent(readRecent(activeProfile), uuid, Date.now(), known, new Set(readPinned(activeProfile)));
     writeRecent(activeProfile, next);
     setRecentServers(next);
   }, [activeProfile, servers, showRecent]);
-  // Turned off: the row goes, with every profile's list on this device.
+  const pinServer = useCallback((uuid: string, pin: boolean) => {
+    if (!activeProfile) return;
+    const known = new Set<string>(servers.map((s) => s.uuid).filter(Boolean));
+    const next = withPin(readPinned(activeProfile), uuid, pin, known);
+    writePinned(activeProfile, next);
+    setPinnedServers(next);
+  }, [activeProfile, servers]);
+  // Turned off: the recent servers go, with every profile's list on this
+  // device. The pinned ones stay.
   useEffect(() => {
     if (showRecent) return;
     forgetAllRecent();
@@ -1070,6 +1089,7 @@ function DesktopApp() {
     if (activeProfile) forgetServerBookmarks(activeProfile, s.id);
     if (s.uuid) {
       forgetRecent(s.uuid);
+      pinServer(s.uuid, false);
       forgetRdpOptions(s.uuid);
       forgetSessionKeep(s.uuid);
       forgetServerLogChoice(s.uuid);
@@ -1449,7 +1469,7 @@ function DesktopApp() {
       if (!server) return;
       void openServerRef.current(server).then((opened) => {
         // Only an SSH session has an AI tab to show.
-        const ssh = !["rdp", "telnet", "vnc"].includes(server.protocol);
+        const ssh = !["rdp", "telnet", "vnc", "serial"].includes(server.protocol);
         if (opened && ssh) requestAiFocus(`session-${server.id}`, chatId ?? null);
       });
     };
@@ -1590,6 +1610,7 @@ function DesktopApp() {
       sessionKeep: readSessionKeep(server.uuid),
       logChoice: readServerLogChoice(server.uuid),
       vncOptions: readVncOptions(server.uuid),
+      serial: serialOf(server.serial),
       networkCard: await readServerNetworkCard(server.id).catch(() => null),
       name: server.name || "",
       host: server.host || "",
@@ -2759,6 +2780,8 @@ function DesktopApp() {
                 serverTabs={serverTabs}
                 recentServers={recentServers}
                 onForgetRecent={forgetRecent}
+                pinnedServers={pinnedServers}
+                onPinServer={pinServer}
                 activeFolderId={activeFolderId}
                 onActiveFolderChange={setActiveFolderId}
                 onOpenServer={openServer}
@@ -3130,7 +3153,7 @@ function DesktopApp() {
                                 shown={isVisible && viewIsSession}
                                 onPromptChange={handlePromptChange}
                               />
-                            ) : sess.protocol === "telnet" ? (
+                            ) : sess.protocol === "telnet" || sess.protocol === "serial" ? (
                               <TelnetSessionView
                                 session={sess}
                                 displayName={tabLabel(sess)}
@@ -3774,6 +3797,11 @@ function DesktopApp() {
         newNode={newNode} setNewNode={setNewNode}
         isEditMode={!!newNode.id}
         onSave={async () => {
+          if (newNode.protocol === "serial" && (!newNode.name || !newNode.host?.trim())) {
+            setFormError(t("Name and Serial port are required."));
+            addLog(t("Name and Serial port are required."), "error");
+            return;
+          }
           if (!newNode.name || !newNode.host) {
             setFormError(t("Name and Host are required."));
             addLog(t("Name and Host are required."), "error");
@@ -3814,12 +3842,16 @@ function DesktopApp() {
             const isTelnet = newNode.protocol === "telnet";
             const isVnc = newNode.protocol === "vnc";
             const savedLogin = newNode.authType === "vault" && !isVnc;
+            // A serial port of this computer (#451): its name as the host,
+            // a login typed in the terminal (its password for the key
+            // button), no network port.
+            const isSerial = newNode.protocol === "serial";
             // An FTP server: the same, its saved password for its login.
             const ftpServer = isFtp(newNode.protocol);
-            const payload = isRdp || isTelnet || isVnc || ftpServer ? {
+            const payload = isRdp || isTelnet || isVnc || isSerial || ftpServer ? {
               name: newNode.name,
-              host: newNode.host,
-              port: newNode.port,
+              host: isSerial ? newNode.host.trim() : newNode.host,
+              port: isSerial ? SERIAL_ROW_PORT : newNode.port,
               username: isInline && !isVnc ? (newNode.username?.trim() || null) : null,
               password: !savedLogin ? (newNode.password || null) : null,
               credentialId: (savedLogin && newNode.credentialId) ? parseInt(newNode.credentialId) : null,
@@ -3905,16 +3937,23 @@ function DesktopApp() {
             // At startup: open the tab without connecting, for any kind of
             // server (util/startupChoice; autostart went with the rest above).
             try {
-              const sshServer = !isRdp && !isTelnet && !isVnc && !ftpServer;
+              const sshServer = !isRdp && !isTelnet && !isVnc && !isSerial && !ftpServer;
               await invoke("set_server_auto_open", { id: savedId, value: startupChoice(newNode, sshServer) === "open", persist: false });
             } catch (e) {
               addLog(`SAVE_AUTO_OPEN_FAILED: ${e}`, "error");
             }
             // SSH, RDP, telnet, VNC or FTP: the same separate-write pattern.
             try {
-              await invoke("set_server_protocol", { id: savedId, value: isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : ftpServer ? newNode.protocol : null, persist: false });
+              await invoke("set_server_protocol", { id: savedId, value: isRdp ? "rdp" : isTelnet ? "telnet" : isVnc ? "vnc" : isSerial ? "serial" : ftpServer ? newNode.protocol : null, persist: false });
             } catch (e) {
               addLog(`SAVE_PROTOCOL_FAILED: ${e}`, "error");
+            }
+            // A serial port's line settings (synced with it): the same
+            // separate write. Another kind keeps the defaults (NULL).
+            try {
+              await invoke("set_server_serial", { id: savedId, value: isSerial ? (newNode.serial || DEFAULT_SERIAL) : DEFAULT_SERIAL, persist: false });
+            } catch (e) {
+              addLog(`SAVE_SERIAL_FAILED: ${e}`, "error");
             }
             await invoke("persist_vault");
             // An RDP server's options are this device's own, kept by its sync
@@ -3933,7 +3972,7 @@ function DesktopApp() {
               }
             }
             // An SSH server's keepalives and reconnecting: the same, this device's own.
-            if (!isRdp && !isVnc && !isTelnet) {
+            if (!isRdp && !isVnc && !isTelnet && !isSerial) {
               try {
                 const uuid = (await invoke<any[]>("get_servers")).find((s) => s.id === savedId)?.uuid;
                 if (uuid) writeSessionKeep(uuid, newNode.sessionKeep || DEFAULT_SESSION_KEEP);
