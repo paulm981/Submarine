@@ -220,10 +220,11 @@ describe("a Library card's Run and Paste (L1, H5)", () => {
 describe("the confirm box keeps Run shut until Show command (H6, H7)", () => {
   type Opts = { revealBeforeOk?: boolean; dontAskAgain?: () => void };
   /** confirm.tsx's confirmLocked and close, for a box with `opts` up. */
-  const box = async (opts: Opts, revealed: boolean) => {
+  // `okReadyAt`: when the original project's countdown ends (their #448); 0, none.
+  const box = async (opts: Opts, revealed: boolean, okReadyAt = 0) => {
     const answers: boolean[] = [];
     const state = { opts, resolve: (v: boolean) => { answers.push(v); } };
-    const env = { state, confirmRevealed: revealed, isConfirmOkLocked, advance: (p: unknown) => p === state, dontAsk: false };
+    const env = { state, confirmRevealed: revealed, isConfirmOkLocked, advance: (p: unknown) => p === state, dontAsk: false, okReadyAtRef: { current: okReadyAt } };
     const fns = run<{ close: (v: boolean) => void; confirmLocked: boolean }>(await runnable(BOX, ["confirmLocked", "close"], "{ close, confirmLocked }", "confirm.tsx"), env);
     return { ...fns, answers };
   };
@@ -247,9 +248,18 @@ describe("the confirm box keeps Run shut until Show command (H6, H7)", () => {
     expect(plain.answers).toEqual([true]);
   });
 
+  it("doesn't answer Run while the countdown runs either, and Cancel still answers", async () => {
+    const counting = await box({ revealBeforeOk: true }, true, performance.now() + 60_000);
+    counting.close(true);
+    expect(counting.answers).toEqual([]);
+    counting.close(false);
+    expect(counting.answers).toEqual([false]);
+  });
+
   it("disables the Run button by the same lock", () => {
     const code = BOX.replace(/\s+/g, " ");
     // The OK button, with the original project's ref for Enter (their #420).
-    expect(code).toMatch(/<button onClick=\{\(\) => close\(true\)\}(?: ref=\{confirmOkRef\})? disabled=\{confirmLocked\}/);
+    // Also off while the original project's countdown runs (their #448).
+    expect(code).toMatch(/<button onClick=\{\(\) => close\(true\)\}(?: ref=\{confirmOkRef\})? disabled=\{confirmLocked(?: \|\| okWait > 0)?\}/);
   });
 });

@@ -37,6 +37,7 @@ import { USE_SSH_CONFIG_KEY, readUseSshConfig } from "./util/sshConfig";
 import { UPDATE_BETA_KEY, readUpdateBeta } from "./util/updateChannel";
 import { DEFAULT_RDP_OPTIONS, forgetRdpOptions, readRdpOptions, writeRdpOptions } from "./util/rdpOptions";
 import { DEFAULT_VNC_OPTIONS, forgetVncOptions, readVncOptions, writeVncOptions } from "./util/vncOptions";
+import { readServerNetworkCard, writeServerNetworkCard, type NetworkCardChoice } from "./util/networkCards";
 import { Sidebar } from "./components/Sidebar";
 import * as Fork from "./fork/desktop";
 import { OpenServerMenu } from "./components/OpenServerMenu";
@@ -50,7 +51,8 @@ import { ScriptsTab, type ScriptItem, type ScriptsTabHandle } from "./components
 import { forgetScriptRun, forgetScriptRuns } from "./util/sftpScript";
 import { isFtp, serverProtocol, type ServerProtocol } from "./util/serverProtocol";
 import { startupChoice } from "./util/startupChoice";
-import { ai, errText, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiOpenServerDetail } from "./util/aiApi";
+import { ai, errText, AI_CHATS_DELETED_EVENT, AI_LEVEL_EVENT, AI_OPEN_EVENT, AI_OPEN_SERVER_EVENT, type AiOpenServerDetail } from "./util/aiApi";
+import { setAiServers, AI_CONNECT_EVENT, type AiConnectDetail, type AiServerState } from "./util/aiServers";
 import { clearAiFocus, clearFeeds, requestAiFocus } from "./util/aiEvents";
 import { ErrorBoundary, Guarded } from "./ui/ErrorBoundary";
 import { FormError, unsavedQuestion, useUnsavedGuard } from "./ui/slideOverForm";
@@ -408,6 +410,9 @@ function DesktopApp() {
     logChoice: "default",
     // A VNC server's speed and quality on this device (util/vncOptions).
     vncOptions: { ...DEFAULT_VNC_OPTIONS },
+    // The network card its connections leave by on this device; null is
+    // Automatic (util/networkCards).
+    networkCard: null as NetworkCardChoice | null,
     name: "", host: "", port: 22, username: "", password: "",
     // "custom_pass" picked as default because most users adding a new
     // server have a password in hand; the vault option is mainly useful
@@ -1385,7 +1390,9 @@ function DesktopApp() {
     addLog(t("Profile locked."), "info");
   };
 
-  const openServer = async (server: any) => {
+  /** `stay`: the tab opens (and connects) behind the view that asked, as a
+   *  chat with several servers asks for its servers. */
+  const openServer = async (server: any, stay = false) => {
     const sessionId = `session-${server.id}`;
     const existing = sessions.find(s => s.id === sessionId);
     if (!existing) {
@@ -1410,7 +1417,7 @@ function DesktopApp() {
       window.dispatchEvent(new CustomEvent(`session-reconnect-${sessionId}`));
     }
 
-    setActiveView(sessionId);
+    if (!stay) setActiveView(sessionId);
     return true;
   };
   Fork.useOsBadges({ profile: activeProfile, sessions, statuses: sessionStatuses, servers, detectOs: appSettings.detectOs, refreshServers });
@@ -1441,11 +1448,19 @@ function DesktopApp() {
         if (opened && ssh) requestAiFocus(`session-${server.id}`, chatId ?? null);
       });
     };
+    // A chat with several servers connects one, behind the chat, or shows its tab.
+    const connectForAi = (e: Event) => {
+      const { serverUuid, show } = (e as CustomEvent<AiConnectDetail>).detail ?? {};
+      const server = serversRef.current.find((s) => s.uuid === serverUuid);
+      if (server) void openServerRef.current(server, !show);
+    };
     window.addEventListener(AI_OPEN_EVENT, showAi);
     window.addEventListener(AI_OPEN_SERVER_EVENT, openForAi);
+    window.addEventListener(AI_CONNECT_EVENT, connectForAi);
     return () => {
       window.removeEventListener(AI_OPEN_EVENT, showAi);
       window.removeEventListener(AI_OPEN_SERVER_EVENT, openForAi);
+      window.removeEventListener(AI_CONNECT_EVENT, connectForAi);
     };
   }, []);
 
@@ -1459,6 +1474,22 @@ function DesktopApp() {
     return m;
   }, [sessions, sessionStatuses]);
   const aiServerNames = useMemo(() => Object.fromEntries(servers.filter((s) => s.uuid).map((s) => [s.uuid, s.name])), [servers]);
+  // The servers a chat with several can have (SSH and FTP), and each one's tab.
+  useEffect(() => {
+    setAiServers(
+      servers
+        .filter((s) => s.uuid && (serverProtocol(s.protocol) === "ssh" || isFtp(s.protocol)))
+        .map((s) => {
+          const tab = serverTabs[s.id];
+          const sid = aiSessions[s.uuid] ?? null;
+          const state: AiServerState = sid ? "connected" : tab === "waiting" ? "waiting" : tab === "connecting" ? "connecting" : "closed";
+          const host = s.host ? `${s.username ? `${s.username}@` : ""}${s.host}` : "";
+          return { uuid: s.uuid, name: s.name || host || "Server", detail: host, ftp: isFtp(s.protocol), state, sessionId: sid };
+        }),
+    );
+  }, [servers, serverTabs, aiSessions]);
+  // Gone with the profile: the next one's sessions have the same ids.
+  useEffect(() => () => setAiServers([]), []);
 
   // The agent gateway, for the rail: how much waits on the Agents page, and
   // whether it is on at all (the page reports both).
@@ -1554,6 +1585,7 @@ function DesktopApp() {
       sessionKeep: readSessionKeep(server.uuid),
       logChoice: readServerLogChoice(server.uuid),
       vncOptions: readVncOptions(server.uuid),
+      networkCard: await readServerNetworkCard(server.id).catch(() => null),
       name: server.name || "",
       host: server.host || "",
       port: server.port || 22,
@@ -3837,6 +3869,12 @@ function DesktopApp() {
               addLog(`SAVE_RUN_ON_CONNECT_FAILED: ${e}`, "error");
             }
             await Fork.saveServerLooks(savedId, newNode, addLog);
+            // The network card on this device (kept apart from the synced row).
+            try {
+              await writeServerNetworkCard(savedId, newNode.networkCard ?? null, false);
+            } catch (e) {
+              addLog(`SAVE_NETWORK_CARD_FAILED: ${e}`, "error");
+            }
             // ProxyJump target — same separate-write pattern. Empty string
             // means "no jump host" → store NULL.
             try {

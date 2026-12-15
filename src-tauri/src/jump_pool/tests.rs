@@ -195,8 +195,10 @@ async fn the_key_holds_who_logs_in_where_and_how() {
         cache_id: cache_id.into(),
         save_to: None,
         via_agent: false,
+        card: None,
     };
     let base = || hop("alice", Some("pw"), None, "jump1");
+    let by_card = |addr: &str| crate::Hop { card: Some(crate::netcard::test_card(&[addr])), ..base() };
     let k = |h: &crate::Hop, via: Via, agent: bool| pool_key(h, Some(via), agent).expect("shared");
     let same = k(&base(), Via::Direct, true);
     assert!(same == k(&base(), Via::Direct, true), "the same login, the same key");
@@ -209,10 +211,14 @@ async fn the_key_holds_who_logs_in_where_and_how() {
         ("route", k(&base(), Via::Command("nc %h %p".into()), true)),
         ("hop before", k(&base(), Via::Through(7), true)),
         ("agent setting", k(&base(), Via::Direct, false)),
+        ("network card", k(&by_card("10.0.0.5"), Via::Direct, true)),
     ] {
         assert!(other != same, "a different {what} gave the same key");
     }
     assert!(k(&hop("alice", Some("pw"), Some("KEY A"), "jump1"), Via::Direct, true) != k(&hop("alice", Some("pw"), Some("KEY B"), "jump1"), Via::Direct, true));
+    // Two cards are two logins; the same card, one (their #440).
+    assert!(k(&by_card("10.0.0.5"), Via::Direct, true) != k(&by_card("192.168.1.9"), Via::Direct, true));
+    assert!(k(&by_card("10.0.0.5"), Via::Direct, true) == k(&by_card("10.0.0.5"), Via::Direct, true));
     // A user asked for at login isn't known yet: not shared.
     assert!(pool_key(&hop("", Some("pw"), None, "jump1"), Some(Via::Direct), true).is_none());
     assert!(pool_key(&hop("  ", Some("pw"), None, "jump1"), Some(Via::Direct), true).is_none());

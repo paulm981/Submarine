@@ -170,8 +170,9 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     window.dispatchEvent(new CustomEvent<AiOpenDetail>(AI_OPEN_EVENT, { detail: chatId != null ? { chatId } : {} }));
   };
 
-  const onRunEvent = useCallback((e: AiEvent) => {
-    feed?.emit(e);
+  // `routed`: a chat with several servers sent it to each server's terminal itself.
+  const onRunEvent = useCallback((e: AiEvent, routed: boolean) => {
+    if (!routed) feed?.emit(e);
     const p = pending.current;
     if (e.type === "run_started") { p.clear(); opened.current = false; setRunning(true); }
     if (e.type === "tool_call" && e.needs === "approval") p.add(e.call_id);
@@ -196,8 +197,8 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
     const t = window.setInterval(() => void refreshChats(), 3000);
     return () => window.clearInterval(t);
   }, [active, runningElsewhere, refreshChats]);
-  // The name as it is now (the tab keeps the one it opened with): turning on
-  // Full access asks for it to be typed.
+  // The name as it is now (the tab keeps the one it opened with), for the
+  // level picker's questions and the Full access banner.
   const currentName = info?.name || serverName;
   // The level picker turns on Full access through this session, when it is up.
   const liveSession = connected ? sessionId : null;
@@ -226,7 +227,10 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
           {chats.map((c) => (
             <button key={c.id} type="button" onClick={() => { setChatId(c.id); setChatMenu(false); }} className={`w-full text-left px-3 py-3 sm:py-2 rounded-lg hover:bg-white/5 ${c.id === chatId ? "text-primary" : "text-zinc-200"}`}>
               <div className="truncate" dir="auto">{c.title}</div>
-              <div className="text-[10.5px] text-zinc-500 truncate">{c.provider_name ?? "No provider"} · {c.model}</div>
+              <div className="text-[10.5px] text-zinc-500 truncate">
+                {c.multi && c.servers.length > 1 && <span dir="auto">With {c.servers.map((x) => x.label).join(", ")} · </span>}
+                {c.provider_name ?? "No provider"} · {c.model}
+              </div>
             </button>
           ))}
           <div className="mt-1 pt-1 border-t border-white/5">
@@ -395,6 +399,7 @@ export const AiPanel = ({ sessionId, serverUuid, serverName, connected, active, 
         onDeleted={() => { setChatId(null); void refreshChats(); }}
         onInsert={onInsert}
         sessionId={liveSession}
+        tabServer={serverUuid}
         level={level}
         onRunEvent={onRunEvent}
         attach={attach}
