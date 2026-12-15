@@ -6,7 +6,7 @@ import {
   Plus, X, RefreshCw, Terminal, Key, Trash2,
   ArrowLeftRight, Shield, User, Cpu, TerminalSquare, List, Edit2,
   StickyNote, Search, Square, Copy, ChevronLeft, ChevronRight, MoreVertical, Radio,
-  ChevronDown, Columns, LayoutGrid, Pin, PinOff, Server, Lock, Tag, FileCode2
+  ChevronDown, Columns, LayoutGrid, Pin, PinOff, Server, Lock, FileCode2
 } from "lucide-react";
 import { useBroadcast } from "./ui/broadcast";
 
@@ -16,11 +16,14 @@ import PasswordField from "./components/PasswordField";
 import type { QuickAuth } from "./components/QuickConnectModal";
 import { fromWorkspace, loadWorkspace, workspaceNow } from "./workspaceLoader";
 import SecretTextarea from "./components/SecretTextarea";
-import { splitTags, tagsProblem } from "./util/commandTags";
+import { tagsProblem } from "./util/commandTags";
+import { commandFolders } from "./util/commandFolders";
+import { LibraryCommands } from "./components/LibraryCommands";
 import { useConfirm, useTextPrompt } from "./ui/confirm";
 import { useSlideOverFocus } from "./ui/slideOverFocus";
 import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
+import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from "./util/startFolders";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { useIsNarrow } from "./hooks/useViewport";
 import { IS_MOBILE } from "./util/platform";
@@ -45,7 +48,7 @@ import { OpenServerMenu } from "./components/OpenServerMenu";
 import { APP_SHORTCUTS, TAB_CLICKS, matchClick, matchShortcut } from "./util/shortcuts";
 import { accentOf } from "./util/serverLook";
 import { folderTree } from "./util/folderTree";
-import { CommandScope, describeScope, parseCommandScope, scopeToJson } from "./util/commandScope";
+import { CommandScope, parseCommandScope, scopeToJson } from "./util/commandScope";
 import CommandScopePicker from "./components/CommandScopePicker";
 import type { HeldDeletion } from "./components/HeldDeletions";
 import { ScriptsTab, type ScriptItem, type ScriptsTabHandle } from "./components/ScriptsTab";
@@ -109,7 +112,7 @@ const SESSION_STATUS: Record<string, string> = {
 // `openOnly`: opened when the profile was unlocked, without connecting (the
 // server's "At startup: Open the tab"); the tab waits for Connect
 // (hooks/useWaitToConnect).
-type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; host?: string; port?: number; mirrors?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean };
+type Session = { id: string; serverId: number; serverName: string; serverUuid?: string | null; protocol?: ServerProtocol; host?: string; port?: number; mirrors?: string; startDir?: string; runOnConnect?: string; runOnConnectEvery?: boolean; runOnConnectHeld?: boolean; quickAuth?: QuickAuth | null; openOnly?: boolean };
 const { START_VIEW, BOLD_BRIGHT_KEY, MIN_CONTRAST_KEY, readBoldBright, readMinContrast } = Fork;
 
 // A saved server's tab, as a click on it opens it.
@@ -125,6 +128,8 @@ function sessionOf(server: any): Session {
     // MirrorsPanel can pre-populate "Saved on this node" without
     // another round-trip to the backend.
     mirrors: server.mirrors,
+    // Where its files open the first time in the tab (#463).
+    startDir: server.start_dir || "",
     serverUuid: server.uuid ?? null,
     // Commands to auto-run once on the first terminal (see SessionView).
     runOnConnect: server.run_on_connect || "",
@@ -376,6 +381,10 @@ function DesktopApp() {
   // typing — filter is applied against whichever array is active.
   const [libraryQuery, setLibraryQuery] = useState("");
   const [libraryTab, setLibraryTab] = useState<"commands" | "notes" | "scripts">("commands");
+  // The commands' open folder, and the folders whose subfolders show
+  // (LibraryCommands). Here for the same reason.
+  const [libraryFolder, setLibraryFolder] = useState<string | null>(null);
+  const [libraryUnfolded, setLibraryUnfolded] = useState<ReadonlySet<string>>(new Set());
   // The Scripts tab keeps its own list (ScriptsTab); this copy is for the
   // count, and `scriptsReload` has the tab load again after a sync.
   const [libraryScripts, setLibraryScripts] = useState<ScriptItem[]>([]);
@@ -431,6 +440,10 @@ function DesktopApp() {
     autostart: false,
     autoOpen: false,
     mirrors: [] as { local: string, remote: string, soft_delete: boolean, excludes: string[], includes: string[], direction: string, conflict_resolution: string }[],
+    // The folders its files open in (#463): on the server, synced with it, and
+    // on this computer, this device's own (util/startFolders).
+    startDir: "" as string,
+    startDirHere: "" as string,
     color: null as string | null,
     // Free-form per-node description / runbook text. Lives on the server row
     // in the encrypted vault. Empty string by default — the textarea in the
@@ -1094,6 +1107,7 @@ function DesktopApp() {
       forgetSessionKeep(s.uuid);
       forgetServerLogChoice(s.uuid);
       forgetVncOptions(s.uuid);
+      forgetStartFolderHere(s.uuid);
     }
   };
 
@@ -1629,6 +1643,8 @@ function DesktopApp() {
       autostart: !!server.autostart,
       autoOpen: !!server.auto_open,
       mirrors: parseObjectList(server.mirrors).map(normalizeMirror),
+      startDir: server.start_dir || "",
+      startDirHere: readStartFolderHere(server.uuid),
       color: server.color ?? null,
       notes: server.notes || "",
       runOnConnect: server.run_on_connect || "",
@@ -3489,7 +3505,9 @@ function DesktopApp() {
                 if (onScriptsTab) {
                   void libraryScriptsRef.current?.beginAdd();
                 } else if (onCommandsTab) {
-                  setEditCommandData({ id: null, title: "", content: "", scope: null, is_secret: false, tags: "" });
+                  // Into the folder that is open.
+                  const tags = (libraryFolder && commandFolders(commands).byKey.get(libraryFolder)?.path) || "";
+                  setEditCommandData({ id: null, title: "", content: "", scope: null, is_secret: false, tags });
                   setIsCommandPanelOpen(true);
                 } else {
                   setEditNoteData({ id: null, title: "", body: "" });
@@ -3581,50 +3599,26 @@ function DesktopApp() {
                   </header>
 
                   {onCommandsTab ? (
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pb-10">
-                      {filteredCommands.length === 0 ? (
-                        <div className="col-span-full py-12 text-center text-zinc-500 text-[14px] italic border border-dashed border-white/10 rounded-2xl">
-                          {q ? t('No commands match "{query}".', { query: libraryQuery }) : t("No commands yet.")}
-                        </div>
-                      ) : (
-                        filteredCommands.map(cmd => (
-                          <div key={cmd.id} className="bg-shade-16161a border border-white/5 rounded-2xl p-4 flex flex-col group relative overflow-hidden shadow-inner h-[150px]">
-                            <div className="flex justify-between items-start mb-2">
-                              <h3 className="text-[16px] font-bold text-primary tracking-tight truncate flex-1 flex items-center gap-1.5">
-                                {cmd.is_secret && <Lock size={13} className="text-amber-400 shrink-0" />}
-                                <span className="truncate">{cmd.title}</span>
-                              </h3>
-                              <div className="flex items-center gap-2 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-has-[:focus-visible]:opacity-100 transition-opacity">
-                                <button aria-label={t("Edit {name}", { name: cmd.title })} onClick={() => { setEditCommandData({ id: cmd.id, title: cmd.title, content: cmd.content, scope: parseCommandScope(cmd.scope), is_secret: !!cmd.is_secret, tags: cmd.tags || "" }); setIsCommandPanelOpen(true); }} className="text-zinc-500 hover:text-white transition-colors"><Edit2 size={14} /></button>
-                                <button aria-label={t("Delete {name}", { name: cmd.title })} onClick={async () => {
-                                  const ok = await confirm({ title: t("Delete command?"), message: t("“{name}” will be removed.", { name: cmd.title }), destructive: true });
-                                  if (!ok) return;
-                                  invoke("delete_command", { id: cmd.id }).then(() => { refreshCommands(); bumpSync(); }).catch((e) => addLog(`COMMAND_DELETE_ERROR: ${e}`, "error"));
-                                }} className="text-zinc-500 hover:text-red-500 transition-colors"><Trash2 size={14} /></button>
-                              </div>
-                            </div>
-                            <div className="bg-black/30 rounded-xl p-3 border border-white/5 flex-1 relative group-hover:border-primary/20 transition-colors overflow-hidden">
-                              <pre className="text-[12px] text-zinc-400 font-mono whitespace-pre-wrap leading-relaxed line-clamp-3">{cmd.is_secret ? "••••••" : cmd.content}</pre>
-                            </div>
-                            {cmd.tags && (
-                              <div className="mt-2 flex flex-wrap gap-1">
-                                {splitTags(cmd.tags).map((tag) => (
-                                  <span key={tag} className="inline-flex items-center gap-0.5 h-4 px-1.5 rounded-full bg-white/5 border border-white/10 text-[9px] font-semibold text-zinc-400">
-                                    <Tag size={8} /> {tag}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                            {parseCommandScope(cmd.scope) && (
-                              <div className="mt-2 flex items-center gap-1.5 text-[11px] text-zinc-400 min-w-0" data-command-scope>
-                                <Server size={11} className="shrink-0 text-zinc-500" />
-                                <span className="truncate">{t("For {scope}", { scope: describeScope(parseCommandScope(cmd.scope), servers, folders) })}</span>
-                              </div>
-                            )}
-                          </div>
-                        ))
-                      )}
-                    </div>
+                    <LibraryCommands
+                      commands={commands}
+                      search={libraryQuery}
+                      folder={libraryFolder}
+                      onFolder={setLibraryFolder}
+                      unfolded={libraryUnfolded}
+                      onUnfolded={setLibraryUnfolded}
+                      servers={servers}
+                      serverFolders={folders}
+                      onEdit={(cmd) => {
+                        setEditCommandData({ id: cmd.id, title: cmd.title, content: cmd.content, scope: parseCommandScope(cmd.scope), is_secret: !!cmd.is_secret, tags: cmd.tags || "" });
+                        setIsCommandPanelOpen(true);
+                      }}
+                      onDelete={async (cmd) => {
+                        const ok = await confirm({ title: t("Delete command?"), message: t("“{name}” will be removed.", { name: cmd.title }), destructive: true });
+                        if (!ok) return;
+                        invoke("delete_command", { id: cmd.id }).then(() => { refreshCommands(); bumpSync(); }).catch((e) => addLog(`COMMAND_DELETE_ERROR: ${e}`, "error"));
+                      }}
+                      onChanged={async () => { await refreshCommands(); bumpSync(); }}
+                    />
                   ) : onScriptsTab ? (
                     <div className="max-w-3xl w-full space-y-2 pb-10">
                       <ScriptsTab ref={libraryScriptsRef} search={q} onList={setLibraryScripts} onChanged={bumpSync} reloadKey={scriptsReload} />
@@ -3955,6 +3949,13 @@ function DesktopApp() {
             } catch (e) {
               addLog(`SAVE_SERIAL_FAILED: ${e}`, "error");
             }
+            // Where its files open (#463): an SSH or FTP server's.
+            const hasFiles = !isRdp && !isTelnet && !isVnc && !isSerial;
+            try {
+              await invoke("set_server_start_dir", { id: savedId, value: hasFiles ? newNode.startDir || null : null, persist: false });
+            } catch (e) {
+              addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
+            }
             await invoke("persist_vault");
             // An RDP server's options are this device's own, kept by its sync
             // id (a new server has one once it's saved).
@@ -3980,6 +3981,15 @@ function DesktopApp() {
                 addLog(`SAVE_SESSION_KEEP_FAILED: ${e}`, "error");
               }
             }
+            // Where its files open on this computer: the same, this device's own.
+            if (hasFiles && !IS_MOBILE) {
+              try {
+                const uuid = (await invoke<any[]>("get_servers")).find((s) => s.id === savedId)?.uuid;
+                if (uuid) writeStartFolderHere(uuid, newNode.startDirHere || "");
+              } catch (e) {
+                addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
+              }
+            }
             // An SSH or telnet server's session log: the same, this device's own.
             if (!isRdp && !isVnc && !ftpServer) {
               try {
@@ -4003,11 +4013,13 @@ function DesktopApp() {
             refreshServers();
             bumpSync();
             // A tab open on this server shows its new name (Edit server is in
-            // the tab's own menu). A tab given a name of its own keeps it.
+            // the tab's own menu). A tab given a name of its own keeps it. Its
+            // files, when they haven't opened yet, open where the server says now.
             if (newNode.id) {
               const name = newNode.name;
-              setSessions(prev => prev.some(s => s.serverId === savedId && s.serverName !== name)
-                ? prev.map(s => (s.serverId === savedId ? { ...s, serverName: name } : s))
+              const startDir = hasFiles ? (newNode.startDir || "").trim() : "";
+              setSessions(prev => prev.some(s => s.serverId === savedId && (s.serverName !== name || (s.startDir || "") !== startDir))
+                ? prev.map(s => (s.serverId === savedId ? { ...s, serverName: name, startDir } : s))
                 : prev);
             }
             // If we just edited a node whose session is live, re-apply its saved
@@ -4108,6 +4120,7 @@ function DesktopApp() {
             <div className="space-y-1.5">
               <label className="text-[12px] font-bold text-zinc-400 ml-1">{t("Tags")}</label>
               <input type="text" className="w-full h-10 bg-black rounded-lg px-3 text-[13px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-zinc-900/50 transition-all shadow-inner" placeholder={t("docker, sysadmin, ubuntu, maintenance")} value={editCommandData.tags} onChange={e => setEditCommandData({ ...editCommandData, tags: e.target.value })} />
+              <p className="text-[11px] text-zinc-500 ml-1 leading-snug">{t("Each tag is a folder in the Library. Use / for a folder inside another: WordPress/Plugins")}</p>
             </div>
             {/* Remounted per command opened, so it starts from that command's choice. */}
             <CommandScopePicker

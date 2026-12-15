@@ -78,7 +78,6 @@ mod firewall; use firewall::*;
 mod remote_writes; use remote_writes::*;
 mod diagnostics; use diagnostics::*;
 mod synced_tunnels; use synced_tunnels::*;
-mod sync_diff; use sync_diff::*;
 mod server_look; use server_look::*;
 mod clone_server; use clone_server::*;
 mod keep_session;
@@ -1061,7 +1060,7 @@ const ENTITIES: &[EntitySpec] = &[
     EntitySpec { table: "credentials", cols: &["name", "auth_type", "username", "password", "edited_by"], fks: &[Fk { key: "key_uuid", col: "key_id", ref_table: "ssh_keys", required: false }] },
     EntitySpec {
         table: "servers",
-        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "terminal_theme", "highlight", "protocol", "serial", "position", "edited_by"],
+        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "terminal_theme", "highlight", "protocol", "serial", "start_dir", "position", "edited_by"],
         fks: &[
             Fk { key: "credential_uuid", col: "credential_id", ref_table: "credentials", required: false },
             Fk { key: "folder_uuid", col: "folder_id", ref_table: "folders", required: false },
@@ -1215,8 +1214,9 @@ fn json_to_sql(v: Option<&serde_json::Value>) -> Box<dyn rusqlite::types::ToSql>
 }
 
 /// Serialize every synced entity + tombstone changed since `since` (empty = all)
-/// into encrypted records. FK ints are translated to the referenced row's uuid
-/// via SQL subqueries so the payload is portable across devices.
+/// into encrypted records, one per uuid. FK ints are translated to the
+/// referenced row's uuid via SQL subqueries so the payload is portable across
+/// devices.
 fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Result<Vec<SyncRecord>, String> {
     let mut out = Vec::new();
     for spec in ENTITIES {
@@ -1251,8 +1251,16 @@ fn collect_local_records(conn: &Connection, key: &[u8; 32], since: &str) -> Resu
     let rows = stmt
         .query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
         .map_err(|e| format!("[SYNC] SER_TOMB_QUERY: {e}"))?;
+    // A row can come back under the uuid its deletion has: a server's monitoring
+    // turned on again, an edit made elsewhere after the deletion. The deletion
+    // is then over, and only the row goes out.
+    let live: std::collections::HashMap<String, String> =
+        out.iter().map(|r| (r.uuid.clone(), r.updated_at.clone())).collect();
     for row in rows {
         let (uuid, entity_type, updated_at) = row.map_err(|e| format!("[SYNC] SER_TOMB_ROW: {e}"))?;
+        if live.get(&uuid).is_some_and(|row_at| *row_at > updated_at) {
+            continue;
+        }
         out.push(SyncRecord { uuid, entity_type, updated_at, deleted: true, blob: None });
     }
     Ok(out)
@@ -2427,6 +2435,63 @@ struct ProfileSyncStats {
     unreadable: usize,
 }
 
+/// What is left to sync, for the Profile panel: `local` is everything this
+/// device holds, `server` everything the cloud does. Only what a sync would
+/// move counts. What every sync passes by would be a number nothing clears,
+/// and the panel takes that for records this device can't read: it offers to
+/// replace the cloud copy.
+fn sync_diff(
+    local: &[SyncRecord],
+    server: &[SyncRecord],
+    held: &std::collections::HashMap<String, String>,
+    viewer: bool,
+    server_names: &std::collections::HashMap<String, String>,
+) -> SyncDiff {
+    use std::collections::{HashMap, HashSet};
+    // Without the key's escrow, and the types only a newer version knows.
+    fn by_uuid(records: &[SyncRecord]) -> HashMap<&str, &SyncRecord> {
+        records
+            .iter()
+            .filter(|r| SYNCED_TABLES.contains(&r.entity_type.as_str()))
+            .map(|r| (r.uuid.as_str(), r))
+            .collect()
+    }
+    let (local, server) = (by_uuid(local), by_uuid(server));
+    let mut diff = SyncDiff { in_sync: 0, needs_push: 0, needs_pull: 0, out_of_sync_nodes: Vec::new() };
+    let uuids: HashSet<&str> = local.keys().chain(server.keys()).copied().collect();
+    for uuid in uuids {
+        let (here, there) = (local.get(uuid), server.get(uuid));
+        let here_at = here.map_or("", |r| r.updated_at.as_str());
+        let there_at = there.map_or("", |r| r.updated_at.as_str());
+        if here_at == there_at {
+            diff.in_sync += 1;
+            continue;
+        }
+        if here_at > there_at {
+            // A viewer's changes stay on this device (`sync_round`).
+            if viewer {
+                continue;
+            }
+            diff.needs_push += 1;
+        } else {
+            // Deleted before this device had it: there is nothing to delete
+            // here, and the merge doesn't note it (`apply_tombstone`).
+            let never_here = here.is_none() && there.is_some_and(|r| r.deleted);
+            // Here already, waiting for the user's OK (approvals.rs).
+            let waits = held.get(uuid).is_some_and(|at| at.as_str() >= there_at);
+            if never_here || waits {
+                continue;
+            }
+            diff.needs_pull += 1;
+        }
+        let is_server = here.or(there).is_some_and(|r| r.entity_type == "servers");
+        if is_server && diff.out_of_sync_nodes.len() < 20 {
+            diff.out_of_sync_nodes.extend(server_names.get(uuid).cloned());
+        }
+    }
+    diff
+}
+
 /// Read-only sync + activity snapshot for the Profile panel. The recent-edits
 /// list is local and instant; the cloud diff is a best-effort dry run (an empty
 /// push that mutates nothing, then a local comparison) and is omitted on any
@@ -2447,7 +2512,7 @@ async fn profile_sync_stats(
 
     // Local snapshot under the lock: records, DEK, routing, recent edits, and a
     // uuid→name map for servers so the diff can name what's out of sync.
-    let (local, dek, share, cloud_profile, recent_edits, server_names, linked_store, comparable) = {
+    let (local, dek, share, cloud_profile, recent_edits, server_names, linked_store, comparable, held, viewer) = {
         let conn_g = db_state.conn.lock().map_err(|_| "[STATE] LOCK_CONN")?;
         let conn = conn_g.as_ref().ok_or("[STATE] DB_NOT_OPEN")?;
         let (dek, _created) = get_or_create_dek(conn)?;
@@ -2517,6 +2582,8 @@ async fn profile_sync_stats(
             server_names,
             store_sync::is_linked(conn),
             comparable,
+            approvals::held_stamps(conn),
+            approvals::is_viewer(conn),
         )
     };
 
@@ -2554,7 +2621,7 @@ async fn profile_sync_stats(
             _ => None,
         }
     };
-    let diff = remote.map(|server| sync_diff(&local, &server, &server_names));
+    let diff = remote.map(|server| sync_diff(&local, &server, &held, viewer, &server_names));
 
     Ok(ProfileSyncStats { total_records, vault_bytes, recent_edits, diff, devices, unreadable })
 }
@@ -4250,7 +4317,7 @@ mod sync_engine_tests {
             "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
-             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, position INTEGER NOT NULL DEFAULT 0, terminal_theme TEXT, highlight TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
+             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, start_dir TEXT, position INTEGER NOT NULL DEFAULT 0, terminal_theme TEXT, highlight TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
              CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -4931,6 +4998,48 @@ mod sync_engine_tests {
         }
         let _ = apply_remote_records(&b, &KEY, &recs, &hb);
         assert_eq!(got(&b, "web"), Some(0), "the bad record didn't land");
+    }
+
+    // The folder a server's files open in (#463) syncs, a peer from before it
+    // (no key) editing the server doesn't clear it, and one that has it can.
+    #[test]
+    fn the_start_folder_syncs_and_an_older_peers_edit_keeps_it() {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name, host, port, start_dir) VALUES('web', 'h', 22, '/srv/www')", []).unwrap();
+        let (b, hb) = device("B");
+        apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let got = |c: &Connection| -> Option<String> { c.query_row("SELECT start_dir FROM servers", [], |r| r.get(0)).unwrap() };
+        assert_eq!(got(&b).as_deref(), Some("/srv/www"), "it syncs");
+
+        let edited = |rec: &SyncRecord, stamp: u64, edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
+            edit(obj.as_object_mut().unwrap());
+            SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() }
+        };
+        let recs = collect_local_records(&a, &KEY, "").unwrap();
+        let older = edited(live(&recs, "servers"), 60_000, &|o| {
+            assert!(o.remove("start_dir").is_some(), "a current peer always sends the key");
+            o.insert("host".into(), "h2".into());
+        });
+        apply_remote_records(&b, &KEY, &[older], &hb).unwrap();
+        let host: String = b.query_row("SELECT host FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!((host.as_str(), got(&b).as_deref()), ("h2", Some("/srv/www")), "the edit applies, the folder stays");
+
+        let cleared = edited(live(&recs, "servers"), 120_000, &|o| {
+            o.insert("start_dir".into(), serde_json::Value::Null);
+        });
+        apply_remote_records(&b, &KEY, &[cleared], &hb).unwrap();
+        assert_eq!(got(&b), None, "none from a current peer is none");
+    }
+
+    #[test]
+    fn a_start_folder_is_kept_trimmed_and_refused_with_control_characters() {
+        let ok = |d: &str| normalize_start_dir(Some(d)).unwrap();
+        assert_eq!(ok("  /var/www  ").as_deref(), Some("/var/www"));
+        assert_eq!(ok("~/my site").as_deref(), Some("~/my site"));
+        assert_eq!((ok(""), ok("   "), normalize_start_dir(None).unwrap()), (None, None, None));
+        assert!(normalize_start_dir(Some("/a\r\nDELE b")).is_err());
+        assert!(normalize_start_dir(Some(&"a".repeat(5000))).is_err());
     }
 
     // A serial port's line settings (#451) sync, and a peer from before them
@@ -6232,6 +6341,188 @@ mod sync_engine_tests {
         assert_eq!(at, newer.updated_at);
     }
 
+    /// One full sync of `c` with this cloud, as `sync_round` does it: what it
+    /// has goes up (a viewer's doesn't), then the whole answer is merged.
+    fn sync_fully(c: &Connection, h: &hlc::Hlc, cloud: &mut std::collections::HashMap<String, SyncRecord>) {
+        if !approvals::is_viewer(c) {
+            server_takes(cloud, collect_local_records(c, &KEY, "").unwrap());
+        }
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        apply_remote_records(c, &KEY, &answer, h).unwrap();
+    }
+
+    /// What the Profile panel says on `c` about this cloud: (to send, to receive).
+    fn left_to_sync(c: &Connection, cloud: &std::collections::HashMap<String, SyncRecord>) -> (usize, usize) {
+        let local = collect_local_records(c, &KEY, "").unwrap();
+        let cloud: Vec<SyncRecord> = cloud.values().cloned().collect();
+        let d = sync_diff(&local, &cloud, &approvals::held_stamps(c), approvals::is_viewer(c), &Default::default());
+        (d.needs_push, d.needs_pull)
+    }
+
+    /// A moment later than anything stamped so far, whatever this machine's speed.
+    fn a_moment_later() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // #462. A server's monitoring has an id made from the server's, so turned
+    // off and on again it comes back under the id its deletion has. The old
+    // deletion was then what the panel compared with the cloud: "1 to
+    // receive", which no sync cleared, nor replacing the cloud copy.
+    #[test]
+    fn monitoring_turned_on_again_leaves_nothing_to_sync() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        let turn_on = "INSERT INTO monitor_configs(node_id,enabled_metrics,custom_metrics,paused) SELECT id,'[]','[]',1 FROM servers";
+        a.execute("INSERT INTO servers(name,host,port) VALUES('web','h',22)", []).unwrap();
+        a.execute(turn_on, []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        a.execute("DELETE FROM monitor_configs", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+
+        a.execute(turn_on, []).unwrap();
+        assert_eq!(left_to_sync(&a, &cloud), (1, 0), "to send, until it's synced");
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+
+        cloud.clear(); // "Replace the cloud copy with this device"
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 0));
+        assert_eq!(collect_local_records(&a, &KEY, "").unwrap().len(), cloud.len(), "one record for one id");
+
+        let (b, hb) = device("B");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(count(&b, "monitor_configs"), 1, "another device gets the monitoring, not its deletion");
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+    }
+
+    // Rows that stay or come back although they were deleted: edited
+    // elsewhere after that, or kept when a copy of the profile is put back.
+    #[test]
+    fn rows_that_come_back_leave_nothing_to_sync() {
+        let (a, ha) = device("A");
+        let (b, hb) = device("B");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO notes(title,body) VALUES('n','1')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        sync_fully(&b, &hb, &mut cloud);
+
+        a.execute("DELETE FROM notes", []).unwrap();
+        a_moment_later();
+        b.execute("UPDATE notes SET body='2'", []).unwrap();
+        sync_fully(&b, &hb, &mut cloud);
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!((count(&a, "notes"), count(&b, "notes")), (1, 1), "the later edit wins");
+        assert_eq!((left_to_sync(&a, &cloud), left_to_sync(&b, &cloud)), ((0, 0), (0, 0)));
+
+        a_moment_later();
+        a.execute("DELETE FROM notes", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        let answer: Vec<SyncRecord> = cloud.values().cloned().collect();
+        merge_answer(&b, &KEY, &answer, &hb, Err("no file"), true).unwrap();
+        assert_eq!(count(&b, "notes"), 1, "kept: the copy was just put back");
+        assert_eq!(left_to_sync(&b, &cloud), (1, 0));
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+    }
+
+    // The cloud keeps a deletion for the devices that had the row. One set up
+    // later has nothing to delete, so it isn't waiting for anything: it said
+    // "to receive" there for every row ever deleted before it came.
+    #[test]
+    fn deletions_from_before_this_device_are_not_to_receive() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO commands(title,content) VALUES('one','1'),('two','2'),('three','3')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        a.execute("DELETE FROM commands WHERE title <> 'three'", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+
+        let (b, hb) = device("B");
+        assert_eq!(left_to_sync(&b, &cloud), (0, 1), "only the command that's left");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 0));
+
+        a.execute("DELETE FROM commands", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&b, &cloud), (0, 1), "a deletion of something it has is to receive");
+        sync_fully(&b, &hb, &mut cloud);
+        assert_eq!((count(&b, "commands"), left_to_sync(&b, &cloud)), (0, (0, 0)));
+    }
+
+    // What this device can't read still counts: that is the number the panel
+    // explains, and offers to replace the cloud copy for. What isn't for this
+    // version (the key's escrow, a type only a newer one knows) doesn't.
+    #[test]
+    fn what_this_device_cannot_read_still_counts() {
+        let (a, ha) = device("A");
+        let mut cloud = std::collections::HashMap::new();
+        a.execute("INSERT INTO notes(title,body) VALUES('mine','1')", []).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+
+        let (stray, _hs) = device("S");
+        stray.execute("INSERT INTO notes(title,body) VALUES('theirs','1')", []).unwrap();
+        server_takes(&mut cloud, collect_local_records(&stray, &[9u8; 32], "").unwrap());
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!((count(&a, "notes"), left_to_sync(&a, &cloud)), (1, (0, 1)));
+
+        let newer_type = SyncRecord {
+            uuid: "00000000000000000000000000000abc".into(),
+            entity_type: "gadgets".into(),
+            updated_at: ahead(0),
+            deleted: false,
+            blob: Some(encrypt_entity(b"{}", &KEY).unwrap()),
+        };
+        server_takes(&mut cloud, vec![newer_type, build_pw_escrow_record(&[1u8; 32], &[2u8; SALT_LEN], &KEY, ESCROW_UAT).unwrap()]);
+        // The newer version noted a deletion of its own in this vault, too.
+        a.execute("INSERT INTO sync_tombstones(uuid,entity_type,updated_at) VALUES('abd','gadgets',?1)", [ahead(0)]).unwrap();
+        sync_fully(&a, &ha, &mut cloud);
+        assert_eq!(left_to_sync(&a, &cloud), (0, 1));
+    }
+
+    // A viewer's changes stay on their device (a password of their own typed
+    // into a shared server), so no sync was ever going to clear "1 to send".
+    #[test]
+    fn a_viewers_own_changes_are_not_to_send() {
+        let (o, ho) = member("O", "owner");
+        let (v, hv) = member("V", "user");
+        let mut cloud = std::collections::HashMap::new();
+        o.execute("INSERT INTO servers(name,host,port) VALUES('web','h',22)", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        sync_fully(&v, &hv, &mut cloud);
+        v.execute("UPDATE servers SET password='mine'", []).unwrap();
+        assert_eq!(left_to_sync(&v, &cloud), (0, 0));
+
+        v.execute("UPDATE sync_meta SET value='editor' WHERE key='share_role'", []).unwrap();
+        assert_eq!(left_to_sync(&v, &cloud), (1, 0), "an editor's do go up");
+    }
+
+    // A deletion, or an emptied secret, that waits for this device's user has
+    // come already: the panel said these were items it couldn't read.
+    #[test]
+    fn what_waits_for_an_ok_is_not_to_receive() {
+        let (o, ho) = member("O", "owner");
+        let (m, hm) = member("M", "editor");
+        let mut cloud = std::collections::HashMap::new();
+        o.execute("INSERT INTO ssh_keys(name,public_key,private_key) VALUES('k1','pub','priv'),('k2','pub','priv')", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        sync_fully(&m, &hm, &mut cloud);
+
+        a_moment_later();
+        o.execute("DELETE FROM ssh_keys WHERE name='k1'", []).unwrap();
+        o.execute("UPDATE ssh_keys SET private_key=''", []).unwrap();
+        sync_fully(&o, &ho, &mut cloud);
+        assert_eq!(left_to_sync(&m, &cloud), (0, 2), "to receive, until a sync brings them");
+        sync_fully(&m, &hm, &mut cloud);
+        assert_eq!((count(&m, "ssh_keys"), approvals::held_deletions(&m).len()), (2, 2));
+        assert_eq!(left_to_sync(&m, &cloud), (0, 0));
+
+        resolve_held(&m, &KEY, &hm, false).unwrap();
+        assert_eq!(left_to_sync(&m, &cloud), (2, 0), "kept: they go back up");
+        sync_fully(&m, &hm, &mut cloud);
+        assert_eq!(left_to_sync(&m, &cloud), (0, 0));
+    }
+
     // Past the server's own per-record limit: only a broken or hostile server
     // sends that, and it's skipped before it's decrypted.
     #[test]
@@ -7007,11 +7298,11 @@ fn ios_documents_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Strin
 #[cfg(target_os = "ios")]
 fn ios_save_export(app: &tauri::AppHandle, src: &std::path::Path, file_name: &str) -> Result<Option<String>, String> {
     let dir = ios_documents_dir(app).map_err(|e| format!("[FILE] EXPORT_COPY_FAILED: {}", e))?;
-    let stem = file_name.strip_suffix(".submarine").unwrap_or(file_name);
+    let (stem, ext) = file_name.rsplit_once('.').unwrap_or((file_name, "submarine"));
     let mut dst = dir.join(file_name);
     let mut n = 2;
     while dst.exists() {
-        dst = dir.join(format!("{} ({}).submarine", stem, n));
+        dst = dir.join(format!("{} ({}).{}", stem, n, ext));
         n += 1;
     }
     fs::copy(src, &dst).map_err(|e| format!("[FILE] EXPORT_COPY_FAILED to {:?}: {}", dst, e))?;
@@ -7758,6 +8049,10 @@ async fn setup_master_db_with(
             // anything else (and the defaults, 9600 8N1). Synced; nullable so
             // a record from an older peer still lands.
             "ALTER TABLE servers ADD COLUMN serial TEXT",
+            // The folder the remote file pane opens in (#463), NULL for the one
+            // it was last in. Synced; nullable so a record from an older peer
+            // still lands.
+            "ALTER TABLE servers ADD COLUMN start_dir TEXT",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let s = e.to_string();
@@ -7804,7 +8099,7 @@ async fn setup_master_db_with(
             "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(key_id) REFERENCES ssh_keys(id));
-             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id));
+             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, start_dir TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id));
              CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -8984,9 +9279,6 @@ async fn set_server_notes(state: tauri::State<'_, DbState>, id: i32, notes: Stri
 /// own command (like set_server_notes) so it doesn't have to be threaded
 /// through add_server / edit_server's positional parameter lists. `every`
 /// left out keeps what the server has.
-/// "At startup: Open the tab" (`auto_open`): the server's tab opens, not
-/// connected, when the profile is unlocked. Its own write, like the
-/// on-connect commands, so add_server and edit_server keep their arguments.
 /// A serial port's line settings (#451): its own write, like auto_open. The
 /// settings are checked (serial::Settings) and kept as JSON; the defaults
 /// are kept as NULL, as every other node has them.
@@ -9008,6 +9300,42 @@ async fn set_server_serial(state: tauri::State<'_, DbState>, id: i32, value: ser
     Ok(())
 }
 
+/// The folder a server's files open in, as kept in `servers.start_dir`: `None`
+/// for none (the file pane opens where it was last). A full path, or one that
+/// starts at the login's home folder (`~/www`, `www`).
+fn normalize_start_dir(dir: Option<&str>) -> Result<Option<String>, String> {
+    let Some(dir) = dir.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    if dir.len() > 4096 || dir.chars().any(char::is_control) {
+        return Err("[INPUT] BAD_START_FOLDER".into());
+    }
+    Ok(Some(dir.to_string()))
+}
+
+/// Where a server's files open (#463, `normalize_start_dir`): its own write,
+/// like the on-connect commands. The folder on this computer isn't synced: the
+/// page keeps it (src/util/startFolders.ts).
+#[tauri::command]
+async fn set_server_start_dir(state: tauri::State<'_, DbState>, id: i32, value: Option<String>, persist: Option<bool>) -> Result<(), String> {
+    let dir = normalize_start_dir(value.as_deref())?;
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    // Written only when it changes: every write stamps the server for sync.
+    let changed = conn.execute(
+        "UPDATE servers SET start_dir=?1 WHERE id=?2 AND start_dir IS NOT ?1",
+        rusqlite::params![dir, id],
+    ).map_err(|e| format!("[DATABASE] SERVER_START_FOLDER_FAILED: {}", e))?;
+    drop(conn_guard);
+    if changed > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
+/// "At startup: Open the tab" (`auto_open`): the server's tab opens, not
+/// connected, when the profile is unlocked. Its own write, like the
+/// on-connect commands, so add_server and edit_server keep their arguments.
 #[tauri::command]
 async fn set_server_auto_open(state: tauri::State<'_, DbState>, id: i32, value: bool, persist: Option<bool>) -> Result<(), String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
@@ -9314,7 +9642,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, os, terminal_theme, uuid, highlight, protocol, run_on_connect_every, auto_open, serial FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, os, terminal_theme, uuid, highlight, protocol, run_on_connect_every, auto_open, serial, start_dir FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -9347,6 +9675,9 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             // A serial port's line settings (#451), each part checked; the
             // defaults (9600 8N1) for any other node.
             "serial": serial::Settings::parse(row.get::<_, Option<String>>(30)?.as_deref()),
+            // Where its files open (#463), empty for the folder used last. A
+            // synced row can hold any text: what the form wouldn't take is none.
+            "start_dir": normalize_start_dir(row.get::<_, Option<String>>(31)?.as_deref()).ok().flatten().unwrap_or_default(),
             "jump_host_id": row.get::<_, Option<i32>>(19)?,
             // Attribution: HLC stamp (encodes last-edit time) + who last edited.
             "updated_at": row.get::<_, Option<String>>(20)?,
@@ -9575,6 +9906,89 @@ async fn add_folder(state: tauri::State<'_, DbState>, name: String, parent_id: O
     Ok(())
 }
 
+/// One saved command an import brings: a Termius snippet, or one from a file
+/// of the Library's (#456), which has tags and may be secret.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct ImportedCommand {
+    title: String,
+    content: String,
+    tags: Option<String>,
+    is_secret: bool,
+}
+
+/// The most items a profile may hold after an import. The sync server takes
+/// 5,000 at once, deletions among them, and the first sync after each start
+/// sends them all: past that the profile wouldn't sync any more.
+const MAX_ITEMS_TO_SYNC: i64 = 4_500;
+
+/// What a full sync of this profile sends: every row, and every deletion kept.
+fn items_to_sync(conn: &Connection) -> i64 {
+    SYNCED_TABLES
+        .iter()
+        .chain(&["sync_tombstones"])
+        .map(|t| conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap_or(0))
+        .sum()
+}
+
+/// Saved commands an import brings, for every server (Termius's snippets, a
+/// file's): one already in the Library with the same title and text isn't
+/// added again. All of them, or none. How many were added. `persist: false`
+/// leaves the save to the import's `persist_vault`.
+#[tauri::command]
+async fn import_commands(state: tauri::State<'_, DbState>, commands: Vec<ImportedCommand>, persist: Option<bool>) -> Result<usize, String> {
+    let added = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        add_imported_commands(conn, &commands)?
+    };
+    if added > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(added)
+}
+
+/// See `import_commands`.
+fn add_imported_commands(conn: &Connection, commands: &[ImportedCommand]) -> Result<usize, String> {
+    if commands.len() > 10_000 {
+        return Err("[VALIDATION] TOO_MANY_COMMANDS".into());
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| format!("[DATABASE] TX_BEGIN: {}", e))?;
+    let room = MAX_ITEMS_TO_SYNC - items_to_sync(&tx);
+    let mut added = 0;
+    for c in commands {
+        let title: String = c.title.chars().filter(|ch| !ch.is_control()).take(200).collect();
+        let title = title.trim();
+        if c.content.trim().is_empty() || c.content.len() > 256 * 1024 {
+            continue;
+        }
+        let have: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE title = ?1 AND content = ?2 AND COALESCE(deleted, 0) = 0)",
+                rusqlite::params![title, c.content],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("[DATABASE] COMMAND_QUERY_FAILED: {}", e))?;
+        if have {
+            continue;
+        }
+        if added as i64 >= room {
+            return Err("[VALIDATION] TOO_MANY_TO_SYNC".into());
+        }
+        // The page has made the tags fit; any that still don't are left out,
+        // the command isn't.
+        tx.execute(
+            "INSERT INTO commands (title, content, scope, is_secret, tags) VALUES (?1, ?2, NULL, ?3, ?4)",
+            rusqlite::params![title, c.content, c.is_secret, normalize_command_tags(c.tags.as_deref()).unwrap_or(None)],
+        )
+        .map_err(|e| format!("[DATABASE] COMMAND_INSERT_FAILED: {}", e))?;
+        if c.is_secret { secret_cmd_review::hold_imported(&tx, tx.last_insert_rowid(), &c.content)?; }
+        added += 1;
+    }
+    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
+    Ok(added)
+}
+
 fn require_folder(conn: &rusqlite::Connection, id: i32) -> Result<(), String> {
     let found: bool = conn
         .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1)", [id], |r| r.get(0))
@@ -9735,10 +10149,11 @@ fn normalize_command_scope(scope: Option<&str>) -> Result<Option<String>, String
 /// A command's tags, as kept in `commands.tags`: a comma-separated list,
 /// `None` for no tags. Checked and rewritten in one form: each tag is
 /// trimmed, empties are dropped, repeats (case-insensitive) collapse to
-/// the first spelling. At most 20 tags, each at most 32 chars.
+/// the first spelling. At most 20 tags, each at most 64 chars: the Library
+/// shows a tag as a folder, and `Web/Nginx/Logs` as folders in each other.
 fn normalize_command_tags(tags: Option<&str>) -> Result<Option<String>, String> {
     const MAX_TAGS: usize = 20;
-    const MAX_LEN: usize = 32;
+    const MAX_LEN: usize = 64;
     let Some(text) = tags.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -9749,7 +10164,7 @@ fn normalize_command_tags(tags: Option<&str>) -> Result<Option<String>, String> 
             continue;
         }
         if tag.chars().count() > MAX_LEN {
-            return Err("Tags must be 32 characters or fewer".into());
+            return Err("Tags must be 64 characters or fewer".into());
         }
         if out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
             continue;
@@ -9837,7 +10252,8 @@ mod command_tags_tests {
 
     #[test]
     fn limits_are_refused() {
-        assert!(n(Some(&"a".repeat(33))).is_err());
+        assert!(n(Some(&"a".repeat(64))).is_ok());
+        assert!(n(Some(&"a".repeat(65))).is_err());
         let many: Vec<String> = (0..21).map(|i| format!("t{i}")).collect();
         assert!(n(Some(&many.join(","))).is_err());
     }
@@ -9919,6 +10335,99 @@ async fn set_command_secret_tags(state: tauri::State<'_, DbState>, id: i32, is_s
         save_vault_internal(&state)?;
     }
     Ok(())
+}
+
+/// One command's new tags (`set_commands_tags`).
+#[derive(serde::Deserialize)]
+struct CommandTags {
+    id: i32,
+    tags: Option<String>,
+}
+
+/// The tags of several commands at once: a command dropped on another folder of
+/// the Library, or a folder renamed or taken away (#456; the folders are the
+/// commands' tags). All of them, or none, with one save. A command whose tags
+/// stay as they are isn't touched, so it isn't synced again. How many changed.
+#[tauri::command]
+async fn set_commands_tags(state: tauri::State<'_, DbState>, changes: Vec<CommandTags>) -> Result<usize, String> {
+    let changed = {
+        let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        retag_commands(conn, &changes)?
+    };
+    if changed > 0 {
+        save_vault_internal(&state)?;
+    }
+    Ok(changed)
+}
+
+/// See `set_commands_tags`.
+fn retag_commands(conn: &Connection, changes: &[CommandTags]) -> Result<usize, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| format!("[DATABASE] TX_BEGIN: {}", e))?;
+    let mut changed = 0;
+    for c in changes {
+        let tags = normalize_command_tags(c.tags.as_deref())?;
+        changed += tx
+            .execute("UPDATE commands SET tags=?1 WHERE id=?2 AND tags IS NOT ?1", rusqlite::params![tags, c.id])
+            .map_err(|e| format!("[DATABASE] COMMAND_UPDATE_FAILED: {}", e))?;
+    }
+    tx.commit().map_err(|e| format!("[DATABASE] TX_COMMIT: {}", e))?;
+    Ok(changed)
+}
+
+/// Save the Library's commands as a file where the user says (#456). `text` is
+/// the file as the page wrote it (src/util/commandFiles.ts), `format` "json" or
+/// "csv". Returns where it went, `None` when the dialog was closed. Only this
+/// user can read the file: it may hold commands marked secret.
+#[tauri::command]
+async fn save_commands_file(app_handle: tauri::AppHandle, format: String, text: String) -> Result<Option<String>, String> {
+    let (ext, kind) = match format.as_str() {
+        "json" => ("json", "JSON"),
+        "csv" => ("csv", "CSV"),
+        _ => return Err("[INPUT] BAD_FORMAT".into()),
+    };
+    let name = format!("submarine-commands.{ext}");
+    let write = |path: &Path| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.flush()))
+            .map_err(|e| format!("[FILE] EXPORT_WRITE_FAILED: {}", e))
+    };
+    #[cfg(mobile)]
+    {
+        // A phone's "Save to" takes a file: one in the app's own cache, gone
+        // again once it has been copied.
+        let _ = kind;
+        let dir = app_handle.path().app_cache_dir().map_err(|e| format!("No cache folder for the export: {}", e))?.join("commands-export");
+        fs::create_dir_all(&dir).map_err(|e| format!("[FILE] EXPORT_STAGE_FAILED: {}", e))?;
+        let staged = dir.join(&name);
+        let saved = match write(&staged) {
+            Err(e) => Err(e),
+            #[cfg(target_os = "android")]
+            Ok(()) => android_bridge::save_export(&app_handle, &staged, &name).await,
+            #[cfg(target_os = "ios")]
+            Ok(()) => ios_save_export(&app_handle, &staged, &name),
+        };
+        let _ = fs::remove_dir_all(&dir);
+        return saved;
+    }
+    #[cfg(desktop)]
+    {
+        let _ = app_handle;
+        // The async dialog: a blocking one would hold one of the runtime's
+        // workers for as long as it stays open.
+        let chosen = rfd::AsyncFileDialog::new().set_file_name(&name).add_filter(kind, &[ext]).save_file().await;
+        let Some(file) = chosen else { return Ok(None) };
+        write(file.path())?;
+        Ok(Some(file.path().to_string_lossy().into_owned()))
+    }
 }
 
 #[tauri::command]
@@ -25836,6 +26345,56 @@ mod client_import_tests {
     }
 
     #[test]
+    /// A file of the Library's commands (#456): their tags and secret flag come
+    /// along, and an import that would leave the profile too big to sync adds
+    /// nothing at all.
+    fn imported_commands_keep_tags_and_stop_before_a_profile_is_too_big_to_sync() {
+        use super::{add_imported_commands, retag_commands, CommandTags, ImportedCommand, MAX_ITEMS_TO_SYNC};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
+             CREATE TABLE sync_tombstones (uuid TEXT PRIMARY KEY, entity_type TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE secret_cmd_pending_review (command_id INTEGER PRIMARY KEY, content TEXT NOT NULL);",
+        )
+        .unwrap();
+        let read = || -> Vec<(String, Option<String>, bool)> {
+            conn.prepare("SELECT title, tags, is_secret FROM commands ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let list: Vec<ImportedCommand> = serde_json::from_str(
+            r#"[{"title":"flush","content":"wp cache flush","tags":" WordPress/Plugins , daily,","is_secret":true},
+                {"title":"disk","content":"df -h"}]"#,
+        )
+        .unwrap();
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 2);
+        let both = vec![("flush".to_string(), Some("WordPress/Plugins, daily".to_string()), true), ("disk".to_string(), None, false)];
+        assert_eq!(read(), both);
+
+        // Room for one more only: two don't fit, so neither is added.
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {}) INSERT INTO sync_tombstones SELECT i, 'notes', '' FROM n;",
+            MAX_ITEMS_TO_SYNC - 3
+        ))
+        .unwrap();
+        let more = |n: usize| (0..n).map(|i| ImportedCommand { title: format!("m{i}"), content: "x".into(), ..Default::default() }).collect::<Vec<_>>();
+        assert!(add_imported_commands(&conn, &more(2)).unwrap_err().contains("TOO_MANY_TO_SYNC"));
+        assert_eq!(read(), both, "all or none");
+        assert_eq!(add_imported_commands(&conn, &list).unwrap(), 0, "what is there already needs no room");
+        assert_eq!(add_imported_commands(&conn, &more(1)).unwrap(), 1);
+
+        // A folder renamed: the tags of its commands in one go, and only where they change.
+        let retag = |id: i32, tags: &str| CommandTags { id, tags: Some(tags.into()) };
+        assert_eq!(retag_commands(&conn, &[retag(1, "WP/Plugins, daily"), retag(2, "")]).unwrap(), 1);
+        assert_eq!(read()[0].1.as_deref(), Some("WP/Plugins, daily"));
+        assert!(retag_commands(&conn, &[retag(1, "x"), retag(2, &"a".repeat(65))]).is_err());
+        assert_eq!(read()[0].1.as_deref(), Some("WP/Plugins, daily"), "all or none");
+    }
+
+    #[test]
     fn json_arrays_still_import() {
         let hosts = parse_client_hosts("\n  [ {\"name\": \"box\", \"host\": \"j.example\", \"port\": 2200, \"user\": \"u\"}, {\"name\": \"box\", \"host\": \"k.example\"} ]".into()).unwrap();
         assert_eq!((hosts[0].key.as_str(), hosts[1].key.as_str()), ("0", "1"), "two rows called box keep keys of their own");
@@ -27751,7 +28310,7 @@ pub fn run() {
             accept_share, import_shared_profile, restore_personal_profile, share_set_role, share_revoke, share_leave, share_delete,
             profile_share_status, stop_sharing, profile_sync_stats, share_key_state, accept_share_key, share_replace_key, held_deletions_list, resolve_held_deletions, cloud_resume_profile, profile_copies, restore_profile_copy, folder_copy_status, folder_copy_choose, folder_copy_stop, folder_copy_now,
             set_editor_label,
-            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
+            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_start_dir, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
             get_credentials, generate_ssh_key,
             add_folder, rename_folder, delete_folder, get_folders,
             tree_moves::move_servers, tree_moves::move_folder, tree_moves::delete_tree_items,
@@ -27763,7 +28322,7 @@ pub fn run() {
             shell_sync_probe, shell_sync_preview, shell_sync_push,
             add_credential, edit_credential, delete_credential,
             add_ssh_key, edit_ssh_key, delete_ssh_key,
-            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file,
+            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file, import_commands, set_commands_tags, save_commands_file,
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,

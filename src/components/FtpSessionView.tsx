@@ -7,9 +7,10 @@ import { AiPanel } from "./ai/AiPanel";
 import { ScriptsSidePanel } from "./ScriptsTab";
 import { AI_FOCUS_EVENT, takeAiFocus } from "../util/aiEvents";
 import { IS_MOBILE } from "../util/platform";
-import SftpWorkspace, { type SftpView } from "./SftpWorkspace";
+import SftpWorkspace, { type OpenedSides, type SftpView } from "./SftpWorkspace";
 import { parseObjectList } from "../util/serverJson";
 import { readUseSshAgent } from "../util/sshAgent";
+import { readStartFolderHere } from "../util/startFolders";
 import { tk, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
@@ -48,6 +49,10 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
   const [showLog, setShowLog] = useState(false);
   // The files, or the folder mirror (a saved server's, as in an SSH tab).
   const [view, setView] = useState<SftpView>("files");
+  // Which sides have opened in this tab: the first time, each opens in the
+  // server's start folder (#463).
+  const filesOpenedRef = useRef<OpenedSides>({});
+  const startFolders = () => ({ local: readStartFolderHere(session.serverUuid), remote: session.startDir as string | undefined });
   // The AI assistant: shown or not; mounted the first time it shows, then kept
   // (a run goes on while it is hidden). The AI page's "Open the server" opens
   // it on the chat it asks for.
@@ -347,6 +352,8 @@ export default function FtpSessionView({ session, profile, displayName, onClose,
               profile={profile}
               mirrorsConfig={parseObjectList(session.mirrors)}
               view={view}
+              start={startFolders}
+              opened={filesOpenedRef}
               ftp
             />
           </div>

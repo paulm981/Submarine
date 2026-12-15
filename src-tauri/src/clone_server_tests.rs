@@ -12,7 +12,7 @@ fn db() -> rusqlite::Connection {
         "CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT,
             credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT,
             auth_type TEXT, key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT, color TEXT, notes TEXT,
-            run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, terminal_theme TEXT, highlight TEXT, protocol TEXT, serial TEXT,
+            run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, terminal_theme TEXT, highlight TEXT, protocol TEXT, serial TEXT, start_dir TEXT,
             position INTEGER NOT NULL DEFAULT 0, uuid TEXT);
          CREATE TABLE sync_tombstones(uuid TEXT PRIMARY KEY);
          CREATE TRIGGER s_ai AFTER INSERT ON servers WHEN NEW.uuid IS NULL

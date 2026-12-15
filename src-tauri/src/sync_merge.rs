@@ -18,8 +18,9 @@ use rusqlite::Connection;
 /// (their #356): a peer from before them doesn't clear a secret flag or tags.
 /// `auto_open` is a server's "At startup: Open the tab" (their #394): a peer
 /// from before it doesn't turn it off. `serial` is a serial port's line
-/// settings (their #453): a peer from before them doesn't clear them.
-pub(crate) const LATE_COLS: &[&str] = &["terminal_theme", "highlight", "scope", "protocol", "run_on_connect_every", "is_secret", "tags", "auto_open", "serial"];
+/// settings (their #453), and `start_dir` the folder a server's files open
+/// in (their #466): a peer from before them doesn't clear them.
+pub(crate) const LATE_COLS: &[&str] = &["terminal_theme", "highlight", "scope", "protocol", "run_on_connect_every", "is_secret", "tags", "auto_open", "serial", "start_dir"];
 
 /// LATE_COLS whose NULL means "not known here", and so is left out of what
 /// this device sends, as an older peer leaves it out. A server's row inserted

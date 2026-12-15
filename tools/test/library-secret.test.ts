@@ -101,8 +101,10 @@ describe("running a secret", () => {
 
 describe("a secret on screen", () => {
   it("is dots on the Library's cards and the session panel's, with no Paste and no tooltip of its text", () => {
-    const library = code(one("/src/DesktopApp.tsx"));
-    expect(library).toContain('{cmd.is_secret ? "••••••" : cmd.content}');
+    // The Library's cards are their LibraryCommands since their #465.
+    const library = code(one("/src/components/LibraryCommands.tsx"));
+    expect(library).toContain('{command.is_secret ? "••••••" : command.content}');
+    expect(library).not.toMatch(/title=\{command\.content\}|toTerminal|pasteText/);
     const panel = code(one("/src/components/CmdsPanel.tsx"));
     expect(panel).toContain('{c.is_secret ? "••••••" :');
     expect(panel).toContain('title={c.is_secret ? t("Secret command — its content is hidden.") : c.content}');
@@ -137,11 +139,11 @@ describe("what can never see a secret", () => {
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
     const body = code(libRs.slice(start, end));
-    expect(body).not.toMatch(/println!|eprintln!|dbg!|log::|tracing::|applog|app_log|\.emit\(/);
+    expect(body).not.toMatch(/println!|eprintln!|dbg!|\blog::|tracing::|applog|app_log|\.emit\(/);
   });
 
   it("the page doesn't log it either", () => {
-    for (const p of ["/src/components/CmdsPanel.tsx", "/src/util/pasteText.ts", "/src/ui/confirm.tsx", "/src/components/SecretTextarea.tsx", "/src/util/commandTags.ts"]) {
+    for (const p of ["/src/components/CmdsPanel.tsx", "/src/util/pasteText.ts", "/src/ui/confirm.tsx", "/src/components/SecretTextarea.tsx", "/src/util/commandTags.ts", "/src/components/LibraryCommands.tsx", "/src/util/commandFiles.ts", "/src/util/commandFolders.ts"]) {
       const text = code(one(p));
       // CmdsPanel's console.error calls log the error, never a command (the
       // original project's get_scripts, their #431, logs only why the

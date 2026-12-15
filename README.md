@@ -273,7 +273,9 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Import** from PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
 - **Quick connect** for a host you haven't saved yet — it is added to your root folder (with what you typed, password or key included), so remove it afterwards if you don't want it kept
 - **At startup**: a server's tab can open and connect when you unlock the profile (SSH servers), or open and wait for you to press **Connect** (any kind of server)
-- **Per-server notes** and **per-server commands** (or commands for all servers); a command can be **secret** (hidden until you show it, and run, never pasted) and carry **tags** to filter by
+- **Per-server notes** and **per-server commands** (or commands for all servers); a command can be **secret** (hidden until you show it, and run, never pasted) and carry **tags**
+- **Folders in the Library**: a tag is a folder, and `Web/Nginx` is a folder in another one. Search in one folder or in all of them, drag a command onto a folder, rename a folder with everything in it
+- **Import and export commands** as CSV or JSON, with their titles, tags and folders; commands you already have aren't added twice, and secret ones are only written to a file when you tick them
 
 ### Login methods
 
@@ -316,16 +318,15 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 
 ### SFTP file browser
 
-- Dual-pane (local on top, remote on bottom) with drag-and-drop between them
-- **Right-click the empty space** in a list for Refresh, New Folder, Select all and Copy folder path. Every right-click menu is the app's own, in the same look as the rest: text fields get Cut / Copy / Paste / Select all, selected text gets Copy, and the webview's menu (whose Reload would restart the whole app) never shows. F5 / Ctrl+R don't reload the app either
-- **Tabs or Split layout** — toggle between stacked tabs (one pane visible, more screen real-estate) and the classic split, persisted per device
-- **Per-pane filter input** — type to filter the listing live with an N/M counter, Esc to clear
-- **Multi-select with Ctrl/Shift-click** plus **Select-All button and Ctrl+A** for bulk download, move, or delete
-- **Overwrite confirmation** before clobbering an existing file (both uploads AND downloads — no more silent drag-drop clobber), with "apply to all" for batches
-- **Live edit** — double-click any remote file to open it in an editor (the one picked under Live Edit in Settings › General, or the system's text editor; it's never run); saves auto-upload back to the server
-- **Direct download** to the local folder you already have open — no folder picker every time
-- Permissions editor with a checkbox grid (chmod / chown)
-- Drag files in from your OS file manager to upload
+- Dual pane (local and remote) as **tabs, stacked, or side by side**, and the tool panel can sit on any side of the terminal or go full screen
+- **Compare** the local and the remote folder by name, size and time
+- Drag and drop between panes, from your file manager, and onto folders; **multi-select** with Ctrl/Shift-click, Select-All and Ctrl+A
+- **Archive** a selection and **extract** zip or tar files, in both panes
+- **Live edit** — double-click a remote file to open it in your editor; saves upload back automatically
+- **Overwrite confirmation** for uploads and downloads, with "apply to all" for batches
+- Per-pane filter with `*` and `?` wildcards, folder **bookmarks per server**, a **start folder** for each side in the server's settings (or the folder you used last), columns you can drag wider or narrower, an **Owner** column, a path bar with clickable parts, chmod / chown (permissions grid)
+- **Root mode through sudo** for file operations
+- **Works on servers without SFTP** (OpenWrt's Dropbear, an sshd without the SFTP subsystem): file access runs over ordinary shell commands, and the pane says "Shell"
 
 ### FTP and FTPS
 
