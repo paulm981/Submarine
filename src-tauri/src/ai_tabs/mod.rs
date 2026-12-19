@@ -2913,6 +2913,28 @@ pub async fn ai_unshare(state: tauri::State<'_, AiState>, session_id: String, ta
     Ok(())
 }
 
+/// Stop sharing several servers in one command (#356): with one AI tab, or
+/// (no `tab_id`) with any. At most MAX_SHARE_MANY. Each goes as ai_unshare
+/// takes one: what they were asked waits no more. Returns how many it went
+/// through.
+#[tauri::command]
+pub async fn ai_unshare_many(state: tauri::State<'_, AiState>, session_ids: Vec<String>, tab_id: Option<String>) -> Result<usize, String> {
+    state.unshare_each(&session_ids, tab_id.as_deref())
+}
+
+impl AiState {
+    /// Each of `session_ids` unshared, as `unshare`; none past the limit.
+    fn unshare_each(&self, session_ids: &[String], tab_id: Option<&str>) -> Result<usize, String> {
+        if session_ids.len() > MAX_SHARE_MANY {
+            return Err(format!("Stop sharing takes at most {MAX_SHARE_MANY} tabs at once."));
+        }
+        for id in session_ids {
+            self.unshare(id, tab_id, "stopped sharing");
+        }
+        Ok(session_ids.len())
+    }
+}
+
 /// Your answer on the AI's request for a server by name (ask_server): share
 /// it, once the page has opened its tab and it's connected, or not. Where
 /// several saved servers have the name, `server_id` is the one picked, and

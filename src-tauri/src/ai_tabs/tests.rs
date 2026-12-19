@@ -2401,3 +2401,33 @@ async fn share_all_open_shares_each_tab_as_share_does() {
     s.end_tab("local-1");
     assert!(s.share_each("local-1", found(&tabs)).is_err(), "an AI tab that's gone shares nothing");
 }
+
+/// Stop sharing several at once (#356): each as Unshare takes one, from one
+/// AI tab or from all, and none at all past the limit.
+#[tokio::test]
+async fn stop_sharing_many_takes_each_as_unshare_does() {
+    let s = state_without_servers();
+    s.start_tab("local-1", "Claude").unwrap();
+    s.start_tab("local-2", "Codex").unwrap();
+    for (sess, name) in [("sess-1", "web"), ("sess-2", "db"), ("sess-3", "cache")] {
+        s.share_as("local-1", sess, name, None, None).unwrap();
+        s.share_as("local-2", sess, name, None, None).unwrap();
+    }
+    let ids = |snap: &Snapshot, tab: &str| -> Vec<String> {
+        snap.tabs.iter().find(|t| t.id == tab).unwrap().servers.iter().map(|x| x.session_id.clone()).collect()
+    };
+    // From one AI tab: the other keeps them.
+    assert_eq!(s.unshare_each(&["sess-1".into(), "sess-2".into()], Some("local-1")), Ok(2));
+    let snap = s.snapshot();
+    assert_eq!(ids(&snap, "local-1"), ["sess-3"]);
+    assert_eq!(ids(&snap, "local-2"), ["sess-1", "sess-2", "sess-3"]);
+    // From every AI tab; one not shared is no error.
+    assert_eq!(s.unshare_each(&["sess-3".into(), "sess-9".into()], None), Ok(2));
+    let snap = s.snapshot();
+    assert!(ids(&snap, "local-1").is_empty());
+    assert_eq!(ids(&snap, "local-2"), ["sess-1", "sess-2"]);
+    // Past the limit, nothing is taken off.
+    let many: Vec<String> = (0..=MAX_SHARE_MANY).map(|i| format!("sess-{i}")).collect();
+    assert!(s.unshare_each(&many, None).is_err());
+    assert_eq!(ids(&s.snapshot(), "local-2"), ["sess-1", "sess-2"]);
+}

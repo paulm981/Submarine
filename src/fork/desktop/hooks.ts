@@ -4,13 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import type { TreeItems } from "../../components/SessionTree";
 import { useBroadcast } from "../../ui/broadcast";
 import { broadcastLive, shownTabs } from "./broadcastWall";
+import { shareableServers, shareWhenConnected, stopWaiting, useShareWhenConnected } from "./shareSet";
 import { useConfirm } from "../../ui/confirm";
 import { loadForkWorkspace } from "./lazy";
 import { reorderById, useTabDrag } from "../../ui/tabDrag";
 import { appHotkey } from "../../ui/terminalDock";
 import { setTabStepOrder } from "../keys";
 import { setServerSchemes } from "../../ui/terminalThemes";
-import { OPEN_SERVER } from "../../util/ai";
+import { OPEN_SERVER, SHARE_ALL_MAX } from "../../util/ai";
 import { HOME_HERE, requestHomeHere } from "../terminal/here";
 import { CLOSE_TAB_ASKING } from "../session/split";
 import { logLine } from "../../util/diagnostics";
@@ -475,8 +476,8 @@ export const useSessionTree = (o: {
   // focus lands on the first. Several at once from the tree's multi-select
   // and "Open all".
   // The servers opened (those a teammate moved held back): none, or all of
-  // `all` that are left.
-  const openServers = async (all: any[]): Promise<any[]> => {
+  // `all` that are left. `show`: the first one's tab comes to the front.
+  const openServers = async (all: any[], show = true): Promise<any[]> => {
     const list = await passMoved(all);
     if (list.length === 0) return [];
     o.setSessions((prev) => {
@@ -486,10 +487,22 @@ export const useSessionTree = (o: {
         .map(sessionFor);
       return [...prev, ...fresh];
     });
-    o.setActiveView(`session-${list[0].id}`);
+    if (show) o.setActiveView(`session-${list[0].id}`);
     // A tab that opened with the profile and waits connects now (their #394).
     for (const sid of waitingTabs(list, o.sessions, o.statuses)) window.dispatchEvent(new CustomEvent(`session-reconnect-${sid}`));
     return list;
+  };
+  // Share a set with an AI tab (#356): open the ones that aren't, and share
+  // each once it's connected (shareSet.ts). The view stays where it is.
+  useShareWhenConnected(o.statuses, o.sessions, (e) => o.addLog(`AI_SHARE: ${e}`, "error"));
+  const shareServers = async (all: any[], tabId: string) => {
+    const list = await openServers(shareableServers(all), false);
+    shareWhenConnected(tabId, list.map((server) => ({ sessionId: `session-${server.id}`, name: server.name })));
+  };
+  const unshareServers = (all: any[]) => {
+    const ids = all.map((server) => `session-${server.id}`).slice(0, SHARE_ALL_MAX);
+    stopWaiting(ids);
+    invoke("ai_unshare_many", { sessionIds: ids, tabId: null }).catch((e) => o.addLog(`AI_UNSHARE: ${e}`, "error"));
   };
   // Broadcast to a folder, or the servers picked (#218): open them, and tick
   // them in Broadcast, which turns it on and lays them out on the Wall.
@@ -555,6 +568,8 @@ export const useSessionTree = (o: {
       activeSessionId: o.activeView,
       onOpenServers: (list: any[]) => void openServers(list),
       onBroadcastServers: (list: any[]) => void broadcastServers(list),
+      onShareServers: (list: any[], tabId: string) => void shareServers(list, tabId),
+      onUnshareServers: unshareServers,
       onShowSession: (sid: string) => {
         o.setMergedSessionIds([]);
         o.setActiveView(sid);

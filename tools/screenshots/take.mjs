@@ -144,6 +144,28 @@ const shots = {
     await save(page, "broadcast-folder");
   },
 
+  // A folder shared with an AI tab in one step (#356).
+  async "ai-share-folder"() {
+    const page = await open({ "submarine-session-tree-open": "1", "submarine-session-tree-expanded-demo": "[1,2]" });
+    await page.getByText("Production", { exact: true }).first().click({ button: "right" });
+    const item = page.getByRole("button", { name: /^Share with .* \(3\)$/ }).first();
+    await item.waitFor();
+    await item.hover();
+    const menu = item.locator("xpath=ancestor::div[contains(@class, 'z-[9999]')][1]");
+    await save(page, "ai-share-folder", await around(menu, 24));
+  },
+
+  // The AI pane's ticks: which open servers the AI tab may ask about (#356).
+  async "ai-share-picks"() {
+    const page = await open({ "submarine-ai-pane-folded": "0" });
+    const toggle = page.getByRole("button", { name: /^Servers \d+\/\d+$/ });
+    await toggle.waitFor();
+    await toggle.click();
+    const picks = page.getByRole("group", { name: /^Servers shared with / });
+    await picks.waitFor();
+    await save(page, "ai-share-picks", await around(picks, 60));
+  },
+
   // Send to all: a set of commands for every Broadcast server, and who's left out.
   async "broadcast-send"() {
     const page = await open();

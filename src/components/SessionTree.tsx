@@ -15,6 +15,7 @@ import { jumpHostNote } from "../util/jumpHostNote";
 import { showKeptSessions } from "./KeptSessions";
 import { BulkItems } from "../fork/bulk/menus";
 import { broadcastable } from "../fork/desktop/broadcastWall";
+import { shareableServers } from "../fork/desktop/shareSet";
 
 // The session tree beside the main view, in the spirit of MobaXterm's
 // Sessions sidebar: every folder and server as one compact list, with the servers that have a tab open marked by their
@@ -93,7 +94,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 
 export const SessionTree = ({
   profile, servers, folders, sessions, statuses, waiting, activeSessionId,
-  onOpenServers, onBroadcastServers, onShowSession, onEditServer, onNewServer, onCloneServer,
+  onOpenServers, onBroadcastServers, onShareServers, onUnshareServers, onShowSession, onEditServer, onNewServer, onCloneServer,
   onCreateFolder, onRenameFolder, onDelete, onMove,
   side, onToggleSide, onClose,
 }: {
@@ -107,6 +108,10 @@ export const SessionTree = ({
   onOpenServers: (servers: any[]) => void;
   // Open these (SSH servers, two or more) and type to all of them (#218).
   onBroadcastServers?: (servers: any[]) => void;
+  // Share these (SSH servers) with an AI tab, opening any that aren't open
+  // and sharing each once it's connected; or stop sharing them (#356).
+  onShareServers?: (servers: any[], tabId: string) => void;
+  onUnshareServers?: (servers: any[]) => void;
   // Go to a server that's already open: its tab.
   onShowSession: (sessionId: string) => void;
   onEditServer: (server: any) => void;
@@ -124,7 +129,8 @@ export const SessionTree = ({
   const confirm = useConfirm();
   const prompt = useTextPrompt();
   // "Claude Code & Codex approval…" in the menus, while AI tools are on (#115).
-  const aiOn = useAi().enabled;
+  const ai = useAi();
+  const aiOn = ai.enabled;
   const [search, setSearch] = useState("");
   const [openOnly, setOpenOnly] = useState(readOpenOnly);
   const [expanded, setExpanded] = useState<Set<number>>(() => readExpanded(profile));
@@ -320,6 +326,22 @@ export const SessionTree = ({
     }))) return;
     onBroadcastServers(list);
   };
+
+  // Share a folder, or the servers picked, with an AI tab in one step (#356).
+  // Opening more than OPEN_MANY that aren't open is asked about first, as
+  // opening them is.
+  const shareMany = async (all: any[], tabId: string, label: string) => {
+    const list = shareableServers(all);
+    if (!onShareServers || !list.length) return;
+    const closed = list.filter((s) => !sessions.some((x) => x.serverId === s.id)).length;
+    if (closed > OPEN_MANY && !(await confirm({
+      title: `Open and share ${list.length} servers with ${label}?`,
+      message: `${closed} of them aren't open: each opens in a tab of its own, connects, and is shared once it's connected. ${label} can then ask to run commands on them: each command waits for your Allow, unless that server is set to run commands without asking.`,
+      okLabel: `Share ${list.length}`,
+    }))) return;
+    onShareServers(list, tabId);
+  };
+  const sharedIds = new Set(ai.tabs.flatMap((t) => t.servers.map((x) => x.session_id)));
 
   const pickedItems = (keys: Set<string>) => {
     const list: any[] = [];
@@ -639,6 +661,39 @@ export const SessionTree = ({
   const menuSep = <div className="my-1 border-t border-white/5" />;
   const run = (f: () => void) => () => { setMenu(null); f(); };
 
+  // Share with AI for `all` (a folder's servers, the ones picked, or one):
+  // an item for each AI tab open, and Stop sharing for those shared (#356).
+  const shareItems = (all: any[]) => {
+    if (!aiOn || !onShareServers) return null;
+    const list = shareableServers(all);
+    if (!list.length) return null;
+    const count = list.length > 1 ? ` (${list.length})` : "";
+    const shared = list.filter((s) => sharedIds.has(`session-${s.id}`));
+    return (
+      <>
+        {ai.tabs.length === 0 ? (
+          <button className={menuItem} disabled title="Start Claude Code or Codex from Home's menu first">
+            <Bot size={13} className={menuIcon} /> Share with AI{count}: start an AI tool first
+          </button>
+        ) : ai.tabs.map((t) => (
+          <button
+            key={t.id}
+            className={menuItem}
+            onClick={run(() => void shareMany(all, t.id, t.label))}
+            title={`Open any that aren't open, and share each with ${t.label} once it's connected. Each command still waits for your Allow, unless a server is set to run commands without asking.`}
+          >
+            <Bot size={13} className={menuIcon} /> Share with {t.label}{count}
+          </button>
+        ))}
+        {shared.length > 0 && onUnshareServers && (
+          <button className={menuItem} onClick={run(() => onUnshareServers(shared))} title="Stop sharing these with every AI tab">
+            <X size={13} className={menuIcon} /> Stop sharing{list.length > 1 ? ` (${shared.length})` : ""}
+          </button>
+        )}
+      </>
+    );
+  };
+
   // The "new …" items, for a folder (named) or the top level.
   const newItems = (folderId: number | null) => {
     const where = folderId != null ? ` in “${index.byId.get(folderId)?.name ?? ""}”` : "";
@@ -882,6 +937,7 @@ export const SessionTree = ({
                     <Radio size={13} className={menuIcon} /> Broadcast to all in this folder ({broadcastable(list).length})
                   </button>
                 )}
+                {shareItems(list)}
                 <button className={menuItem} onClick={run(() => toggleFolder(f.id))}>
                   <ChevronRight size={13} className={menuIcon} /> {f.open ? "Collapse" : "Expand"}
                 </button>
@@ -920,6 +976,7 @@ export const SessionTree = ({
                     <Radio size={13} className={menuIcon} /> Broadcast to {broadcastable(picked.list).length} selected
                   </button>
                 )}
+                {shareItems(pickedCount > 1 && selected.has(r.key) ? picked.list : [r.server])}
                 {!many && (
                   <button className={menuItem} onClick={run(() => onEditServer(r.server))}>
                     <Pencil size={13} className={menuIcon} /> Edit…
