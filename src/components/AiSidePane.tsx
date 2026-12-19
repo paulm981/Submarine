@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Bot, Home, Loader2, PanelRightClose, PanelRightOpen, X } from "lucide-react";
-import { AiTab, aiMarker, cardsOf, openAiTrust, shareAllOf, sharedWith, trustTargetFor, useAi, waitingFor } from "../util/ai";
+import { Bot, ChevronDown, ChevronUp, Home, Loader2, PanelRightClose, PanelRightOpen, X } from "lucide-react";
+import { AiTab, SHARE_ALL_MAX, aiMarker, cardsOf, openAiTrust, shareAllOf, sharedOf, sharedWith, trustTargetFor, useAi, waitingFor } from "../util/ai";
 import {
   PANE_MIN_WIDTH, aiStarted, aiPaneState, choosePaneAi, closePaneHere, leftView, resetAiPane, setPaneFolded, setPaneHere,
   setPaneWidth, showHomeTab, useAiPane,
@@ -310,6 +310,7 @@ export const AiSidePane = ({ v, onHome, onGoToServer }: {
         onShare={() => run("ai_share", { tabId: current.id, sessionId: v.session!.id, name: v.session!.name })}
         onUnshare={() => run("ai_unshare", { sessionId: v.session!.id, tabId: current.id })}
         onShareAll={(tabs) => run("ai_share_many", { tabId: current.id, tabs: tabs.map((t) => ({ sessionId: t.id, name: t.name })) })}
+        onUnshareMany={(ids) => run("ai_unshare_many", { sessionIds: ids, tabId: current.id })}
       />
 
       {/* Its requests, as in the AI panel. */}
@@ -339,10 +340,13 @@ export const AiSidePane = ({ v, onHome, onGoToServer }: {
 };
 
 /// Whether this tab is shared with the AI, and Share or Unshare.
-const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare, onShareAll }: {
+const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare, onShareAll, onUnshareMany }: {
   v: AiPaneView; tab: AiTab; shared: boolean; starting: boolean; onShare: () => void; onUnshare: () => void;
   onShareAll: (tabs: { id: string; name: string }[]) => void;
+  onUnshareMany: (sessionIds: string[]) => void;
 }) => {
+  // The open servers, each with a tick for whether it's shared (#356).
+  const [picking, setPicking] = useState(false);
   const btn = "shrink-0 h-6 px-2 rounded border text-[10px] font-bold uppercase tracking-wider disabled:opacity-40 disabled:pointer-events-none";
   let text: string;
   let action: React.ReactNode = null;
@@ -380,6 +384,7 @@ const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare, onShareAll }:
     text = `Nothing here is shared with ${tab.label}.`;
   }
   return (
+    <>
     <div className="shrink-0 px-3 py-1.5 flex items-center gap-2 border-b border-white/5 text-[11px] text-zinc-400">
       <span className="flex-1 min-w-0 leading-snug">{text}</span>
       {here?.allow_all && (
@@ -413,7 +418,58 @@ const ShareLine = ({ v, tab, shared, starting, onShare, onUnshare, onShareAll }:
           Share all open ({all.length})
         </button>
       )}
+      {v.shareable.length > 1 && (
+        <button
+          type="button"
+          onClick={() => setPicking((p) => !p)}
+          aria-expanded={picking}
+          title={`Choose which open servers ${tab.label} may ask to run commands on`}
+          className={`${btn} border-white/10 text-zinc-300 hover:border-primary/40 hover:text-primary flex items-center gap-1`}
+        >
+          Servers {sharedOf(v.shareable, tab).length}/{v.shareable.length}
+          {picking ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+        </button>
+      )}
       {action}
+    </div>
+    {picking && v.shareable.length > 1 && (
+      <ServerPicks tab={tab} open={v.shareable} disabled={starting} onShare={onShareAll} onUnshare={onUnshareMany} />
+    )}
+    </>
+  );
+};
+
+/// The open servers' ticks for one AI tab (#356): tick to share, untick to
+/// stop, and All or None in one command each.
+const ServerPicks = ({ tab, open, disabled, onShare, onUnshare }: {
+  tab: AiTab;
+  open: { id: string; name: string }[];
+  disabled: boolean;
+  onShare: (tabs: { id: string; name: string }[]) => void;
+  onUnshare: (sessionIds: string[]) => void;
+}) => {
+  const on = new Set(sharedOf(open, tab).map((s) => s.id));
+  const off = open.filter((s) => !on.has(s.id)).slice(0, SHARE_ALL_MAX);
+  const small = "h-6 px-2 rounded border border-white/10 text-[10px] font-bold uppercase tracking-wider text-zinc-300 hover:border-primary/40 hover:text-primary disabled:opacity-40 disabled:pointer-events-none";
+  return (
+    <div className="shrink-0 max-h-52 overflow-y-auto custom-scrollbar px-3 py-1.5 border-b border-white/5 text-[11px]" role="group" aria-label={`Servers shared with ${tab.label}`}>
+      <div className="flex items-center gap-1.5 mb-1">
+        <span className="flex-1 min-w-0 text-zinc-500 leading-snug">Ticked: {tab.label} may ask to run commands there. Each waits for your Allow, unless its server is set otherwise.</span>
+        <button type="button" className={small} disabled={disabled || off.length === 0} onClick={() => onShare(off)}>All</button>
+        <button type="button" className={small} disabled={disabled || on.size === 0} onClick={() => onUnshare([...on].slice(0, SHARE_ALL_MAX))}>None</button>
+      </div>
+      {open.map((s) => (
+        <label key={s.id} className="flex items-center gap-2 py-0.5 text-zinc-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            className="accent-primary"
+            checked={on.has(s.id)}
+            disabled={disabled}
+            onChange={() => (on.has(s.id) ? onUnshare([s.id]) : onShare([s]))}
+          />
+          <span className="truncate">{s.name}</span>
+        </label>
+      ))}
     </div>
   );
 };

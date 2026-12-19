@@ -343,6 +343,10 @@ export const aiMarker = (s: Pick<AiServer, "level" | "allow_all" | "allow_non_ro
 /// The most tabs one Share all open takes (MAX_SHARE_MANY in ai_tabs/mod.rs).
 export const SHARE_ALL_MAX = 64;
 
+/// Which of `open` (server tabs) are shared with `tab` (#356).
+export const sharedOf = <T extends { id: string }>(open: T[], tab: Pick<AiTab, "servers">): T[] =>
+  open.filter((s) => tab.servers.some((x) => x.session_id === s.id));
+
 /// What Share all open shares with `tab` (#328): the connected SSH tabs it
 /// doesn't have yet, up to SHARE_ALL_MAX. Shown only where that's more than
 /// the tab on screen, which Share already covers.
