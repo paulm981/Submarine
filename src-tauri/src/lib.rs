@@ -19970,6 +19970,7 @@ async fn serial_ports() -> Vec<serial::PortInfo> {
 /// `connection-success-{id}` (`address`: the port and its settings) or
 /// `connection-failed-{id}`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn serial_connect(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -19978,6 +19979,9 @@ async fn serial_connect(
     serial_open: tauri::State<'_, serial::Open>,
     session_id: String,
     server_id: i32,
+    // The port's name on this computer (#479), kept here by the tab: a port's
+    // name differs from one computer to another. None (or empty): the node's.
+    port: Option<String>,
 ) -> Result<(), String> {
     use std::sync::Arc;
     use std::time::Duration;
@@ -20009,8 +20013,9 @@ async fn serial_connect(
     if protocol.as_deref() != Some("serial") {
         return Err(format!("{name} isn't a serial port"));
     }
-    let port = serial::check_port_name(&host)?;
+    let port = serial::check_port_name(port.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(&host))?;
     let settings = serial::Settings::parse(settings.as_deref());
+    let typing = settings.typing();
 
     let pending = telnet_pending.inner().clone();
     let open = serial_open.inner().clone();
@@ -20057,7 +20062,7 @@ async fn serial_connect(
             return;
         }
         open.lock().await.insert(session_id.clone(), control);
-        pending.lock().await.insert(session_id.clone(), telnet::Conn { stream, route: Vec::new(), kind: telnet::Kind::Serial, generation });
+        pending.lock().await.insert(session_id.clone(), telnet::Conn { stream, route: Vec::new(), kind: telnet::Kind::Serial(typing), generation });
         log(&format!("Opened {target}."), "success");
         let _ = app.emit(&format!("connection-success-{session_id}"), serde_json::json!({"address": target, "via": null}));
     });
