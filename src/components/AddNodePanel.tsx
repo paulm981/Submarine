@@ -19,7 +19,7 @@ import { SerialLineFields, SerialPortField } from "./SerialOptionFields";
 import { StartFolderFields } from "./StartFolderFields";
 import { DEFAULT_SERIAL, type SerialSettings } from "../util/serialSettings";
 import { DEFAULT_VNC_OPTIONS, normalizeVncOptions, type VncOptions } from "../util/vncOptions";
-import { IS_MOBILE, IS_WINDOWS } from "../util/platform";
+import { IS_ANDROID, IS_IOS, IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { TAG_COLOURS, customTagColour, pickerValue } from "../util/tagColours";
 import { USUAL_PORTS, isFtp, type FtpProtocol, type ServerProtocol } from "../util/serverProtocol";
 import { startupChoice, startupFields, type StartupChoice } from "../util/startupChoice";
@@ -509,10 +509,12 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <option value="telnet" className="bg-shade-1a1a1e text-white">{t("Telnet (not encrypted)")}</option>
                 <option value="vnc" className="bg-shade-1a1a1e text-white">VNC</option>
                 <option value="ftps" className="bg-shade-1a1a1e text-white">{t("FTP or FTPS (files)")}</option>
-                {/* A phone has no serial ports: it shows one only to edit it. */}
-                {(!IS_MOBILE || isSerial) && <option value="serial" className="bg-shade-1a1a1e text-white">{t("Serial port (this computer)")}</option>}
+                {/* An iPhone has no serial ports: it shows one only to edit it. Android: USB adapters (#479). */}
+                {(!IS_IOS || isSerial) && (
+                  <option value="serial" className="bg-shade-1a1a1e text-white">{IS_ANDROID ? t("Serial port (USB adapter)") : t("Serial port (this computer)")}</option>
+                )}
               </select>
-              {isSerial && IS_MOBILE && (
+              {isSerial && IS_IOS && (
                 <p role="note" className="text-[11px] leading-snug text-zinc-400 ml-1">{t("Serial ports work in the desktop app (Windows, macOS, Linux).")}</p>
               )}
               {ftp && (
@@ -625,6 +627,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               return (
                 <div className="space-y-4">
                   <SerialPortField open={isOpen} port={newNode.host || ""} onPort={(host) => setNewNode({ ...newNode, host })} />
+                  {/* This computer's own name for it (#479), kept on this device only. */}
+                  {!IS_IOS && <SerialPortField here open={isOpen} port={newNode.serialPortHere || ""} onPort={(serialPortHere) => setNewNode({ ...newNode, serialPortHere })} />}
                   <SerialLineFields s={s} set={(patch) => setNewNode({ ...newNode, serial: { ...s, ...patch } })} />
                 </div>
               );

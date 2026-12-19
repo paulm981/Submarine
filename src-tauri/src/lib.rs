@@ -19956,10 +19956,17 @@ async fn telnet_open_terminal(
 }
 
 /// This computer's serial ports (#451), for the server form: each one's name
-/// and, for a USB adapter, what it is. None on a phone.
+/// and, for a USB adapter, what it is. On Android the USB serial adapters
+/// plugged in (#479); none on an iPhone.
 #[tauri::command]
-async fn serial_ports() -> Vec<serial::PortInfo> {
-    tauri::async_runtime::spawn_blocking(serial::list_ports).await.unwrap_or_default()
+async fn serial_ports(app: tauri::AppHandle) -> Vec<serial::PortInfo> {
+    #[cfg(target_os = "android")]
+    return serial::list_ports(&app).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(serial::list_ports).await.unwrap_or_default()
+    }
 }
 
 /// Open a serial port node (#451) in its tab: the port of this computer by
@@ -19970,6 +19977,7 @@ async fn serial_ports() -> Vec<serial::PortInfo> {
 /// `connection-success-{id}` (`address`: the port and its settings) or
 /// `connection-failed-{id}`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn serial_connect(
     app: tauri::AppHandle,
     state: tauri::State<'_, SshState>,
@@ -19978,6 +19986,9 @@ async fn serial_connect(
     serial_open: tauri::State<'_, serial::Open>,
     session_id: String,
     server_id: i32,
+    // The port's name on this computer (#479), kept here by the tab: a port's
+    // name differs from one computer to another. None (or empty): the node's.
+    port: Option<String>,
 ) -> Result<(), String> {
     use std::sync::Arc;
     use std::time::Duration;
@@ -20009,8 +20020,9 @@ async fn serial_connect(
     if protocol.as_deref() != Some("serial") {
         return Err(format!("{name} isn't a serial port"));
     }
-    let port = serial::check_port_name(&host)?;
+    let port = serial::check_port_name(port.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or(&host))?;
     let settings = serial::Settings::parse(settings.as_deref());
+    let typing = settings.typing();
 
     let pending = telnet_pending.inner().clone();
     let open = serial_open.inner().clone();
@@ -20039,11 +20051,17 @@ async fn serial_connect(
                 return;
             }
         }
-        let rt = tokio::runtime::Handle::current();
-        let name_for_open = port.clone();
-        let opened = tauri::async_runtime::spawn_blocking(move || serial::open(&name_for_open, &settings, rt))
-            .await
-            .unwrap_or_else(|e| Err(format!("Couldn't open {port}: {e}")));
+        // Android asks the user the first time an adapter is opened (#479).
+        #[cfg(target_os = "android")]
+        let opened = serial::open(&app, &port, &settings).await;
+        #[cfg(not(target_os = "android"))]
+        let opened = {
+            let rt = tokio::runtime::Handle::current();
+            let name_for_open = port.clone();
+            tauri::async_runtime::spawn_blocking(move || serial::open(&name_for_open, &settings, rt))
+                .await
+                .unwrap_or_else(|e| Err(format!("Couldn't open {port}: {e}")))
+        };
         let (stream, control) = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -20057,7 +20075,7 @@ async fn serial_connect(
             return;
         }
         open.lock().await.insert(session_id.clone(), control);
-        pending.lock().await.insert(session_id.clone(), telnet::Conn { stream, route: Vec::new(), kind: telnet::Kind::Serial, generation });
+        pending.lock().await.insert(session_id.clone(), telnet::Conn { stream, route: Vec::new(), kind: telnet::Kind::Serial(typing), generation });
         log(&format!("Opened {target}."), "success");
         let _ = app.emit(&format!("connection-success-{session_id}"), serde_json::json!({"address": target, "via": null}));
     });

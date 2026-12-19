@@ -8,6 +8,7 @@ import { readUseSshAgent } from "../util/sshAgent";
 import { tk, useT } from "../i18n";
 import NotConnected from "./NotConnected";
 import { useWaitToConnect } from "../hooks/useWaitToConnect";
+import { readSerialPortHere } from "../util/serialPortHere";
 
 // A telnet server's tab (#179). It connects — straight to the server, or
 // through the node's SSH server, asking that server's host-key and login
@@ -82,7 +83,8 @@ export default function TelnetSessionView({ session, displayName, onClose, onSta
     setBreakNote("");
     let opening: Promise<unknown>;
     if (serial) {
-      opening = invoke("serial_connect", { sessionId: session.id, serverId: session.serverId });
+      // This computer's own name for the port (#479), if it has one.
+      opening = invoke("serial_connect", { sessionId: session.id, serverId: session.serverId, port: readSerialPortHere(session.serverUuid) || null });
     } else {
       pushLog({ msg: t(NOT_ENCRYPTED), type: "warning" });
       opening = invoke("telnet_connect", { sessionId: session.id, serverId: session.serverId, useSshAgent: readUseSshAgent() });
