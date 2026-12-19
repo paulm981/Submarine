@@ -218,15 +218,20 @@ describe("a Library card's Run and Paste (L1, H5)", () => {
 });
 
 describe("the confirm box keeps Run shut until Show command (H6, H7)", () => {
-  type Opts = { revealBeforeOk?: boolean; dontAskAgain?: () => void };
-  /** confirm.tsx's confirmLocked and close, for a box with `opts` up. */
-  // `okReadyAt`: when the original project's countdown ends (their #448); 0, none.
-  const box = async (opts: Opts, revealed: boolean, okReadyAt = 0) => {
+  type Opts = { revealBeforeOk?: boolean; okTwoStep?: boolean; dontAskAgain?: () => void };
+  /** confirm.tsx's confirmLocked and close, for a box with `opts` up. The
+   *  original project's two presses (their #480, `okTwoStep`) arm on the
+   *  first; `armedAt` is when, 0 for not yet. */
+  const box = async (opts: Opts, revealed: boolean) => {
     const answers: boolean[] = [];
     const state = { opts, resolve: (v: boolean) => { answers.push(v); } };
-    const env = { state, confirmRevealed: revealed, isConfirmOkLocked, advance: (p: unknown) => p === state, dontAsk: false, okReadyAtRef: { current: okReadyAt } };
-    const fns = run<{ close: (v: boolean) => void; confirmLocked: boolean }>(await runnable(BOX, ["confirmLocked", "close"], "{ close, confirmLocked }", "confirm.tsx"), env);
-    return { ...fns, answers };
+    const armedAtRef = { current: 0 };
+    const env = {
+      state, confirmRevealed: revealed, isConfirmOkLocked, advance: (p: unknown) => p === state, dontAsk: false,
+      armedAtRef, setArmed: () => {}, OK_ARM_GRACE_MS: 400,
+    };
+    const fns = run<{ close: (v: boolean, pointer?: boolean) => void; confirmLocked: boolean }>(await runnable(BOX, ["confirmLocked", "close"], "{ close, confirmLocked }", "confirm.tsx"), env);
+    return { ...fns, answers, armedAtRef };
   };
 
   it("doesn't answer Run before the command is shown, and Cancel still answers", async () => {
@@ -248,18 +253,29 @@ describe("the confirm box keeps Run shut until Show command (H6, H7)", () => {
     expect(plain.answers).toEqual([true]);
   });
 
-  it("doesn't answer Run while the countdown runs either, and Cancel still answers", async () => {
-    const counting = await box({ revealBeforeOk: true }, true, performance.now() + 60_000);
-    counting.close(true);
-    expect(counting.answers).toEqual([]);
-    counting.close(false);
-    expect(counting.answers).toEqual([false]);
+  it("with two presses as well, the lock comes first: neither press answers before the command is shown", async () => {
+    const both = await box({ revealBeforeOk: true, okTwoStep: true }, false);
+    both.close(true);
+    both.close(true);
+    expect(both.answers).toEqual([]);
+    // Nor did a locked press arm it.
+    expect(both.armedAtRef.current).toBe(0);
+    both.close(false);
+    expect(both.answers).toEqual([false]);
+  });
+
+  it("with two presses, once shown: the first only arms, the second answers", async () => {
+    const shown = await box({ revealBeforeOk: true, okTwoStep: true }, true);
+    shown.close(true);
+    expect(shown.answers).toEqual([]);
+    shown.close(true);
+    expect(shown.answers).toEqual([true]);
   });
 
   it("disables the Run button by the same lock", () => {
     const code = BOX.replace(/\s+/g, " ");
-    // The OK button, with the original project's ref for Enter (their #420).
-    // Also off while the original project's countdown runs (their #448).
-    expect(code).toMatch(/<button onClick=\{\(\) => close\(true\)\}(?: ref=\{confirmOkRef\})? disabled=\{confirmLocked(?: \|\| okWait > 0)?\}/);
+    // The OK button, with the original project's ref for Enter (their #420)
+    // and its press from the pointer (their #480).
+    expect(code).toMatch(/<button onClick=\{\(\) => close\(true(?:, true)?\)\}(?: ref=\{confirmOkRef\})? disabled=\{confirmLocked\}/);
   });
 });

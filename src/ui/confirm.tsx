@@ -93,10 +93,13 @@ export interface ConfirmOptions {
   revealBeforeOk?: boolean;
   /** Who changed the secret command and when (#286). */
   changedNotice?: string;
-  /** Seconds the OK button stays off once the question shows, counted down
-   *  in its label: time to read before saying yes. Cancel works at once.
-   *  Use it with `safeDefault`: an off button can't take the focus. */
-  okDelaySeconds?: number;
+  /** The OK button is pressed twice: the first press arms it, and says so in
+   *  its label; the second one answers yes. For a question that shouldn't be
+   *  answered in passing. A press right after the first (a double-click,
+   *  a second tap) doesn't count. */
+  okTwoStep?: boolean;
+  /** What the armed button says, when "Press again to confirm" isn't it. */
+  okAgainLabel?: string;
 }
 
 type Resolver = (value: boolean) => void;
@@ -176,11 +179,17 @@ const CHAIN_GRACE_MS = 500;
 // on it, maybe on Discard. The keyboard answers at once.
 const UNSAVED_POINTER_GRACE_MS = 300;
 
+// After the first press of a two-step OK button, how long the second press
+// is ignored: long enough that a double-click or a double tap can't answer
+// the question it has just armed.
+const OK_ARM_GRACE_MS = 400;
+
 const sameConfirm = (a: ConfirmOptions, b: ConfirmOptions) =>
   a.title === b.title && a.message === b.message && a.okLabel === b.okLabel &&
   a.cancelLabel === b.cancelLabel && !!a.destructive === !!b.destructive &&
   a.revealableText === b.revealableText && !!a.revealBeforeOk === !!b.revealBeforeOk &&
-  a.changedNotice === b.changedNotice && a.okDelaySeconds === b.okDelaySeconds;
+  a.changedNotice === b.changedNotice && !!a.okTwoStep === !!b.okTwoStep &&
+  a.okAgainLabel === b.okAgainLabel;
 
 // A dialog comes up under the pointer of the click that asked for it, so the
 // second click of a double-click lands on the dialog: beside it, or on one of
@@ -300,32 +309,36 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
     return true;
   };
 
-  // The OK button's countdown (`okDelaySeconds`), from when the question
-  // shows: it may wait in line behind another one first. The time it ends
-  // is a ref, so the Enter handler below reads it fresh.
-  const okReadyAtRef = useRef(0);
-  const [okWait, setOkWait] = useState(0);
+  // A two-step OK button (`okTwoStep`): armed by the first press, answering
+  // yes on the second. When it was armed is a ref, so the Enter handler
+  // below reads it fresh. Each question starts unarmed: one waiting in line
+  // behind another never inherits its press.
+  const armedAtRef = useRef(0);
+  const [armed, setArmed] = useState(false);
   useLayoutEffect(() => {
-    const delay = state?.opts.okDelaySeconds ?? 0;
-    okReadyAtRef.current = performance.now() + delay * 1000;
-    setOkWait(delay);
-    if (delay <= 0) return;
-    const tick = window.setInterval(() => {
-      const left = Math.max(0, Math.ceil((okReadyAtRef.current - performance.now()) / 1000));
-      setOkWait(left);
-      if (left === 0) window.clearInterval(tick);
-    }, 250);
-    return () => window.clearInterval(tick);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    armedAtRef.current = 0;
+    setArmed(false);
   }, [state?.id]);
 
   const confirmLocked = state ? isConfirmOkLocked(state.opts, confirmRevealed) : false;
 
-  const close = (value: boolean) => {
+  /** `pointer`: the press came from the button, not from Enter. */
+  const close = (value: boolean, pointer = false) => {
+    if (!state) return;
+    // A secret command must be shown before it can be allowed (#286), from Enter too.
     if (value && confirmLocked) return;
-    // No yes while the OK button still counts down, from Enter either.
-    if (value && performance.now() < okReadyAtRef.current) return;
-    if (state && advance(state)) {
+    if (value && state.opts.okTwoStep) {
+      // The first press only arms it. A click right after that one isn't the
+      // answer either: a double-click can't get through both steps. Enter
+      // has no such wait — it is pressed once per press.
+      if (armedAtRef.current === 0) {
+        armedAtRef.current = performance.now();
+        setArmed(true);
+        return;
+      }
+      if (pointer && performance.now() - armedAtRef.current < OK_ARM_GRACE_MS) return;
+    }
+    if (advance(state)) {
       if (value && dontAsk) state.opts.dontAskAgain?.();
       state.resolve(value);
     }
@@ -576,18 +589,23 @@ export const ConfirmProvider = ({ children }: { children: React.ReactNode }) => 
                       className="px-3 h-10 sm:h-8 rounded text-[12px] font-semibold bg-white/[0.04] border border-white/10 text-zinc-300 hover:bg-white/[0.08] hover:text-white">
                 {state.opts.cancelLabel || t("Cancel")}
               </button>
-              <button onClick={() => close(true)} ref={confirmOkRef}
-                      disabled={confirmLocked || okWait > 0}
+              {/* Armed, it says so where it is read: the label changes, and
+                  a live region tells it to a screen reader. */}
+              <button onClick={() => close(true, true)} ref={confirmOkRef}
+                      disabled={confirmLocked}
                       data-default-focus={state.opts.safeDefault ? undefined : true}
+                      data-armed={armed ? "" : undefined}
+                      aria-live="polite"
                       className={`px-3 h-10 sm:h-8 rounded text-[12px] font-semibold border tabular-nums disabled:opacity-50 disabled:cursor-not-allowed ${
                         confirmLocked ? "pointer-events-none " : ""
                       }${
                         state.opts.destructive
-                          ? "bg-rose-500/15 border-rose-500/40 text-rose-300 enabled:hover:bg-rose-500/25"
-                          : "bg-primary/15 border-primary/40 text-primary enabled:hover:bg-primary/25"
+                          ? `border-rose-500/40 text-rose-300 hover:bg-rose-500/25 ${armed ? "bg-rose-500/35" : "bg-rose-500/15"}`
+                          : `border-primary/40 text-primary hover:bg-primary/25 ${armed ? "bg-primary/35" : "bg-primary/15"}`
                       }`}>
-                {state.opts.okLabel || (state.opts.destructive ? t("Delete") : t("OK"))}
-                {okWait > 0 && ` (${okWait})`}
+                {armed
+                  ? state.opts.okAgainLabel || t("Press again to confirm")
+                  : state.opts.okLabel || (state.opts.destructive ? t("Delete") : t("OK"))}
               </button>
             </div>
           </div>
