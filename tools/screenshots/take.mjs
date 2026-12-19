@@ -166,6 +166,20 @@ const shots = {
     await save(page, "ai-share-picks", await around(picks, 60));
   },
 
+  // The title bar's AI panel: which open servers each AI tab may ask about,
+  // ticked from a list as Broadcast's menu does (#363).
+  async "ai-share-panel"() {
+    const page = await open();
+    await page.getByRole("button", { name: "AI panel" }).click();
+    const panel = page.getByRole("complementary", { name: "AI panel" });
+    const toggle = panel.getByRole("button", { name: /^Servers \d+\/\d+$/ }).first();
+    await toggle.waitFor();
+    await toggle.click();
+    await panel.getByRole("group", { name: /^Servers shared with / }).waitFor();
+    const box = await panel.boundingBox();
+    await save(page, "ai-share-panel", { x: box.x, y: box.y, width: box.width, height: Math.min(box.height, 420) });
+  },
+
   // Send to all: a set of commands for every Broadcast server, and who's left out.
   async "broadcast-send"() {
     const page = await open();
