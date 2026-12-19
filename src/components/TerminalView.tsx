@@ -19,6 +19,7 @@ import { TERMINAL_READ, TERMINAL_READ_REPLY, type TerminalRead, type TerminalRea
 import { readUseLocalShell } from '../util/terminalShell';
 import { sessionLogRequest } from '../util/sessionLog';
 import { holdTerminalInput, writeTerminal } from '../util/terminalWrite';
+import { attachMacImeGuard } from '../util/xtermInput';
 import { readUseSshAgent } from '../util/sshAgent';
 import { readSendKeepalives } from '../util/sessionKeep';
 import { IS_MOBILE, IS_ANDROID, IS_IOS, IS_MAC } from '../util/platform';
@@ -1091,6 +1092,7 @@ const TerminalView = ({
       // Colours: the server's own scheme, else Settings › Terminal.
       ...Fork.xtermLook(serverId, local),
       allowProposedApi: true,
+      rescaleOverlappingGlyphs: true,
       // Inside a program that takes the mouse (vi with mouse=a, mc, htop) a
       // plain drag goes to the program, and xterm selects on Shift+drag
       // instead, as PuTTY does. A Mac has no such key by default: this turns
@@ -1573,9 +1575,12 @@ const TerminalView = ({
       if (e.inputType.startsWith("delete")) inputRef.current?.("\x7f");
       else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") inputRef.current?.("\r");
     };
+    let detachImeGuard: (() => void) | undefined;
     if (IS_ANDROID) {
       term.element?.addEventListener("keydown", onAndroidKeyDown, true);
       term.textarea?.addEventListener("input", onAndroidInput);
+    } else if (IS_MAC && !IS_IOS && term.element) {
+      detachImeGuard = attachMacImeGuard(term.element, () => Boolean(composingRef.current));
     }
 
     // ---- Copy on select / paste on right-click --------------------------------
@@ -2603,7 +2608,7 @@ const TerminalView = ({
       // Wait until the face is ready so xterm measures the real glyph width,
       // not the fallback's (a mis-measured cell leaves gaps or overlaps).
       const fonts = (document as any).fonts;
-      if (fonts?.load) fonts.load(`${size}px ${family}`).then(apply, apply);
+      if (fonts?.load) Promise.all([fonts.load(`${size}px ${family}`), fonts.load(`bold ${size}px ${family}`)]).then(apply, apply);
       else apply();
     };
     window.addEventListener('submarine-settings-changed', handleSettingsChange);
@@ -2676,6 +2681,7 @@ const TerminalView = ({
       term.textarea?.removeEventListener("compositionend", onCompositionEnd);
       term.element?.removeEventListener("keydown", onAndroidKeyDown, true);
       term.textarea?.removeEventListener("input", onAndroidInput);
+      detachImeGuard?.();
       term.textarea?.removeEventListener('focus', onTextareaFocus);
       if (inputRef.current === handleData) inputRef.current = null;
       onResizeDisposable.dispose();
