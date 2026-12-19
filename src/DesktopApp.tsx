@@ -3781,7 +3781,7 @@ function DesktopApp() {
           <Fork.DesktopAiSide v={aiPaneView} isMobile={isMobile} sessions={sessions} setActiveView={setActiveView} />
           <Fork.DesktopSessionTree tree={tree} side="right" isMobile={isMobile} />
           <Fork.PingPanel /><Fork.BulkTransfer sessions={sessions} statuses={sessionStatuses} />
-          <Fork.DesktopAiPanel open={aiOpen} onClose={() => setAiOpen(false)} sessions={sessions} setActiveView={setActiveView} />
+          <Fork.DesktopAiPanel open={aiOpen} onClose={() => setAiOpen(false)} sessions={sessions} setActiveView={setActiveView} shareable={aiPaneView.shareable} />
         </div>
         </Suspense>
       )}

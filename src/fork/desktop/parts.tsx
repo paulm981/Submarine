@@ -255,14 +255,17 @@ export const DesktopAiSide = ({ v, isMobile, sessions, setActiveView }: {
 };
 
 /** The AI panel (the title bar's AI button), while AI tools are on. */
-export const DesktopAiPanel = ({ open, onClose, sessions, setActiveView }: {
+export const DesktopAiPanel = ({ open, onClose, sessions, setActiveView, shareable }: {
   open: boolean; onClose: () => void; sessions: { id: string }[]; setActiveView: (view: string) => void;
+  /** The connected SSH tabs, for its list of what to share (#363). */
+  shareable?: { id: string; name: string }[];
 }) => {
   const ai = useAi();
   if (!open || !ai.enabled) return null;
   return (
     <AiPanel
       snap={ai}
+      shareable={shareable}
       onClose={onClose}
       onGoToServer={(sid) => { if (sessions.some(x => x.id === sid)) setActiveView(sid); }}
     />

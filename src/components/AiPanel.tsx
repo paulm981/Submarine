@@ -1,7 +1,8 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Bot, Check, ChevronDown, ChevronRight, Clock, Loader2, ShieldAlert, Square, X, Zap } from "lucide-react";
-import { AiDone, AiPending, AiRunning, AiServerAsk, AiServerCandidate, AiSnapshot, cardsOf, openServerTab, pickFrom, serverTarget, copyCard, followLimit, followSoFar, passwordAsk, runnerWarning, suggestPattern, STEERED_BY_OUTPUT, nonRootGrant } from "../util/ai";
+import { Bot, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Loader2, ShieldAlert, Square, X, Zap } from "lucide-react";
+import { AiDone, AiPending, AiRunning, AiServerAsk, AiServerCandidate, AiSnapshot, cardsOf, openServerTab, pickFrom, serverTarget, copyCard, followLimit, followSoFar, passwordAsk, runnerWarning, sharedOf, suggestPattern, STEERED_BY_OUTPUT, nonRootGrant } from "../util/ai";
+import { ServerPicks } from "./AiServerPicks";
 import { formatBytes } from "../fork/bulk/plan";
 import { HIDDEN_CONTROLS } from "../util/fileName";
 import { WILDCARD_WARNING } from "./AiTrust";
@@ -721,8 +722,14 @@ const DoneRow = ({ d }: { d: AiDone }) => {
   );
 };
 
-export const AiPanel = ({ snap, onClose, onGoToServer }: { snap: AiSnapshot; onClose: () => void; onGoToServer: (sessionId: string) => void }) => {
+export const AiPanel = ({ snap, onClose, onGoToServer, shareable = [] }: {
+  snap: AiSnapshot; onClose: () => void; onGoToServer: (sessionId: string) => void;
+  /** The open SSH tabs that are connected, for the list of what to share (#363). */
+  shareable?: { id: string; name: string }[];
+}) => {
   const [error, setError] = useState<string | null>(null);
+  // The AI tab whose list of servers to share is open, as Broadcast's menu (#363).
+  const [picking, setPicking] = useState<string | null>(null);
   const run = (cmd: string, args: Record<string, unknown>) => {
     setError(null);
     invoke(cmd, args).catch((e) => setError(String(e)));
@@ -753,7 +760,8 @@ export const AiPanel = ({ snap, onClose, onGoToServer }: { snap: AiSnapshot; onC
 
         {/* The AI tabs, what each has, and Stop. */}
         {snap.tabs.map((t) => (
-          <div key={t.id} className="px-3 py-2 border-b border-white/5 flex items-start gap-2">
+          <div key={t.id}>
+          <div className="px-3 py-2 border-b border-white/5 flex items-start gap-2">
             <Bot size={13} className="mt-0.5 shrink-0 text-zinc-400" />
             <div className="flex-1 min-w-0">
               <div className="font-semibold text-zinc-200">{t.label}</div>
@@ -803,6 +811,18 @@ export const AiPanel = ({ snap, onClose, onGoToServer }: { snap: AiSnapshot; onC
                 )}
               </div>
             </div>
+            {shareable.length > 0 && (
+              <NoFocusButton
+                onPick={() => setPicking((p) => (p === t.id ? null : t.id))}
+                title={`Choose which open servers ${t.label} may ask to run commands on`}
+                className={`shrink-0 h-6 px-2 rounded border text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
+                  picking === t.id ? "border-primary/50 text-primary" : "border-white/10 text-zinc-300 hover:border-primary/40 hover:text-primary"
+                }`}
+              >
+                Servers {sharedOf(shareable, t).length}/{shareable.length}
+                {picking === t.id ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+              </NoFocusButton>
+            )}
             <NoFocusButton
               onPick={() => run("ai_tab_stop", { tabId: t.id })}
               title={`Stop: share nothing more with ${t.label}, and cancel what it asked for`}
@@ -810,6 +830,16 @@ export const AiPanel = ({ snap, onClose, onGoToServer }: { snap: AiSnapshot; onC
             >
               <Square size={9} /> Stop
             </NoFocusButton>
+          </div>
+          {picking === t.id && shareable.length > 0 && (
+            <ServerPicks
+              tab={t}
+              open={shareable}
+              disabled={false}
+              onShare={(tabs) => run("ai_share_many", { tabId: t.id, tabs: tabs.map((x) => ({ sessionId: x.id, name: x.name })) })}
+              onUnshare={(ids) => run("ai_unshare_many", { sessionIds: ids, tabId: t.id })}
+            />
+          )}
           </div>
         ))}
 
