@@ -27,7 +27,7 @@ import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from
 import { forgetSerialPortHere, readSerialPortHere, writeSerialPortHere } from "./util/serialPortHere";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { useIsNarrow } from "./hooks/useViewport";
-import { IS_MOBILE } from "./util/platform";
+import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
 import { BG_COLOR_KEY, PRIMARY_COLOR_KEY, applyTheme, readBackgroundColor, readPrimaryColor } from "./util/appTheme";
@@ -3996,7 +3996,8 @@ function DesktopApp() {
               }
             }
             // A serial port's name on this computer (#479): this device's own; none for anything else.
-            if (!IS_MOBILE) {
+            // Android has USB adapters; an iPhone has no ports (its form has no field for it).
+            if (!IS_IOS) {
               try {
                 const uuid = (await invoke<any[]>("get_servers")).find((s) => s.id === savedId)?.uuid;
                 if (uuid) writeSerialPortHere(uuid, isSerial ? newNode.serialPortHere || "" : "");
