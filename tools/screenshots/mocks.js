@@ -11,8 +11,8 @@ const now = Date.now();
 const ago = (mins) => new Date(now - mins * 60000).toISOString();
 
 const folders = [
-  { id: 1, name: "Production", parent_id: null, color: null, uuid: "f-1" },
-  { id: 2, name: "Staging", parent_id: null, color: null, uuid: "f-2" },
+  { id: 1, name: "Production", parent_id: null, color: "#ef4444", icon: "shield", uuid: "f-1" },
+  { id: 2, name: "Staging", parent_id: null, color: "#f59e0b", icon: "flask", uuid: "f-2" },
 ];
 
 const server = (id, name, host, folder_id, extra = {}) => ({
@@ -27,9 +27,9 @@ const server = (id, name, host, folder_id, extra = {}) => ({
 const servers = [
   server(1, "web1", "192.0.2.11", 1, { autostart: true }),
   server(2, "web2", "192.0.2.12", 1, { autostart: true }),
-  server(3, "db1", "192.0.2.21", 1, { autostart: true, os: "debian" }),
+  server(3, "db1", "192.0.2.21", 1, { autostart: true, os: "debian", icon: "database", color: "#22c55e" }),
   server(4, "build", "203.0.113.5", null, { os: "rocky" }),
-  server(5, "staging-api", "203.0.113.40", 2),
+  server(5, "staging-api", "203.0.113.40", 2, { icon: "rocket", color: "#a855f7" }),
 ];
 // For timing many terminals at once (perf.mjs): `mock-servers` in
 // localStorage adds that many more servers, each opening by itself.

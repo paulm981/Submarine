@@ -48,10 +48,10 @@ It's the original project's Broadcast and Wall, with small hooks that tick, pin 
 
 ### Organize them
 
-<img src="docs/screenshots/fork/highlighting-and-tree.png" alt="The session tree beside a terminal: folders, servers with OS badges, and highlighted log output" width="900" />
+<img src="docs/screenshots/fork/highlighting-and-tree.png" alt="The session tree beside a terminal: a Production folder with a red shield and a Staging folder with an orange flask, db1 with a green database icon, staging-api with a purple rocket, servers with OS badges, and highlighted log output" width="900" />
 
 - **A session tree** beside the terminal, with search. It holds folders and servers (SSH, Remote Desktop, VNC and telnet), and you manage it with drag and drop, rename, move and delete. **Show only open** (the eye button) narrows it to the servers you have open.
-- **OS badges** on servers, and a badge for each server that isn't SSH.
+- **OS badges** on servers, and a badge for each server that isn't SSH. A folder or server given its own icon and colour (its edit panel) shows them in the tree too, as on the Servers page ([#373](https://github.com/paulm981/Submarine/issues/373)).
 - **Ping** a server from its right-click menu in the tree or the grid, while it reboots, say. A small panel shows each answer and its time, when the server stopped answering and came back, and whether its SSH port answers yet. A quiet sound plays when you can log in again. It's a plain connection to the port, so it works where ping is blocked; behind a jump host it checks from the jump host, over a connection you already have open. Since a tab's connection through a jump host now closes when the tab drops ([#388](https://github.com/SinaXhpm/submarine/pull/388)), Ping keeps its own hold on the jump host connection it checks through, for as long as it keeps checking and 45 seconds after. So a server whose tab was the only one through that jump host is still checked while it reboots. Locking the profile lets the hold go at once (`ping.rs`, [#283](https://github.com/paulm981/Submarine/issues/283)).
 
 ### Bring your sessions with you
@@ -92,7 +92,7 @@ A first test, off by default. To try it, install Claude Code or Codex, turn on *
       <br/><sub><b>The AI panel</b>: one card for a command on three servers, a copy, and a log being followed</sub>
     </td>
     <td width="50%" valign="top" align="center">
-      <img src="docs/screenshots/fork/ai-levels.png" alt="Claude Code & Codex approval for the server web1: the four levels, Ask every time, Run my allowed commands, ask for the rest (chosen), Run commands that only read, ask before changes, and Run anything, just log it with its warning, then the always-allow and always-ask lists" />
+      <img src="docs/screenshots/fork/ai-levels.png" alt="Claude Code & Codex approval for the server web1: the four levels, Ask every time, Run my allowed commands, ask for the rest (chosen), Run commands that only read, ask before changes, and Run anything, just log it with its warning, then the always-allow list with its starter rules (System & Logs, Docker, Network) and the always-ask list" />
       <br/><sub><b>How much the AI may run without asking</b>, per server, folder or every server</sub>
     </td>
   </tr>
