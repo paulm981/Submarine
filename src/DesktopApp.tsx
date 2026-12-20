@@ -55,6 +55,7 @@ import { CommandScope, parseCommandScope, scopeToJson } from "./util/commandScop
 import CommandScopePicker from "./components/CommandScopePicker";
 import type { HeldDeletion } from "./components/HeldDeletions";
 import { ScriptsTab, type ScriptItem, type ScriptsTabHandle } from "./components/ScriptsTab";
+import { forgetAllMirrorRuns, forgetMirrorRuns } from "./util/mirrorRuns";
 import { forgetScriptRun, forgetScriptRuns } from "./util/sftpScript";
 import { isFtp, serverProtocol, type ServerProtocol } from "./util/serverProtocol";
 import { DEFAULT_SERIAL, SERIAL_ROW_PORT, serialOf } from "./util/serialSettings";
@@ -693,6 +694,7 @@ function DesktopApp() {
         clearTabName(sessId);
         clearOscTitle(sessId);
         forgetScriptRun(sessId);
+        forgetMirrorRuns(sessId);
         setActiveView(prev => (prev === sessId ? START_VIEW : prev));
         // Purge the closing session from broadcast state so a stale id doesn't
         // linger in the target set (would let a user re-enable broadcast and
@@ -1432,6 +1434,7 @@ function DesktopApp() {
     setTabNames({});
     setOscTitles({});
     forgetScriptRuns();
+    forgetAllMirrorRuns();
     setActiveView(START_VIEW);
     setServers([]); setCredentials([]); setSshKeys([]); setFolders([]); setCommands([]); setNotes([]); setLibraryScripts([]);
     // The next profile numbers its servers from 1 too, so anything kept by

@@ -768,14 +768,16 @@ async fn push(app: &tauri::AppHandle, sftp: &russh_sftp::client::SftpSession, jo
     let ended = if tree.is_dir {
         crate::sftp_upload_dir(app.clone(), app.state(), job.session_id.clone(), plan.source.clone(), dest.clone(), Some(plan.replace), None, None).await
     } else {
-        crate::sftp_upload_file(app.clone(), app.state(), job.session_id.clone(), plan.source.clone(), join_remote(&dest, &name), Some(plan.replace), None).await
+        crate::sftp_upload_file(app.clone(), app.state(), job.session_id.clone(), plan.source.clone(), join_remote(&dest, &name), Some(plan.replace), None).await.map(|()| None)
     };
     let there = join_remote(shown, &name);
     let mut out = Outcome { to, ..Outcome::default() };
     match ended {
-        Ok(()) => {
+        Ok(left_out) => {
             out.copied = tree.files;
             out.bytes = tree.bytes;
+            // What the upload itself left out (the original project's #498).
+            out.notes.extend(left_out);
         }
         Err(e) => match ended_by(e, || {
             if tree.is_dir {
@@ -791,7 +793,7 @@ async fn push(app: &tauri::AppHandle, sftp: &russh_sftp::client::SftpSession, jo
             }
         },
     }
-    if out.end == End::Done && tree.links_skipped > 0 {
+    if out.end == End::Done && tree.links_skipped > 0 && !out.notes.iter().any(|n| n.contains("link")) {
         out.notes.push(format!("{} left out: links aren't followed on this computer", if tree.links_skipped == 1 { "1 link".to_string() } else { format!("{} links", tree.links_skipped) }));
     }
     out
@@ -899,7 +901,7 @@ async fn pull_folder(
         Err(None) => return Outcome::stopped(to),
         Err(Some(why)) => return Outcome::failed_saying("Couldn't go through the folder on the server.", why),
     }
-    let crate::DownloadTree { mut files, total_bytes, skipped_names } = tree;
+    let crate::DownloadTree { mut files, total_bytes, skipped_names, skipped_links } = tree;
     if let Some(why) = over_limits(files.len() as u64, total_bytes) {
         return Outcome::failed(why);
     }
@@ -943,7 +945,7 @@ async fn pull_folder(
         }
     }
     out.skipped = skipped;
-    out.notes = [crate::skipped_names_note(skipped_names), crate::downloads::autorun_skipped_note(autorun), crate::downloads::case_twins_note(twins)]
+    out.notes = [crate::left_out_note(skipped_names, skipped_links, &[]), crate::downloads::autorun_skipped_note(autorun), crate::downloads::case_twins_note(twins)]
         .into_iter()
         .flatten()
         .collect();
