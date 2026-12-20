@@ -9,7 +9,10 @@
 //!   uses one).
 //! - E4. In a shared profile, a password saved reaches everyone in it: the
 //!   tick starts off, and a line under it says so. The original project does
-//!   this now (lib.rs, `goes_to_members`; their #496), so it's theirs.
+//!   this now (lib.rs, `goes_to_members`; their #496), except for a viewer,
+//!   whose changes stay on their device. The fork counts a viewer too
+//!   (`reaches_members`): the owner can make them an editor, and what they
+//!   saved then goes up with their next sync, without their choosing it.
 //! - A typed password is saved only if the server is still the one it was
 //!   typed for (`save_fingerprint`): in a shared profile someone else can
 //!   change it while you log in, linking it to a saved login other servers
@@ -177,6 +180,12 @@ pub(crate) async fn check_terminal_server(ssh: &crate::SshState, terminal_id: &s
         }
     }
     Ok(())
+}
+
+/// Whether a password saved in the open profile may reach other people (E4):
+/// in any shared profile, a viewer's too.
+pub(crate) fn reaches_members(conn: &Connection) -> bool {
+    crate::approvals::profile_is_shared(conn)
 }
 
 #[cfg(test)]
@@ -383,12 +392,22 @@ mod tests {
     }
 
     #[test]
+    fn a_viewers_saved_password_counts_as_reaching_members() {
+        let conn = db();
+        assert!(!reaches_members(&conn), "a profile of one's own");
+        conn.execute("INSERT INTO sync_meta(key,value) VALUES('share_id','s1'), ('share_role','user')", []).unwrap();
+        assert!(crate::approvals::is_viewer(&conn));
+        assert!(reaches_members(&conn), "a viewer can be made an editor");
+    }
+
+    #[test]
     fn the_hooks_are_in_place() {
         let lib = include_str!("lib.rs");
         for (hook, times, place) in [
             ("SaveTarget::for_vnc_server(", 1, "vnc_open's save target (E3)"),
             ("secret_policy::VNC_NO_SAVED_LOGIN", 1, "vnc_open's log (E3)"),
             ("secret_policy::save_fingerprint(", 1, "SaveTarget::for_server"),
+            ("secret_policy::reaches_members(conn)", 1, "SaveTarget::for_server (E4)"),
             ("secret_policy::save_typed_password(conn, &to, password)", 1, "save_prompted_password"),
             ("secret_policy::note_terminal_server(&state, &session_id, &terminal_id)", 2, "open_terminal and telnet_open_terminal"),
             ("secret_policy::check_terminal_server(&ssh, &terminal_id, server_id)", 1, "type_saved_password"),

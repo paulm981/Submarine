@@ -681,3 +681,35 @@ fn a_jump_host_deleted_by_a_sync_leaves_its_servers_refusing_to_go_direct() {
     let d_app: i64 = d.query_row("SELECT id FROM servers WHERE name='app'", [], |r| r.get(0)).unwrap();
     assert!(crate::jump_gone::refuse(&d, d_app).is_err(), "no jump host it can find: refused");
 }
+
+// The same, with the jump host deleted the way the app deletes it
+// (tree_moves::unlink_jump_hosts clears the links first), and the server's own
+// edit arriving with the deletion or after it: the server goes on sending the
+// jump host's uuid, so the other device still won't go direct.
+#[test]
+fn a_jump_host_deleted_in_the_app_leaves_its_servers_refusing_to_go_direct_elsewhere() {
+    for edit_after in [false, true] {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('bastion','b',22)", []).unwrap();
+        a.execute(
+            "INSERT INTO servers(name,host,port,jump_host_id) VALUES('app','a',22,(SELECT id FROM servers WHERE name='bastion'))",
+            [],
+        )
+        .unwrap();
+        let (c, hc) = device("C");
+        apply_remote_records(&c, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hc).unwrap();
+        let bastion: i64 = a.query_row("SELECT id FROM servers WHERE name='bastion'", [], |r| r.get(0)).unwrap();
+        if !edit_after {
+            a.execute("UPDATE servers SET host='a2' WHERE name='app'", []).unwrap();
+        }
+        crate::tree_moves::unlink_jump_hosts(&a, &[bastion]).unwrap();
+        a.execute("DELETE FROM servers WHERE id=?1", [bastion]).unwrap();
+        apply_remote_records(&c, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hc).unwrap();
+        if edit_after {
+            a.execute("UPDATE servers SET host='a2' WHERE name='app'", []).unwrap();
+            apply_remote_records(&c, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hc).unwrap();
+        }
+        let app_id: i64 = c.query_row("SELECT id FROM servers WHERE name='app'", [], |r| r.get(0)).unwrap();
+        assert!(crate::jump_gone::refuse(&c, app_id).is_err(), "edit after the deletion: {edit_after}");
+    }
+}

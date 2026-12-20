@@ -18417,7 +18417,7 @@ impl SaveTarget {
         let db_state = app.state::<DbState>();
         let guard = db_state.conn.lock().ok()?;
         let conn = guard.as_ref()?;
-        let to_members = goes_to_members(conn);
+        let to_members = secret_policy::reaches_members(conn); // fork (E4): a viewer can be made an editor
         let fingerprint = secret_policy::save_fingerprint(conn, server_id)?;
         Some(Self { server_id, generation: db_state.generation_now(), keys_tried: false, to_members, fingerprint, vnc: false })
     }

@@ -125,7 +125,10 @@ fn read_server(db: &DbState, server_id: i32) -> Result<Server, String> {
             },
         )
         .map_err(|_| "Server not found".to_string())?;
-    s.refused = crate::jump_gone::reason(conn, i64::from(server_id));
+    // A move this device hasn't allowed isn't followed either (approvals.rs),
+    // as a terminal's connect doesn't (lib.rs, `check_way_to`).
+    s.refused = crate::jump_gone::reason(conn, i64::from(server_id))
+        .or_else(|| crate::approvals::refuse_held_move(conn, i64::from(server_id)).err());
     Ok(s)
 }
 
@@ -484,6 +487,29 @@ mod tests {
             s.refused.as_deref(),
             Some("db-01's jump host (web-gw) was deleted, so Submarine won't connect it directly without asking.")
         );
+    }
+
+    #[test]
+    fn a_server_whose_move_is_held_isnt_pinged() {
+        let (conn, _h) = crate::sync_engine_tests::device("a");
+        conn.execute("INSERT INTO servers(id, name, host, port, uuid) VALUES (1, 'db-01', 'new.example', 22, 'u1')", []).unwrap();
+        crate::approvals::create_schema(&conn).unwrap();
+        crate::approvals::hold_returned(&conn, "u1", "old.example:22").unwrap();
+        let db = crate::DbState {
+            conn: std::sync::Arc::new(std::sync::Mutex::new(Some(conn))),
+            master_key: Default::default(),
+            salt: Default::default(),
+            db_path: Default::default(),
+            active_profile: Default::default(),
+            hlc: Default::default(),
+            generation: Default::default(),
+            sync_cursor: Default::default(),
+            profile_lock: Default::default(),
+            closing: Default::default(),
+            saved_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(crate::NOT_SAVED)),
+        };
+        let refused = read_server(&db, 1).unwrap().refused.unwrap_or_default();
+        assert!(refused.contains("hasn't allowed the change"), "{refused}");
     }
 
     #[test]
