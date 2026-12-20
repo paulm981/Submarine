@@ -441,7 +441,7 @@ Download from the **[latest release](https://github.com/paulm981/Submarine/relea
 | macOS (Apple silicon) | `Submarine-macos-arm64.dmg` or `.app.zip`, in the releases the Mac build has been added to (see [Builds on GitHub](#builds-on-github)), or [build it on your Mac](#builds-on-github) |
 | Debian / Ubuntu / Mint | `Submarine-linux-amd64.deb` — `sudo apt install ./Submarine-linux-amd64.deb` |
 | Fedora / RHEL / openSUSE | `Submarine-linux-x86_64.rpm` — `sudo dnf install ./Submarine-linux-x86_64.rpm` |
-| Arch / Manjaro / EndeavourOS | `Submarine-linux-x86_64.pkg.tar.zst` — `sudo pacman -U Submarine-linux-x86_64.pkg.tar.zst` |
+| Arch / Manjaro / EndeavourOS | `Submarine-linux-x86_64.pkg.tar.zst` — `sudo pacman -U Submarine-linux-x86_64.pkg.tar.zst`. In releases after v0.6.0-fork.3 the package inside is named `submarine-ssh`: say yes when pacman asks to remove `submarine` |
 | Any Linux | `Submarine-linux-x86_64.AppImage` — `chmod +x` and double-click |
 
 The Windows `.exe` installs for the current user and needs no administrator rights; `/S` installs silently and `/D=<folder>` (last on the line) picks the folder.
