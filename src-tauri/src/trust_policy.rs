@@ -89,7 +89,7 @@ pub(crate) fn offer_client_certificate(path: &str, cert: &Certificate, log: impl
 /// know, and the changed-key warning would follow. A list that leaves the
 /// trusted kind out entirely is logged.
 pub(crate) fn keep_known_kinds_first(
-    db: &std::sync::Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
+    db: &std::sync::Mutex<Option<rusqlite::Connection>>,
     host: &str,
     port: u16,
     preferred: &mut russh::Preferred,
@@ -337,6 +337,19 @@ mod tests {
         assert!(matches!(at(OnFile::Changed, None, &good), HostKeyCheck::Refused(_)));
     }
 
+    // The app trusts another key than the one in a good certificate: a
+    // terminal shows the changed-key prompt with the key inside it, which it
+    // saves if accepted (ssh_manager::key_shown).
+    #[test]
+    fn a_certificates_key_is_what_the_prompt_shows() {
+        let c = cert(&key(), &["h"], (now() - 60, now() + 60), CertType::Host);
+        let inner = PublicKey::from(c.public_key().clone());
+        let shown = crate::ssh_manager::key_shown(&PublicKeyOrCertificate::from(c)).expect("a key to show");
+        assert_eq!(host_key_fingerprint(&shown), host_key_fingerprint(&inner));
+        let k = key();
+        assert_eq!(crate::ssh_manager::key_shown(&plain(k.public_key())).as_ref(), Some(k.public_key()));
+    }
+
     #[test]
     fn a_client_certificate_outside_its_window_isnt_offered() {
         let ca = key();
@@ -496,7 +509,7 @@ mod tests {
             include_str!("lib.rs"),
             &[
                 ("try_config_identities", "trust_policy::offer_client_certificate(", 1),
-                ("client_config_for_target", "trust_policy::keep_known_kinds_first(", 1),
+                ("ask_for_trusted_host_keys", "trust_policy::keep_known_kinds_first(", 1),
             ],
         );
         // The one check for terminals and monitoring alike: the app's keys
@@ -506,7 +519,11 @@ mod tests {
         assert_hooks(
             "ssh_manager.rs",
             ssh_manager,
-            &[("check_host_key", "crate::trust_policy::app_first(", 1), ("check_server_key", "pin_vouched_key(self, offered);", 1)],
+            &[
+                ("check_host_key", "crate::trust_policy::app_first(", 1),
+                ("check_server_key", "pin_vouched_key(self, offered);", 1),
+                ("check_server_key", "key_shown(offered)", 1),
+            ],
         );
         crate::fork_hooks::assert_in_order(
             "ssh_manager.rs",

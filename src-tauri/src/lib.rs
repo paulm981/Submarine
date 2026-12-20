@@ -14994,7 +14994,6 @@ fn client_config_for_target(
 ) -> russh::client::Config {
     let mut config = build_ssh_client_config();
     ask_for_trusted_host_keys(&mut config.preferred, db, host, port, trust, host_key_algorithms, log);
-    trust_policy::keep_known_kinds_first(db, host, port, &mut config.preferred, log); // fork (#43)
     config
 }
 
@@ -15024,6 +15023,7 @@ pub(crate) fn ask_for_trusted_host_keys(
     }
     prefer_known_host_keys(preferred, &families);
     apply_host_key_algorithms(preferred, trust.is_some_and(|t| t.has_cas()), host_key_algorithms, log);
+    trust_policy::keep_known_kinds_first(db, host, port, preferred, log); // fork (#43): terminals and monitoring
 }
 
 /// Host-key algorithms for a host. With a CA to check them, certificates of

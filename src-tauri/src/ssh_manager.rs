@@ -1406,7 +1406,7 @@ impl client::Handler for ClientHandler {
         // The key itself (none for a host certificate), as the prompt shows it
         // and the app keeps it. The algorithm is its own: `ssh-rsa` for any
         // RSA key.
-        let shown = plain_host_key(offered).map(|key| (key.algorithm().to_string(), host_key_fingerprint(key)));
+        let shown = key_shown(offered).map(|key| (key.algorithm().to_string(), host_key_fingerprint(&key))); // fork (#43): a certificate's key too
         if let Some((key_type, fp_str)) = &shown {
             log(&format!("Server offered key ({key_type}): {fp_str}"), "info");
         }

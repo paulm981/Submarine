@@ -696,7 +696,7 @@ async fn run_poller(
                     continue;
                 }
             }
-            let _turn = tokio::select! { _ = &mut stop_rx => break, turn = jump_turn(&app, jump.as_ref()) => turn }; // fork: one login at a time per jump host
+            let turn = tokio::select! { _ = &mut stop_rx => break, turn = jump_turn(&app, jump.as_ref()) => turn }; // fork: one login at a time per jump host
             let connected = tokio::select! {
                 _ = &mut stop_rx => break,
                 // Saved anew while it connects: start over, the new way.
@@ -706,6 +706,7 @@ async fn run_poller(
                     connect_for_monitor(&db, &target, jump.as_ref(), connect_timeout, use_agent),
                 ) => r,
             };
+            drop(turn); // fork: not held through the wait before a retry
             match connected {
                 Ok((h, through)) => {
                     handle = Some(h);

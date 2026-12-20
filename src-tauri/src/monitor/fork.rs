@@ -14,7 +14,8 @@ use super::*;
 /// A turn in the jump host's login queue (multiexec.rs), the same one the
 /// terminals and any ProxyJump chain through it wait in, so a jump host
 /// isn't sent more logins at once than its MaxStartups lets in. Its queue is
-/// its address (hop_policy::queue_key). Held for the whole connect.
+/// its address (hop_policy::queue_key). Held for the whole connect, and let
+/// go before the wait for a retry (run_poller).
 pub(super) async fn jump_turn(app: &AppHandle, jump: Option<&Target>) -> Option<tokio::sync::OwnedSemaphorePermit> {
     let key = crate::hop_policy::queue_key(&jump?.auth.host, jump?.auth.port);
     crate::multiexec::login_turn_until_dropped(app, &key).await
@@ -141,6 +142,7 @@ mod hook_tests {
                 ("", "pub(crate) use fork::*;", 1),
                 ("", "refuse_server_channels!();", 1),
                 ("run_poller", "jump_turn(&app, jump.as_ref())", 1),
+                ("run_poller", "drop(turn);", 1),
             ],
         );
         // Before the connect it guards.
@@ -148,7 +150,7 @@ mod hook_tests {
             "monitor.rs",
             include_str!("../monitor.rs"),
             "run_poller",
-            &["jump_turn(&app, jump.as_ref())", "connect_for_monitor(&db, &target, jump.as_ref()"],
+            &["jump_turn(&app, jump.as_ref())", "connect_for_monitor(&db, &target, jump.as_ref()", "drop(turn);", "match connected {"],
         );
     }
 }

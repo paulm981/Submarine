@@ -106,6 +106,19 @@ pub(crate) fn pin_vouched_key(h: &ClientHandler, offered: &PublicKeyOrCertificat
     }
 }
 
+/// The key a server's host key check shows and logs: the key itself, or the
+/// key inside a certificate. A certificate a known_hosts CA vouches for, but
+/// whose key isn't the one this app trusts for the server, gets the
+/// changed-key prompt with that key (trust_policy::app_first), so a
+/// reinstalled server can be accepted again; the original project never asks
+/// about a certificate, and dropped the connection there without a word.
+pub(crate) fn key_shown(offered: &PublicKeyOrCertificate) -> Option<PublicKey> {
+    match offered {
+        PublicKeyOrCertificate::Certificate(cert) => Some(PublicKey::from(cert.public_key().clone())),
+        PublicKeyOrCertificate::PublicKey { key, .. } => Some(key.clone()),
+    }
+}
+
 /// The same host-key question already on screen for another session: wait
 /// for its answer instead of asking again. `Ok(asker)`: this session asks
 /// (nobody else is, or the other went unanswered); `Err(answer)`: what
