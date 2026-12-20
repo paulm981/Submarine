@@ -1172,7 +1172,8 @@ fn col_kind(table: &str, col: &str) -> ColKind {
         ("servers" | "rdp_links", "port") => ColKind::Int32,
         ("servers", "proxy_port") => ColKind::OptionalInt32,
         ("servers", "autostart" | "auto_open" | "position" | "run_on_connect_every") => ColKind::OptionalInt,
-        ("highlight_rules", "match_case" | "bold" | "underline" | "enabled" | "position") => ColKind::OptionalInt,
+        // NOT NULL from the start (highlight.rs): every app sends them.
+        ("highlight_rules", "match_case" | "bold" | "underline" | "enabled" | "position") => ColKind::Int32,
         ("commands", "is_secret") | ("scripts", "keep_going") => ColKind::OptionalInt,
         ("servers", "tunnels" | "mirrors") => ColKind::ObjectList,
         _ => ColKind::Text,
@@ -1519,8 +1520,6 @@ fn repair_links(conn: &Connection, fixups: Vec<FkFixup>) {
         }
         if let Err(e) = fixed {
             eprintln!("[SYNC] fk fixup skipped {}.{} uuid={}: {}", f.table, f.fk_col, f.uuid, e);
-        } else {
-            jump_gone::after_fixup(conn, id.is_none(), &f.table, &f.fk_col, &f.uuid);
         }
     }
 }
@@ -1841,9 +1840,7 @@ fn apply_tombstone(conn: &Connection, rec: &SyncRecord) -> Result<(), String> {
             // Unlink what points at it first: those links would block the
             // delete (a folder that still holds a server on this device) or
             // be left dangling. A local repair, like the fixup pass: the merge
-            // guard keeps the triggers from stamping it as an edit. (A server
-            // that went through it as its jump host is noted once the batch
-            // is in: jump_gone::note_lost.)
+            // guard keeps the triggers from stamping it as an edit.
             for sql in remember_links_sql(spec.table, "?1", "?2") {
                 conn.execute(&sql, rusqlite::params![id, rec.uuid]).map_err(|e| format!("[SYNC] TOMB_LINKS: {e}"))?;
             }
@@ -5750,6 +5747,7 @@ mod sync_engine_tests {
              INSERT INTO commands(title,content) VALUES('t','ls');
              INSERT INTO notes(title,body) VALUES('n','b');
              INSERT INTO scripts(title,body) VALUES('x','get a');
+             INSERT INTO highlight_rules(pattern,kind) VALUES('err','error');
              INSERT INTO monitor_configs(node_id,enabled_metrics,custom_metrics) VALUES((SELECT id FROM servers WHERE name='s'),'[\"cpu\"]','[]');",
         )
         .unwrap();
@@ -5760,7 +5758,7 @@ mod sync_engine_tests {
             }
         }
         let recs = collect_local_records(&a, &KEY, "").unwrap();
-        for spec in ENTITIES {
+        for spec in ENTITIES.iter().filter(|s| s.table != "rdp_links") { // fork: those become servers (rdp_links.rs)
             let rec = recs.iter().rev().find(|r| r.entity_type == spec.table).unwrap();
             let (b, hb) = device("B");
             apply_remote_records(&b, &KEY, &recs, &hb).unwrap();

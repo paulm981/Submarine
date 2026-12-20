@@ -78,8 +78,8 @@ pub(crate) fn merge_batch(tx: &Connection, key: &[u8; 32], records: &[&SyncRecor
     // more on a server here is held too (ai/trust.rs): each server's AI
     // policy as it is before the merge, to compare with after it.
     let ai_before = if shared { ai_tabs::trust::before_sync(tx) } else { None };
-    // Each server's jump host before the merge: one the merge deletes leaves
-    // the servers behind it refusing to go direct (jump_gone.rs).
+    // Each server's jump host before the merge: the logins of one the merge
+    // deletes take no more tabs (jump_gone::forget_gone).
     let jumps_before = jump_gone::links_before(tx);
     for spec in ENTITIES {
         let watch = shared && approvals::watches(spec.table);
@@ -141,7 +141,7 @@ pub(crate) fn merge_batch(tx: &Connection, key: &[u8; 32], records: &[&SyncRecor
     for (table, uuid, before) in &watched {
         approvals::hold_changes(tx, table, uuid, before.as_ref())?;
     }
-    jump_gone::note_lost(tx, &jumps_before).map_err(|e| format!("[SYNC] JUMP_GONE: {e}"))?;
+    jump_gone::forget_gone(tx, &jumps_before);
     // Everything in place: hold each server whose AI policy the merge
     // loosened, until this device's user allows it.
     if let Some(before) = ai_before {

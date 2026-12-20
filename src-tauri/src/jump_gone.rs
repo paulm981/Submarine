@@ -14,6 +14,11 @@
 //! The note counts only while the server has no jump host: one picked since
 //! (by its form, or by a sync that brought one) is used as normal. Saving the
 //! server's form clears it, and so does **Connect directly**.
+//!
+//! A jump host deleted on another device is the original project's to note
+//! now (lib.rs, `LOST_LINKS` and `refuse_lost_jump_host`, their #496): this
+//! device's own note is for one deleted here. `reason` reads both, so the tab
+//! offers the same two choices either way.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -34,7 +39,7 @@ fn ensure(conn: &Connection) -> Result<(), String> {
 
 /// Before jump host `jump_id` is deleted here: each server that goes through
 /// it is noted, with its name. (A deletion from another device is noted by
-/// `note_lost`.)
+/// the original project's sync: `reason`.)
 pub(crate) fn note_behind(conn: &Connection, jump_id: i64) -> Result<(), String> {
     // Its logins that tabs share take no more tabs (jump_pool.rs).
     crate::jump_pool::forget_saved(jump_id);
@@ -49,21 +54,8 @@ pub(crate) fn note_behind(conn: &Connection, jump_id: i64) -> Result<(), String>
     .map_err(db("JUMP_GONE_NOTE_FAILED"))
 }
 
-/// A server (by its sync id) that came in from another device with a jump
-/// host this device doesn't have, so its link was left empty. Its name isn't
-/// known here. A note already made, with the name, stays.
-pub(crate) fn note_unresolved(conn: &Connection, server_uuid: &str) -> Result<(), String> {
-    ensure(conn)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO jump_hosts_gone(server_id, jump_name) SELECT id, '' FROM servers WHERE uuid = ?1",
-        params![server_uuid],
-    )
-    .map(|_| ())
-    .map_err(db("JUMP_GONE_NOTE_FAILED"))
-}
-
 /// Each server's jump host before a sync merge: the server, the jump host
-/// and its name. See `note_lost`.
+/// and its name. See `forget_gone`.
 pub(crate) fn links_before(conn: &Connection) -> Vec<(i64, i64, String)> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT s.id, s.jump_host_id, COALESCE(j.name, '') FROM servers s JOIN servers j ON j.id = s.jump_host_id WHERE s.id <> j.id",
@@ -75,31 +67,17 @@ pub(crate) fn links_before(conn: &Connection) -> Vec<(i64, i64, String)> {
         .unwrap_or_default()
 }
 
-/// After a sync merge: each server whose jump host the merge deleted is
-/// noted, with its name, whatever order the records came in (a server's own
-/// record can clear its link before the jump host's deletion is applied).
-pub(crate) fn note_lost(conn: &Connection, before: &[(i64, i64, String)]) -> Result<(), String> {
-    if before.is_empty() {
-        return Ok(());
-    }
-    // The jump hosts the merge deleted: their logins that tabs share take no
-    // more tabs (jump_pool.rs).
+/// After a sync merge: the jump hosts it deleted, of those in `before`
+/// (`links_before`): their logins that tabs share take no more tabs
+/// (jump_pool.rs). The servers behind them are refused by the original
+/// project's note of the lost link (lib.rs, `LOST_LINKS`; their #496), which
+/// `reason` reads too.
+pub(crate) fn forget_gone(conn: &Connection, before: &[(i64, i64, String)]) {
     for (_, jump, _) in before {
         if !conn.query_row("SELECT EXISTS(SELECT 1 FROM servers WHERE id = ?1)", params![jump], |r| r.get::<_, bool>(0)).unwrap_or(true) {
             crate::jump_pool::forget_saved(*jump);
         }
     }
-    ensure(conn)?;
-    let mut stmt = conn
-        .prepare(
-            "INSERT OR REPLACE INTO jump_hosts_gone(server_id, jump_name)
-             SELECT ?1, ?3 WHERE EXISTS(SELECT 1 FROM servers WHERE id = ?1) AND NOT EXISTS(SELECT 1 FROM servers WHERE id = ?2)",
-        )
-        .map_err(db("JUMP_GONE_NOTE_FAILED"))?;
-    for (server, jump, name) in before {
-        stmt.execute(params![server, jump, name]).map_err(db("JUMP_GONE_NOTE_FAILED"))?;
-    }
-    Ok(())
 }
 
 /// The note goes: the server's form was saved, or the user chose to connect
@@ -145,7 +123,9 @@ pub(crate) fn reason(conn: &Connection, server_id: i64) -> Option<String> {
     match (jump_id, noted) {
         (_, Some(jump)) => Some(message(&name, &jump)),
         (Some(_), None) => Some(message(&name, "")),
-        (None, None) => None,
+        // Deleted on another device: the original project's note (their
+        // #496), in their words.
+        (None, None) => crate::refuse_lost_jump_host(conn, server_id).err(),
     }
 }
 
@@ -188,17 +168,6 @@ fn connect_directly(conn: &Connection, server_id: i64) -> Result<(), String> {
     )
     .map(|_| ())
     .map_err(db("JUMP_GONE_DIRECT_FAILED"))
-}
-
-/// After the sync's repair pass set a link (lib.rs, repair_links):
-/// a server that came with a jump host this device doesn't have
-/// (`unresolved`) isn't connected directly without asking.
-pub(crate) fn after_fixup(conn: &Connection, unresolved: bool, table: &str, fk_col: &str, uuid: &str) {
-    if unresolved && table == "servers" && fk_col == "jump_host_id" {
-        if let Err(e) = note_unresolved(conn, uuid) {
-            eprintln!("[SYNC] jump host note skipped uuid={}: {}", uuid, e);
-        }
-    }
 }
 
 /// "Resume all"'s answer (lib.rs, monitor_resume_all) once it has started
@@ -284,18 +253,22 @@ mod tests {
     }
 
     #[test]
-    fn one_that_came_in_from_another_device_without_its_jump_host_is_refused() {
+    fn one_whose_jump_host_was_deleted_on_another_device_is_refused_too() {
         let conn = vault();
-        conn.execute("UPDATE servers SET jump_host_id = NULL WHERE id = 3", []).unwrap();
-        note_unresolved(&conn, "u3").unwrap();
-        assert_eq!(refuse(&conn, 3).unwrap_err(), "[JUMP_GONE] web-01's jump host was deleted, so Submarine won't connect it directly without asking.");
-        // A note with the name isn't replaced by one without.
-        note_behind(&conn, 1).unwrap();
-        note_unresolved(&conn, "u2").unwrap();
-        conn.execute("UPDATE servers SET jump_host_id = NULL WHERE id = 2", []).unwrap();
-        assert!(refuse(&conn, 2).unwrap_err().contains("(web-gw)"));
-        clear(&conn, 2).unwrap();
-        assert!(refuse(&conn, 2).is_ok());
+        // What the original project's sync leaves (lib.rs, LOST_LINKS).
+        conn.execute_batch(crate::LOST_LINKS).unwrap();
+        conn.execute_batch(
+            "UPDATE servers SET jump_host_id = NULL WHERE id = 3;
+             INSERT INTO lost_links(tab, uuid, col, ref_uuid) VALUES ('servers', 'u3', 'jump_host_id', 'gone');",
+        )
+        .unwrap();
+        let err = refuse(&conn, 3).unwrap_err();
+        assert!(err.starts_with("[JUMP_GONE] The jump host web-01 went through was deleted on another device."), "{err}");
+        // Connect directly: asked, so it may, and the original project's
+        // check agrees.
+        connect_directly(&conn, 3).unwrap();
+        assert!(refuse(&conn, 3).is_ok());
+        assert!(crate::refuse_lost_jump_host(&conn, 3).is_ok());
     }
 
     // Every hook into this file from the original project's code is where it
@@ -305,7 +278,6 @@ mod tests {
     fn the_hooks_are_in_place() {
         use crate::fork_hooks::assert_hooks;
         let mut lib = vec![
-            ("repair_links", "jump_gone::after_fixup(conn, id.is_none(), &f.table, &f.fk_col, &f.uuid)", 1),
             ("set_server_jump_host", "jump_gone::clear(", 1),
             ("monitor_resume_all", "jump_gone::resume_skipped_line(&name, &e)", 1),
             ("monitor_resume_all", "jump_gone::resume_skipped(&db_state, skipped)", 1),
@@ -323,7 +295,7 @@ mod tests {
         assert_hooks(
             "sync_merge.rs",
             include_str!("sync_merge.rs"),
-            &[("merge_batch", "jump_gone::links_before(", 1), ("merge_batch", "jump_gone::note_lost(", 1)],
+            &[("merge_batch", "jump_gone::links_before(", 1), ("merge_batch", "jump_gone::forget_gone(", 1)],
         );
         assert_hooks("monitor.rs", include_str!("monitor.rs"), &[("run_poller", "jump_gone::reason(", 1)]);
         assert_hooks("ping.rs", include_str!("ping.rs"), &[("read_server", "jump_gone::reason(", 1)]);

@@ -666,10 +666,11 @@ fn a_jump_host_deleted_by_a_sync_leaves_its_servers_refusing_to_go_direct() {
         .query_row("SELECT jump_host_id FROM servers WHERE name='app'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(dangling, None, "the link must be cleared, not left dangling");
-    // ...and C won't connect it directly without asking (jump_gone.rs).
+    // ...and C won't connect it directly without asking (jump_gone.rs, by the
+    // original project's note of the lost link, their #496).
     let app_id: i64 = c.query_row("SELECT id FROM servers WHERE name='app'", [], |r| r.get(0)).unwrap();
     let refused = crate::jump_gone::refuse(&c, app_id).unwrap_err();
-    assert!(refused.starts_with("[JUMP_GONE] app's jump host (bastion) was deleted"), "{refused}");
+    assert!(refused.starts_with("[JUMP_GONE] The jump host app went through was deleted on another device"), "{refused}");
     // A device that never had the bastion gets 'app' with a jump host it
     // can't find: refused too, without the name.
     let (d, hd) = device("D");

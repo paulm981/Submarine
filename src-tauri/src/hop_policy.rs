@@ -679,7 +679,7 @@ mod tests {
         assert_hooks(
             "jump_gone.rs",
             include_str!("jump_gone.rs"),
-            &[("note_behind", "crate::jump_pool::forget_saved(", 1), ("note_lost", "crate::jump_pool::forget_saved(", 1)],
+            &[("note_behind", "crate::jump_pool::forget_saved(", 1), ("forget_gone", "crate::jump_pool::forget_saved(", 1)],
         );
         // The speed tests of a shared login run with the fork's tests there.
         assert_hooks("ssh_manager/fork_tests.rs", include_str!("ssh_manager/fork_tests.rs"), &[("", "mod jump_share;", 1)]);
