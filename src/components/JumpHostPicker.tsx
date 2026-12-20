@@ -63,7 +63,9 @@ export const JumpHostPicker = ({ value, onChange, servers, folders, selfId, dire
   const closedText = selected
     ? `${selected.name} (${selected.host})`
     : value
-      ? (lost && lost.id !== selfId ? t("{name} (not an SSH server)", { name: lost.name }) : t("(deleted server)"))
+      ? (!lost ? t("(deleted server)")
+        : (lost.protocol ?? "ssh") !== "ssh" ? t("{name} (not an SSH server)", { name: lost.name })
+        : `${lost.name} (${lost.host})`)
       : directLabel;
 
   const pick = (id: string) => {

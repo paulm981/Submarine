@@ -17209,7 +17209,7 @@ async fn initiate_connection(
         reach_retry = true;
         match &route {
             ConnectRoute::Proxy { socks5, host: p_host, port: p_port } => {
-                let saved = dial::Proxy::of_row(Some(if *socks5 { "socks5" } else { "http" }), p_host.as_deref(), Some(i64::from(*p_port))); // fork: the route chosen once (connect_route)
+                let saved = dial::Proxy::of_row(Some(if *socks5 { "socks5" } else { "http" }), p_host.as_deref(), Some(i64::from(*p_port))).and_then(|p| askable(p, &host)); // fork: the route chosen once (connect_route)
                 let proxy = match saved.and_then(|p| p.ok_or_else(|| "The proxy isn't set up".to_string())) {
                     Ok(p) => p,
                     Err(err_msg) => {
@@ -29155,7 +29155,7 @@ fn resolve_node_auth_for_monitor(
         passphrase,
         proxy_type,
         proxy_host: proxy_host.filter(|s| !s.is_empty()),
-        proxy_port: proxy_port.map(|p| p as u16),
+        proxy_port: proxy_port.and_then(|p| u16::try_from(p).ok()), // fork: a port that isn't one is the usual one, as a terminal has it
         via_agent: auth_type == "agent",
         card: server_card_choice(conn, node_id),
         jump,

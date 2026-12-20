@@ -51,6 +51,18 @@ pub(crate) enum ConnectRoute {
     Direct,
 }
 
+/// `proxy`, unless it's an HTTP proxy and `host` is one it can't be asked
+/// for (`http_connect_host_ok`): that's said once, not retried, as no try
+/// can change it.
+pub(crate) fn askable(proxy: Option<dial::Proxy>, host: &str) -> Result<Option<dial::Proxy>, String> {
+    match &proxy {
+        Some(p) if p.kind == dial::ProxyKind::Http && !http_connect_host_ok(host) => {
+            Err(format!("'{}' can't be asked of an HTTP proxy: a host has no spaces or control characters.", host.escape_debug()))
+        }
+        _ => Ok(proxy),
+    }
+}
+
 /// The route for a server saved with this jump host and proxy, and the
 /// ~/.ssh/config `target` its address resolved to. The server's own jump
 /// host or proxy wins over the config's (`ConfigTarget::proxy` logs that).
@@ -220,6 +232,25 @@ pub(crate) async fn first_hop_route(spec: &str, depth: usize) -> Option<diagnose
 mod connect_route_tests {
     use super::*;
 
+    #[test]
+    fn a_proxy_port_that_isnt_one_is_the_usual_port() {
+        for (saved, socks, http) in [(Some(70000), 1080, 8080), (Some(0), 1080, 8080), (Some(-1), 1080, 8080), (None, 1080, 8080), (Some(3128), 3128, 3128)] {
+            let route = |kind| connect_route(None, kind, Some("px".into()), saved, &mut target(None));
+            assert_eq!(route("socks5"), ConnectRoute::Proxy { socks5: true, host: Some("px".into()), port: socks }, "{saved:?}");
+            assert_eq!(route("http"), ConnectRoute::Proxy { socks5: false, host: Some("px".into()), port: http }, "{saved:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_an_http_proxy_cant_be_asked_for_is_refused_once() {
+        let proxy = |kind| Some(dial::Proxy { kind, host: "px".into(), port: 8080 });
+        assert!(askable(proxy(dial::ProxyKind::Http), "bad host").unwrap_err().contains("can't be asked of an HTTP proxy"));
+        assert_eq!(askable(proxy(dial::ProxyKind::Http), "web.example").unwrap(), proxy(dial::ProxyKind::Http));
+        // SOCKS5 takes the name as it is; no proxy, nothing to ask.
+        assert_eq!(askable(proxy(dial::ProxyKind::Socks5), "bad host").unwrap(), proxy(dial::ProxyKind::Socks5));
+        assert_eq!(askable(None, "bad host").unwrap(), None);
+    }
+
     /// `web` as ~/.ssh/config would give it, with this proxy line.
     fn target(proxy: Option<ssh_config::Proxy>) -> ConfigTarget {
         ConfigTarget::apply("web", 22, "", Some(ssh_config::HostConfig { proxy, ..Default::default() }))
@@ -323,6 +354,7 @@ mod hook_tests {
                 ("run", "diagnose_connect", 1),
                 ("initiate_connection", "valid_port(port)?", 1),
                 ("connect_jump_host", "ConfigTarget::resolve_jump_host(", 1),
+                ("initiate_connection", ".and_then(|p| askable(p, &host))", 1),
             ],
         );
     }
