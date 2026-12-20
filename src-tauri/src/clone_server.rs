@@ -14,8 +14,8 @@ pub(crate) fn clone_server_row(conn: &rusqlite::Connection, id: i32) -> Result<i
         .map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
     let result = (|| {
         let affected = conn.execute(
-            "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, terminal_theme, highlight, protocol, serial, start_dir)
-             SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, terminal_theme, highlight, protocol, serial, start_dir
+            "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, terminal_theme, highlight, protocol, serial, start_dir, rdp_gateway, rdp_gateway_credential_id)
+             SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, run_on_connect_every, jump_host_id, terminal_theme, highlight, protocol, serial, start_dir, rdp_gateway, rdp_gateway_credential_id
              FROM servers WHERE id = ?1",
             rusqlite::params![id],
         ).map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
