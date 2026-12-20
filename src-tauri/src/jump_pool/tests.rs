@@ -196,6 +196,7 @@ async fn the_key_holds_who_logs_in_where_and_how() {
         save_to: None,
         via_agent: false,
         card: None,
+        proxy: None,
     };
     let base = || hop("alice", Some("pw"), None, "jump1");
     let by_card = |addr: &str| crate::Hop { card: Some(crate::netcard::test_card(&[addr])), ..base() };
@@ -209,6 +210,7 @@ async fn the_key_holds_who_logs_in_where_and_how() {
         ("key", k(&hop("alice", Some("pw"), Some("KEY A"), "jump1"), Via::Direct, true)),
         ("saved jump host", k(&hop("alice", Some("pw"), None, "jump2"), Via::Direct, true)),
         ("route", k(&base(), Via::Command("nc %h %p".into()), true)),
+        ("through a proxy", k(&base(), Via::Proxy("socks5|px.example|1080".into()), true)),
         ("hop before", k(&base(), Via::Through(7), true)),
         ("agent setting", k(&base(), Via::Direct, false)),
         ("network card", k(&by_card("10.0.0.5"), Via::Direct, true)),

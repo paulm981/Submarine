@@ -269,7 +269,7 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Tag colours and icons** on every server, so production and staging are never confused
 - **Five server types**: SSH, FTP and FTPS, Telnet, VNC and RDP — one list, one vault
 - **Cards or a list**: each server shows its kind of connection, its login and port, and a dot when its tab is open
-- **Jump hosts and proxies** per server: another saved server as a jump host, or a SOCKS5 or HTTP proxy
+- **Jump hosts and proxies** per server: another saved server as a jump host (reached through its own proxy, if it has one), or a SOCKS5 or HTTP proxy
 - **Import** from PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
 - **Quick connect** for a host you haven't saved yet — it is added to your root folder (with what you typed, password or key included), so remove it afterwards if you don't want it kept
 - **At startup**: a server's tab can open and connect when you unlock the profile (SSH servers), or open and wait for you to press **Connect** (any kind of server)

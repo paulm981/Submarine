@@ -165,6 +165,8 @@ pub(crate) enum Via<'a> {
     Direct,
     /// Through this ProxyCommand.
     Command(&'a str),
+    /// Through the SOCKS5 or HTTP proxy saved with the jump host.
+    Proxy(&'a crate::dial::Proxy),
     /// Through the hop before it.
     Previous,
 }
@@ -268,6 +270,12 @@ pub(crate) fn pool_key(hop: &crate::Hop, via: Option<crate::jump_pool::Via>, use
     Some(crate::jump_pool::Key::new(via, queue_key(&hop.target.host, hop.target.port), user.to_string(), hop.cache_id.clone(), cred))
 }
 
+/// A hop reached through `proxy`, as the pool tells routes apart: by the
+/// proxy's kind, address and port.
+fn through_proxy(proxy: &crate::dial::Proxy) -> crate::jump_pool::Via {
+    crate::jump_pool::Via::Proxy(format!("{}|{}|{}", proxy.kind.saved(), proxy.host, proxy.port))
+}
+
 /// A turn to log in to `hop`, a hop of `ctx`'s route, from the moment its
 /// transport opens until its login is over (drop it then); or, for an SSH
 /// terminal tab, another tab's login to the same jump host to share
@@ -288,6 +296,7 @@ pub(crate) async fn hop_turn<'a>(ctx: &'a crate::HopCtx<'a>, hop: &crate::Hop, v
     let via = match via {
         Via::Direct => Some(crate::jump_pool::Via::Direct),
         Via::Command(c) => Some(crate::jump_pool::Via::Command(c.to_string())),
+        Via::Proxy(p) => Some(through_proxy(p)),
         Via::Previous => locked(&share.last_login).map(crate::jump_pool::Via::Through),
     };
     let Some(key) = pool_key(hop, via, ctx.use_agent) else {
@@ -415,7 +424,7 @@ pub(crate) async fn hop_channel_within<H: russh::client::Handler>(
     port: u16,
     limit: std::time::Duration,
 ) -> Result<crate::tunnel::DrainedChannelStream, String> {
-    let open = via.channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0);
+    let open = via.channel_open_direct_tcpip(crate::dial::bare_host(host).to_string(), u32::from(port), "127.0.0.1", 0); // an IPv6 address in brackets too
     // A shared login that can't open one, in time or at all, is unhealthy
     // and takes no more tabs (#237): no answer, no room on it (resource
     // shortage), or gone. Its tabs reconnect onto the key's other logins. A
@@ -441,6 +450,18 @@ pub(crate) async fn hop_channel_within<H: russh::client::Handler>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_proxy_is_a_route_of_its_own() {
+        use crate::dial::{Proxy, ProxyKind};
+        let p = |kind, host: &str, port| super::through_proxy(&Proxy { kind, host: host.into(), port });
+        let socks = p(ProxyKind::Socks5, "px.example", 1080);
+        assert!(socks == p(ProxyKind::Socks5, "px.example", 1080));
+        for other in [p(ProxyKind::Http, "px.example", 1080), p(ProxyKind::Socks5, "py.example", 1080), p(ProxyKind::Socks5, "px.example", 1081)] {
+            assert!(socks != other);
+        }
+        assert!(socks != crate::jump_pool::Via::Direct, "not the login dialled from here");
+    }
+
     use super::*;
     use crate::ssh_test_server::{client_over, connect, TestClient, TestServer};
     use russh::client;
@@ -637,7 +658,7 @@ mod tests {
             &[
                 ("config_jump_chain", "hop_policy::refuse_tokens(", 1),
                 ("config_jump_chain", "hop_policy::hop_turn(", 1),
-                ("reach_hop", "hop_policy::hop_turn(", 3),
+                ("reach_hop", "hop_policy::hop_turn(", 4),
                 ("hop_channel", "hop_policy::hop_channel_within(", 1),
                 ("login_hop", "hop_policy::JUMP_LOGIN_DEADLINE", 2),
                 ("login_hop", "hop_policy::JUMP_ASKS_UNASKED", 1),
@@ -646,7 +667,7 @@ mod tests {
                 // the shared window; the route keeps its leases.
                 ("config_jump_chain", "hop_policy::HopTurn::Shared(h) => { chain.push(h); continue }", 1),
                 ("reach_hop", "hop_policy::HopTurn::Shared(h) => { chain.push(h); return Ok(chain) }", 1),
-                ("reach_hop", "hop_policy::HopTurn::Shared(h) => return Ok(vec![h])", 2),
+                ("reach_hop", "hop_policy::HopTurn::Shared(h) => return Ok(vec![h])", 3),
                 ("config_jump_chain", "let mut chain: Vec<hop_policy::HopHandle>", 1),
                 ("", "Output = Result<Vec<hop_policy::HopHandle>, String>", 1),
                 ("connect_jump_host", "-> Result<Vec<hop_policy::HopHandle>, String>", 1),

@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ChevronDown, Search } from "lucide-react";
 import { folderOptions, FolderRow } from "../util/folderPath";
+import { useT } from "../i18n";
 
 // The server form's "Jump via" (#102): a search box over the profile's SSH
 // servers, since a plain drop-down of hundreds of them can only be scrolled.
@@ -26,6 +27,7 @@ export const JumpHostPicker = ({ value, onChange, servers, folders, selfId, dire
   directLabel: string;
   label: string;
 }) => {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
@@ -55,7 +57,14 @@ export const JumpHostPicker = ({ value, onChange, servers, folders, selfId, dire
   // Row 0 is "Direct", then the servers.
   const rowCount = shown.length + 1;
   const selected = options.find((o) => String(o.id) === value);
-  const closedText = selected ? `${selected.name} (${selected.host})` : value ? "A server that's no longer here" : directLabel;
+  // A saved one that can't be picked: deleted, or not an SSH server now. Said,
+  // so the box doesn't read "Direct", which it isn't (the original project's words).
+  const lost = value && !selected ? (servers || []).find((s) => String(s.id) === value) : undefined;
+  const closedText = selected
+    ? `${selected.name} (${selected.host})`
+    : value
+      ? (lost && lost.id !== selfId ? t("{name} (not an SSH server)", { name: lost.name }) : t("(deleted server)"))
+      : directLabel;
 
   const pick = (id: string) => {
     onChange(id);

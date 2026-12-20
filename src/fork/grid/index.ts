@@ -6,4 +6,3 @@ export * from "./rules";
 export * from "./hooks";
 export * from "./parts";
 // Fork modules NodeGrid uses directly, through the same import.
-export { jumpHostNote } from "../../util/jumpHostNote";
