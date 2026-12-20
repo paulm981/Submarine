@@ -13,6 +13,7 @@ use std::fs;
 use tauri::Manager;
 use serde_json::json;
 use ssh_key::{private::{Ed25519Keypair, Ed25519PrivateKey}, PrivateKey};
+mod appimage;
 mod ssh_manager;
 mod tunnel;
 mod dial;
@@ -18067,7 +18068,7 @@ async fn shell_sync_probe(
     state: tauri::State<'_, SshState>,
     session_id: String,
 ) -> Result<ShellSyncProbe, String> {
-    let local_shell = shell_basename(&std::env::var("SHELL").unwrap_or_default());
+    let local_shell = shell_basename(&local_default_shell().unwrap_or_default());
     if local_shell.is_empty() {
         return Ok(ShellSyncProbe { remote_shell: String::new(), local_shell, shell_mismatch: false });
     }
@@ -21055,10 +21056,14 @@ async fn disconnect_session(
 // "Use my default shell": `$SHELL`, which the login session sets on Linux and
 // macOS desktops (and launchd for an app started from Finder). Windows and
 // Android have no such shell, so the setting does nothing there and the
-// settings page doesn't offer it (see `local_shell`). The path is sent to the
+// settings page doesn't offer it (see `local_shell`). Nor does a Flatpak: it is
+// always told /bin/sh, whatever the user's shell. The path is sent to the
 // server, so only a plain absolute one is taken (`is_safe_remote_exec_path`).
 #[cfg(all(unix, desktop))]
 fn local_default_shell() -> Option<String> {
+    if about::in_flatpak() {
+        return None;
+    }
     let shell = std::env::var("SHELL").ok()?;
     let shell = shell.trim();
     is_safe_remote_exec_path(shell).then(|| shell.to_string())
@@ -25610,6 +25615,19 @@ async fn read_remote_capped(
     Ok(data)
 }
 
+/// The temp folder for files another program opens. A Flatpak's /tmp is its
+/// own: the editor that gets a file from there (or the file manager a copied
+/// or dragged one is dropped in) finds nothing at that path, and the desktop's
+/// portal turns the file down without a word. Its cache folder is at the same
+/// path inside and out.
+fn shared_temp_dir() -> std::path::PathBuf {
+    let cache = || std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    match about::in_flatpak().then(cache).flatten() {
+        Some(cache) => cache.join("tmp"),
+        None => std::env::temp_dir(),
+    }
+}
+
 /// Process-global, UNPREDICTABLE temp root for SFTP live-edit / drag staging,
 /// created once with a random name (and 0700 on Unix). The old code used a
 /// fully predictable `submarine_sftp_<session_id>` directory directly in the
@@ -25623,7 +25641,7 @@ fn app_temp_root() -> &'static std::path::PathBuf {
     ROOT.get_or_init(|| {
         let mut bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut bytes);
-        let root = std::env::temp_dir().join(app_temp_name(&bytes));
+        let root = shared_temp_dir().join(app_temp_name(&bytes));
         let _ = std::fs::create_dir_all(&root);
         #[cfg(unix)]
         {
@@ -28652,9 +28670,11 @@ pub fn run() {
         }
         // Not in a Flatpak: its runtime has no mismatched library to avoid, and
         // on a Wayland desktop a Flatpak gets no X11 at all (--socket=fallback-x11),
-        // so GTK couldn't start.
+        // so GTK couldn't start. Elsewhere Wayland is the second choice: a
+        // desktop with XWayland off (Sway, niri) has nothing else, and the app
+        // ended there before it had a window.
         if std::env::var_os("GDK_BACKEND").is_none() && !about::in_flatpak() {
-            local_term::set_webview_env("GDK_BACKEND", "x11");
+            local_term::set_webview_env("GDK_BACKEND", "x11,wayland");
             own_render_env.push("GDK_BACKEND");
         }
         // Mesa software rasteriser flag kept as the final fallback in case
