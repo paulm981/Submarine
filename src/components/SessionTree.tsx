@@ -9,6 +9,8 @@ import { FolderRow, indexFolders, subtreeCounts, subtreeIds } from "../util/fold
 import { sessionDot } from "../util/sessionStatus";
 import MoveToFolderModal from "./MoveToFolderModal";
 import { OsBadge, osName } from "./OsBadge";
+import { nodeIcon, type Glyph } from "../util/nodeIcons";
+import { glyphStyle } from "../util/serverLook";
 import { openAiTrust, useAi } from "../util/ai";
 import { pingServers } from "../ui/ping";
 import { jumpHostNote } from "../util/jumpHostNote";
@@ -29,7 +31,7 @@ import { shareableServers } from "../fork/desktop/shareSet";
 // several at once when they're selected; F2 renames a folder, Delete deletes.
 
 type Row =
-  | { kind: "folder"; id: number; name: string; depth: number; open: boolean; count: number }
+  | { kind: "folder"; id: number; name: string; depth: number; open: boolean; count: number; icon?: string | null; color?: string | null }
   | { kind: "server"; key: string; server: any; depth: number };
 
 // What a move or a delete is about, by id.
@@ -223,7 +225,7 @@ export const SessionTree = ({
         const named = !!q && matchesFolder(f.name);
         if (q && !all && !named && !hasHit(f.id)) continue;
         const open = flat ? true : expanded.has(f.id);
-        out.push({ kind: "folder", id: f.id, name: f.name, depth, open, count: counts.get(f.id) ?? 0 });
+        out.push({ kind: "folder", id: f.id, name: f.name, depth, open, count: counts.get(f.id) ?? 0, icon: f.icon, color: f.color });
         if (open) walk(f.id, depth + 1, all || named);
       }
       const c = contents.get(parent);
@@ -821,7 +823,7 @@ export const SessionTree = ({
                 title={`${r.name} — ${r.count} inside`}
               >
                 <ChevronRight size={12} className={`shrink-0 text-zinc-500 transition-transform ${r.open ? "rotate-90" : ""}`} />
-                {r.open ? <FolderOpen size={13} className="shrink-0 text-indigo-300" /> : <Folder size={13} className="shrink-0 text-indigo-300" />}
+                <TreeGlyph Icon={nodeIcon(r.icon) ?? (r.open ? FolderOpen : Folder)} color={r.color} tone="text-indigo-300" />
                 <span className="truncate">{r.name}</span>
                 <span className="ml-auto pl-2 text-[10px] text-zinc-600 font-mono">{r.count}</span>
               </div>
@@ -854,11 +856,16 @@ export const SessionTree = ({
               } ${isCarried ? "opacity-50" : ""}`}
               title={`${name}\n${host}${type ? ` · ${type.title}` : r.server.os ? ` · ${osName(r.server.os)}` : ""}`}
             >
-              {type && r.server.protocol !== "telnet"
-                ? <Monitor size={13} className={`shrink-0 ${r.server.protocol === "vnc" ? "text-violet-300" : "text-sky-300"}`} />
-                : r.server.os && !type
-                  ? <OsBadge os={r.server.os} size={13} />
-                  : <TerminalSquare size={13} className="shrink-0 text-amber-300/90" />}
+              {/* The icon and colour chosen for it, as on the Servers page;
+                  else its kind of connection, or the system it runs. */}
+              {(() => {
+                const remote = !!type && r.server.protocol !== "telnet";
+                const tone = remote ? (r.server.protocol === "vnc" ? "text-violet-300" : "text-sky-300") : "text-amber-300/90";
+                const own = nodeIcon(r.server.icon);
+                if (own) return <TreeGlyph Icon={own} color={r.server.color} tone={tone} />;
+                if (!remote && r.server.os && !type) return <OsBadge os={r.server.os} size={13} />;
+                return <TreeGlyph Icon={remote ? Monitor : TerminalSquare} color={r.server.color} tone={tone} />;
+              })()}
               <span className="truncate">{name}</span>
               {r.server.protocol === "telnet" && (
                 <span title="Not encrypted: what is typed, passwords too, crosses the network as plain text." className="shrink-0 text-amber-300">
@@ -1066,3 +1073,9 @@ export const SessionTree = ({
 };
 
 export default SessionTree;
+
+/** A row's glyph: in its own colour when it has one, else in `tone`. */
+const TreeGlyph = ({ Icon, color, tone }: { Icon: Glyph; color?: string | null; tone: string }) => {
+  const own = glyphStyle(color);
+  return <Icon size={13} className={`shrink-0 ${own ? "" : tone}`} style={own} />;
+};

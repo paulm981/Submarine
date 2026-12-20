@@ -26,7 +26,7 @@
       <br/><sub><b>Home</b>: terminals on this computer, beside your servers</sub>
     </td>
     <td width="50%" valign="top" align="center">
-      <a href="FORK.md#organize-them"><img src="docs/screenshots/fork/highlighting-and-tree.png" alt="The session tree beside a terminal with highlighted log output" /></a>
+      <a href="FORK.md#organize-them"><img src="docs/screenshots/fork/highlighting-and-tree.png" alt="The session tree, with folders and servers in their own icons and colours, beside a terminal with highlighted log output" /></a>
       <br/><sub><b>Session tree and highlighting</b>: folders and servers; errors, warnings and addresses colored</sub>
     </td>
   </tr>

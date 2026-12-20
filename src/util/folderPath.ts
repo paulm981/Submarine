@@ -3,7 +3,8 @@
 // (the backend's folder_subtree guards against sync producing one), counts
 // as top level, so nothing is ever unreachable.
 
-export type FolderRow = { id: number; name: string; parent_id?: number | null };
+// `icon` and `color`: the look chosen for it (util/nodeIcons, util/serverLook).
+export type FolderRow = { id: number; name: string; parent_id?: number | null; icon?: string | null; color?: string | null };
 
 export type FolderIndex = {
   byId: Map<number, FolderRow>;
