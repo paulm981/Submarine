@@ -9,9 +9,9 @@ import * as Fork from "../fork/server-form";
 import { FormError, unsavedQuestion, useUnsavedGuard } from "../ui/slideOverForm";
 import { useBackdropClose } from "../ui/backdrop";
 import { folderTree } from "../util/folderTree";
-import { DEFAULT_RDP_OPTIONS, RDP_BUILTIN_EXPERIMENTAL, RDP_WINDOW_SIZES, type RdpOptions } from "../util/rdpOptions";
+import { DEFAULT_RDP_OPTIONS, RDP_BUILTIN_EXPERIMENTAL, RDP_COLOR_CHOICES, RDP_WINDOW_SIZES, type RdpColors, type RdpOptions } from "../util/rdpOptions";
 import { DEFAULT_SESSION_KEEP } from "../util/sessionKeep";
-import { SwitchRow } from "./FormRows";
+import { ChoiceRow, SwitchRow } from "./FormRows";
 import { RdpShareFields, RdpSpeedFields } from "./RdpOptionFields";
 import { VncSpeedFields } from "./VncOptionFields";
 import { NetworkCardField } from "./NetworkCardField";
@@ -904,6 +904,43 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       )}
                     </div>
                   )}
+                  {/* RD Gateway (#475): synced with the server, like the rest of its route;
+                      for the built-in client and for an RDP app that reads .rdp files
+                      (rdp.rs, GATEWAY_NOT_HERE for the others). A computer only. */}
+                  {!IS_MOBILE && (
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between items-center gap-3">
+                        <label htmlFor="rdp-gateway" className="text-[11px] font-bold text-zinc-400 shrink-0">{t("RD Gateway")}</label>
+                        <input
+                          id="rdp-gateway"
+                          className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
+                          placeholder="gateway.example.com"
+                          autoCapitalize="off"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          value={newNode.rdpGateway || ""}
+                          onChange={(e) => setNewNode({ ...newNode, rdpGateway: e.target.value })}
+                        />
+                      </div>
+                      <p className="text-[10.5px] text-zinc-500 leading-snug ml-1">
+                        {t("Leave it empty to connect straight. The gateway is reached over HTTPS, on port 443 unless another is given.")}
+                      </p>
+                      {(newNode.rdpGateway || "").trim() && (
+                        <div className="flex justify-between items-center gap-3">
+                          <label htmlFor="rdp-gateway-login" className="text-[11px] font-bold text-zinc-400 shrink-0">{t("Gateway login")}</label>
+                          <select
+                            id="rdp-gateway-login"
+                            className="flex-1 min-w-0 h-9 bg-shade-1a1a1e rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-shade-232328 transition-all shadow-inner"
+                            value={newNode.rdpGatewayLogin || ""}
+                            onChange={(e) => setNewNode({ ...newNode, rdpGatewayLogin: e.target.value })}
+                          >
+                            <option value="" className="bg-shade-1a1a1e text-zinc-300">{t("Same as the server")}</option>
+                            {credentials?.map((c: any) => <option key={c.id} value={c.id.toString()} className="bg-shade-1a1a1e text-zinc-300">{c.name} ({c.username})</option>)}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {builtin ? (<>
                     <div role="note" className="flex gap-2 p-2.5 rounded-lg border border-amber-500/25 bg-amber-500/5 text-[10.5px] leading-snug text-amber-200/90">
                       <FlaskConical size={13} className="shrink-0 mt-px text-amber-300" aria-hidden="true" />
@@ -974,6 +1011,30 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       {!o.fullScreen && !known && <option value={size} className="bg-shade-1a1a1e">{o.width} × {o.height}</option>}
                     </select>
                   </div>
+                  {o.fullScreen && (
+                    <SwitchRow
+                      label={t("Use all monitors")}
+                      hint={t("The full screen covers all of this computer's screens.")}
+                      checked={o.allMonitors}
+                      onChange={(allMonitors) => set({ allMonitors })}
+                    />
+                  )}
+                  {/* Remote Desktop Connection's own: the RDP apps of the others have bars of their own. */}
+                  {o.fullScreen && IS_WINDOWS && (
+                    <SwitchRow
+                      label={t("Show the connection bar")}
+                      hint={t("The bar at the top of the full screen, with the server's name and the button to leave it. Without it, Ctrl+Alt+Break does that.")}
+                      checked={o.connectionBar}
+                      onChange={(connectionBar) => set({ connectionBar })}
+                    />
+                  )}
+                  <ChoiceRow
+                    label={t("Colours")}
+                    hint={t("Fewer bits is less to send; smooth gradients may show bands.")}
+                    value={o.appColors}
+                    onChange={(v) => set({ appColors: Number(v) as RdpColors })}
+                    choices={RDP_COLOR_CHOICES}
+                  />
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <div className="text-[11px] font-bold text-zinc-300">{t("Share the clipboard")}</div>

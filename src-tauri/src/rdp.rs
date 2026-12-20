@@ -130,25 +130,61 @@ pub struct RdpOptions {
     /// The window's size when not full screen.
     pub width: u32,
     pub height: u32,
+    /// The full screen covers all of this computer's screens.
+    pub all_monitors: bool,
+    /// The bar at the top of the full screen: Remote Desktop Connection's, so
+    /// only an `.rdp` file says it (Remmina and FreeRDP have bars of their own).
+    pub connection_bar: bool,
+    /// Bits per pixel: 32, 24 or 16 (`RDP_COLOR_CHOICES` in the page).
+    pub app_colors: u8,
     pub clipboard: bool,
     /// This computer's drives (with Remmina: the home folder).
     pub drives: bool,
     /// The server's `host:port` these options are for (see `moved`).
     pub shared_for: String,
+    /// The server's RD Gateway (#475): from its saved settings, never from
+    /// the page. An `.rdp` file names it (Remote Desktop Connection, and the
+    /// app that opens `.rdp` files on a Mac); Remmina and FreeRDP refuse.
+    #[serde(skip)]
+    pub gateway: Option<FileGateway>,
+}
+
+/// An RD Gateway as an RDP app is given it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileGateway {
+    /// `host` or `host:port`, as `rdp_gateway::normalize` keeps it.
+    pub address: String,
+    /// The gateway takes the server's own login (asked for once).
+    pub same_login: bool,
 }
 
 impl Default for RdpOptions {
     /// What Remote Desktop Connection does on its own, files kept private.
     fn default() -> Self {
-        Self { full_screen: true, width: 1600, height: 900, clipboard: true, drives: false, shared_for: String::new() }
+        Self {
+            full_screen: true,
+            width: 1600,
+            height: 900,
+            all_monitors: false,
+            connection_bar: true,
+            app_colors: 32,
+            clipboard: true,
+            drives: false,
+            shared_for: String::new(),
+            gateway: None,
+        }
     }
 }
 
 impl RdpOptions {
-    /// A window size RDP servers take: 640×480 up to 8K.
+    /// A window size RDP servers take, 640×480 up to 8K, and a colour depth
+    /// they know.
     pub fn checked(mut self) -> Self {
         self.width = self.width.clamp(640, 7680);
         self.height = self.height.clamp(480, 4320);
+        if !matches!(self.app_colors, 16 | 24 | 32) {
+            self.app_colors = 32;
+        }
         self
     }
 
@@ -212,12 +248,27 @@ pub fn rdp_file(address: &str, user: &str, options: &RdpOptions, password: Optio
         out.push_str(&format!("password 51:b:{blob}\r\n"));
     }
     if options.full_screen {
-        out.push_str("screen mode id:i:2\r\n");
+        out.push_str(&format!(
+            "screen mode id:i:2\r\nuse multimon:i:{}\r\ndisplayconnectionbar:i:{}\r\n",
+            u8::from(options.all_monitors),
+            u8::from(options.connection_bar)
+        ));
     } else {
         out.push_str(&format!("screen mode id:i:1\r\ndesktopwidth:i:{}\r\ndesktopheight:i:{}\r\n", options.width, options.height));
     }
+    out.push_str(&format!("session bpp:i:{}\r\n", options.app_colors));
     out.push_str(&format!("redirectclipboard:i:{}\r\n", u8::from(options.clipboard)));
     out.push_str(if options.drives { "drivestoredirect:s:*\r\n" } else { "drivestoredirect:s:\r\n" });
+    // Through the RD Gateway, always, with a password (NTLM, as the built-in
+    // client signs in); the server's login once for both when they're the
+    // same. Only an address of the plain kind goes into the file.
+    if let Some(g) = options.gateway.as_ref().filter(|g| !g.address.is_empty() && g.address.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))) {
+        out.push_str(&format!(
+            "gatewayhostname:s:{}\r\ngatewayusagemethod:i:1\r\ngatewayprofileusagemethod:i:1\r\ngatewaycredentialssource:i:0\r\npromptcredentialonce:i:{}\r\ngatewaybrokeringtype:i:0\r\n",
+            g.address,
+            u8::from(g.same_login)
+        ));
+    }
     out
 }
 
@@ -265,8 +316,15 @@ pub fn remmina_file(address: &str, user: &str, options: &RdpOptions, home: Optio
     // takes the window's (there: the screen's) size, 1 the one given.
     if options.full_screen {
         out.push_str("viewmode=4\nresolution_mode=2\n");
+        if options.all_monitors {
+            out.push_str("multimon=1\n");
+        }
     } else {
         out.push_str(&format!("viewmode=1\nresolution_mode=1\nresolution_width={}\nresolution_height={}\n", options.width, options.height));
+    }
+    // Left out at 32: Remmina then picks the server's best format by itself.
+    if options.app_colors != 32 {
+        out.push_str(&format!("colordepth={}\n", options.app_colors));
     }
     out.push_str(&format!("disableclipboard={}\n", u8::from(!options.clipboard)));
     let share = match (options.drives, home) {
@@ -284,6 +342,12 @@ pub fn freerdp_args(address: &str, user: &str, options: &RdpOptions) -> Vec<Stri
         args.push(format!("/u:{}", user.trim()));
     }
     args.push(if options.full_screen { "+f".into() } else { format!("/size:{}x{}", options.width, options.height) });
+    if options.full_screen && options.all_monitors {
+        args.push("/multimon".into());
+    }
+    if options.app_colors != 32 {
+        args.push(format!("/bpp:{}", options.app_colors));
+    }
     args.push(if options.clipboard { "/clipboard".into() } else { "-clipboard".into() });
     if options.drives {
         args.push("+drives".into());
@@ -654,11 +718,20 @@ pub struct Launcher {
     pub secret: bool,
 }
 
+/// Said when the server has an RD Gateway and the RDP app here is Remmina or
+/// FreeRDP, which Submarine doesn't give a gateway to yet.
+pub const GATEWAY_NOT_HERE: &str =
+    "This server goes through an RD Gateway, which Submarine gives to Remote Desktop Connection and to a Mac's RDP app, not to Remmina or FreeRDP yet. Open it with the built-in client.";
+
 /// Writes what `app` needs for `address` (checked), as `user`, with
 /// `options` (a `.rdp` file, a Remmina profile, or nothing for FreeRDP),
 /// and says how to start it. Remote Desktop Connection also gets `password`
 /// (the saved one, if any); the other apps ask for it.
 pub fn prepare(app: App, session_id: &str, address: &str, user: &str, options: &RdpOptions, password: Option<&str>) -> Result<Launcher, String> {
+    // Going around the gateway isn't an option: refused where it can't be named.
+    if options.gateway.is_some() && !matches!(app, App::Mstsc(_) | App::MacOpen) {
+        return Err(GATEWAY_NOT_HERE.into());
+    }
     let path_arg = |p: &PathBuf| p.to_string_lossy().into_owned();
     let flatpak = matches!(app, App::RemminaFlatpak(_));
     let snap = matches!(app, App::RemminaSnap(_));
@@ -806,6 +879,9 @@ mod tests {
                 "full address:s:127.0.0.5:51234\r\n",
                 "username:s:CORP\\alice\r\n",
                 "screen mode id:i:2\r\n",
+                "use multimon:i:0\r\n",
+                "displayconnectionbar:i:1\r\n",
+                "session bpp:i:32\r\n",
                 "redirectclipboard:i:1\r\n",
                 "drivestoredirect:s:\r\n",
             )
@@ -818,10 +894,17 @@ mod tests {
                 "screen mode id:i:1\r\n",
                 "desktopwidth:i:1280\r\n",
                 "desktopheight:i:720\r\n",
+                "session bpp:i:32\r\n",
                 "redirectclipboard:i:0\r\n",
                 "drivestoredirect:s:*\r\n",
             )
         );
+        // The monitors and the bar belong to the full screen, the colours to both.
+        let wide = RdpOptions { all_monitors: true, connection_bar: false, app_colors: 16, ..RdpOptions::default() };
+        let file = rdp_file("h:1", "", &wide, None);
+        assert!(file.contains("use multimon:i:1\r\ndisplayconnectionbar:i:0\r\nsession bpp:i:16\r\n"), "{file}");
+        let file = rdp_file("h:1", "", &RdpOptions { full_screen: false, ..wide }, None);
+        assert!(!file.contains("multimon") && !file.contains("displayconnectionbar") && file.contains("session bpp:i:16\r\n"), "{file}");
         assert_eq!(address("fe80::1", 3390), "[fe80::1]:3390");
         assert_eq!(address("server", 3389), "server:3389");
     }
@@ -862,6 +945,37 @@ mod tests {
         let partial: RdpOptions = serde_json::from_str(r#"{"drives":true}"#).unwrap();
         assert_eq!(partial, RdpOptions { drives: true, ..RdpOptions::default() }, "missing fields take the defaults");
         assert!(!RdpOptions::default().drives, "files are never shared unless asked");
+        for (asked, kept) in [(16, 16), (24, 24), (32, 32), (0, 32), (15, 32), (255, 32)] {
+            let o: RdpOptions = serde_json::from_str(&format!(r#"{{"appColors":{asked}}}"#)).unwrap();
+            assert_eq!(o.checked().app_colors, kept, "{asked}");
+        }
+    }
+
+    #[test]
+    fn an_rd_gateway_goes_into_the_rdp_file_and_nowhere_else() {
+        let with = |address: &str, same_login: bool| RdpOptions { gateway: Some(FileGateway { address: address.into(), same_login }), ..RdpOptions::default() };
+        let file = rdp_file("srv:3389", "alice", &with("gw.example.com:8443", true), None);
+        for line in [
+            "gatewayhostname:s:gw.example.com:8443\r\n",
+            "gatewayusagemethod:i:1\r\n",
+            "gatewayprofileusagemethod:i:1\r\n",
+            "gatewaycredentialssource:i:0\r\n",
+            "promptcredentialonce:i:1\r\n",
+            "gatewaybrokeringtype:i:0\r\n",
+        ] {
+            assert!(file.contains(line), "{line:?} in {file:?}");
+        }
+        assert!(rdp_file("srv", "", &with("gw.example.com", false), None).contains("promptcredentialonce:i:0\r\n"));
+        // No gateway, or one that isn't a plain address: no gateway lines.
+        assert!(!rdp_file("srv", "", &RdpOptions::default(), None).contains("gateway"));
+        assert!(!rdp_file("srv", "", &with("gw\r\nfull address:s:evil", true), None).contains("gateway"));
+        // The page can't set one: it comes from the server's saved settings.
+        let o: RdpOptions = serde_json::from_str(r#"{"gateway":{"address":"gw.evil","sameLogin":true}}"#).unwrap();
+        assert_eq!(o.gateway, None);
+        // Remmina and FreeRDP aren't given it, so they refuse rather than go around it.
+        for app in [App::FreeRdp(PathBuf::from("xfreerdp")), App::Remmina(PathBuf::from("remmina"))] {
+            assert_eq!(prepare(app, "s", "srv:3389", "", &with("gw.example.com", true), None).err().as_deref(), Some(GATEWAY_NOT_HERE));
+        }
     }
 
     #[test]
@@ -945,6 +1059,10 @@ mod tests {
             ),
             "no folder shared unless asked"
         );
+        let wide = RdpOptions { all_monitors: true, app_colors: 24, ..full.clone() };
+        assert!(remmina_file("h:1", "", &wide, None).contains("resolution_mode=2\nmultimon=1\ncolordepth=24\n"));
+        assert!(!remmina_file("h:1", "", &RdpOptions { full_screen: false, ..wide.clone() }, None).contains("multimon"));
+        assert_eq!(freerdp_args("h:1", "", &wide), vec!["/v:h:1", "+f", "/multimon", "/bpp:24", "/clipboard"]);
         // A key file's `\` escapes: doubled, it reads as itself.
         assert!(remmina_file("h:1", r"CORP\tom", &full, Some(Path::new(r"C:\Users\tom"))).contains("username=CORP\\\\tom\n"));
         assert!(remmina_file("h:1", "", &RdpOptions { drives: true, ..full.clone() }, Some(Path::new(r"\\nas\tom"))).contains(r"sharefolder=\\\\nas\\tom"));

@@ -20,7 +20,17 @@ use rusqlite::Connection;
 /// from before it doesn't turn it off. `serial` is a serial port's line
 /// settings (their #453), and `start_dir` the folder a server's files open
 /// in (their #466): a peer from before them doesn't clear them.
-pub(crate) const LATE_COLS: &[&str] = &["terminal_theme", "highlight", "scope", "protocol", "run_on_connect_every", "is_secret", "tags", "auto_open", "serial", "start_dir"];
+pub(crate) const LATE_COLS: &[&str] = &["terminal_theme", "highlight", "scope", "protocol", "run_on_connect_every", "is_secret", "tags", "auto_open", "serial", "start_dir", "rdp_gateway"];
+
+/// A LATE_COLS column a record doesn't carry, and what is kept with it: an
+/// RDP server's gateway (the original project's #478) with the saved login
+/// it takes, which a peer from before them knows neither of.
+pub(crate) fn kept_with(col: &str) -> Vec<&str> {
+    match col {
+        "rdp_gateway" => vec!["rdp_gateway", "rdp_gateway_credential_id"],
+        _ => vec![col],
+    }
+}
 
 /// LATE_COLS whose NULL means "not known here", and so is left out of what
 /// this device sends, as an older peer leaves it out. A server's row inserted

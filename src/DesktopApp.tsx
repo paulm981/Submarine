@@ -25,6 +25,7 @@ import { RenameInput } from "./ui/renameInput";
 import { forgetServerBookmarks } from "./util/sftpBookmarks";
 import { forgetStartFolderHere, readStartFolderHere, writeStartFolderHere } from "./util/startFolders";
 import { forgetSerialPortHere, readSerialPortHere, writeSerialPortHere } from "./util/serialPortHere";
+import { rdpGatewayProblem } from "./util/rdpGateway";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { useIsNarrow } from "./hooks/useViewport";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
@@ -447,6 +448,10 @@ function DesktopApp() {
     startDirHere: "" as string,
     // A serial port's name on this computer (#479), this device's own.
     serialPortHere: "" as string,
+    // An RDP server's RD Gateway (#475): its address ("" for none) and the
+    // saved login it takes ("" for the server's own). Synced with the server.
+    rdpGateway: "" as string,
+    rdpGatewayLogin: "" as string,
     color: null as string | null,
     // Free-form per-node description / runbook text. Lives on the server row
     // in the encrypted vault. Empty string by default — the textarea in the
@@ -1650,6 +1655,8 @@ function DesktopApp() {
       startDir: server.start_dir || "",
       startDirHere: readStartFolderHere(server.uuid),
       serialPortHere: readSerialPortHere(server.uuid),
+      rdpGateway: server.rdp_gateway || "",
+      rdpGatewayLogin: server.rdp_gateway_credential_id != null ? String(server.rdp_gateway_credential_id) : "",
       color: server.color ?? null,
       notes: server.notes || "",
       runOnConnect: server.run_on_connect || "",
@@ -1779,12 +1786,21 @@ function DesktopApp() {
       return;
     }
     try {
+      // What the box holds, and whether to send it at all. An edit sends null
+      // only when the form never got to read the saved password (the reveal
+      // below failed) and nothing was typed in its place: null keeps the saved
+      // one, so renaming a login can't wipe its password. An empty one clears
+      // it, which is "ask when connecting" again — as a key login always does,
+      // since it has no password of its own.
+      const isKey = editCredData.auth_type === "key";
+      const typed = isKey ? "" : (editCredData.password || "");
+      const keepSaved = !isKey && !typed && !!editCredData.password_unread;
       const payload = {
         name: editCredData.name,
         authType: editCredData.auth_type || "password",
         // Blank = asked when connecting (issue #54).
         username: editCredData.username?.trim() ?? "",
-        password: editCredData.auth_type === "key" ? null : (editCredData.password || null),
+        password: keepSaved ? null : (editCredData.id ? typed : (typed || null)),
         keyId: editCredData.auth_type === "key" ? (editCredData.key_id ? parseInt(editCredData.key_id.toString()) : null) : null
       };
       const action = editCredData.id
@@ -2936,11 +2952,15 @@ function DesktopApp() {
                                   // Credentials list now ships `has_password` instead of plaintext;
                                   // pull the secret on demand for the edit sheet.
                                   let pw = "";
+                                  // A password the form couldn't read is left
+                                  // as it is when the login is saved, rather
+                                  // than wiped by the blank box (saveCred).
+                                  let unread = false;
                                   if (c.has_password) {
                                     try { pw = (await invoke<string | null>("reveal_credential_password", { id: c.id })) || ""; }
-                                    catch (e) { addLog(`REVEAL_CRED_FAILED: ${e}`, "error"); }
+                                    catch (e) { unread = true; addLog(`REVEAL_CRED_FAILED: ${e}`, "error"); }
                                   }
-                                  setEditCredData({ ...c, password: pw });
+                                  setEditCredData({ ...c, password: pw, password_unread: unread });
                                   setIsCredPanelOpen(true);
                                 }} className="text-zinc-500 hover:text-white"><Edit2 size={14} /></button>
                                 <button aria-label={t("Delete {name}", { name: c.name })} onClick={async () => {
@@ -3801,7 +3821,7 @@ function DesktopApp() {
             addLog(t("Name and Serial port are required."), "error");
             return;
           }
-          if (!newNode.name || !newNode.host) {
+          if (!newNode.name?.trim() || !newNode.host?.trim()) {
             setFormError(t("Name and Host are required."));
             addLog(t("Name and Host are required."), "error");
             return;
@@ -3820,6 +3840,18 @@ function DesktopApp() {
             setFormError(t("Please pick an SSH key."));
             addLog(t("Please pick an SSH key."), "error");
             return;
+          }
+          // An RDP server's RD Gateway (#475): an address the backend takes, and
+          // not together with an SSH server to go through.
+          if (newNode.protocol === "rdp" && (newNode.rdpGateway || "").trim()) {
+            const problem = rdpGatewayProblem(newNode.rdpGateway)
+              ? t("The RD Gateway's address should be a host name or address, and a port if it isn't 443.")
+              : newNode.jumpHostId ? t("Go through an SSH server or an RD Gateway, not both.") : null;
+            if (problem) {
+              setFormError(problem);
+              addLog(problem, "error");
+              return;
+            }
           }
           try {
             // Identity fields are only meaningful for inline (custom_*) modes;
@@ -3849,7 +3881,7 @@ function DesktopApp() {
             const ftpServer = isFtp(newNode.protocol);
             const payload = isRdp || isTelnet || isVnc || isSerial || ftpServer ? {
               name: newNode.name,
-              host: isSerial ? newNode.host.trim() : newNode.host,
+              host: newNode.host.trim(),
               port: isSerial ? SERIAL_ROW_PORT : newNode.port,
               username: isInline && !isVnc ? (newNode.username?.trim() || null) : null,
               password: !savedLogin ? (newNode.password || null) : null,
@@ -3869,7 +3901,7 @@ function DesktopApp() {
               preservePassword: !!newNode.id && !newNode.password_dirty,
             } : {
               name: newNode.name,
-              host: newNode.host,
+              host: newNode.host.trim(),
               port: newNode.port,
               // A blank username stays blank: the connection asks for it
               // ("Login as", issue #54).
@@ -3960,6 +3992,18 @@ function DesktopApp() {
               await invoke("set_server_start_dir", { id: savedId, value: hasFiles ? newNode.startDir || null : null, persist: false });
             } catch (e) {
               addLog(`SAVE_START_FOLDER_FAILED: ${e}`, "error");
+            }
+            // An RDP server's RD Gateway (#475); none for anything else.
+            const gateway = isRdp ? (newNode.rdpGateway || "").trim() : "";
+            try {
+              await invoke("set_server_rdp_gateway", {
+                id: savedId,
+                address: gateway || null,
+                credentialId: gateway && newNode.rdpGatewayLogin ? Number(newNode.rdpGatewayLogin) : null,
+                persist: false,
+              });
+            } catch (e) {
+              addLog(`SAVE_RDP_GATEWAY_FAILED: ${e}`, "error");
             }
             await invoke("persist_vault");
             // An RDP server's options are this device's own, kept by its sync

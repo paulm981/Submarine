@@ -54,6 +54,7 @@ mod rdp_client;
 mod rdp_files;
 mod file_clipboard;
 mod rdp_share;
+mod rdp_gateway;
 mod term_filter;
 mod session_log;
 mod session_log_policy;
@@ -1060,9 +1061,10 @@ const ENTITIES: &[EntitySpec] = &[
     EntitySpec { table: "credentials", cols: &["name", "auth_type", "username", "password", "edited_by"], fks: &[Fk { key: "key_uuid", col: "key_id", ref_table: "ssh_keys", required: false }] },
     EntitySpec {
         table: "servers",
-        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "terminal_theme", "highlight", "protocol", "serial", "start_dir", "position", "edited_by"],
+        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "terminal_theme", "highlight", "protocol", "serial", "start_dir", "rdp_gateway", "position", "edited_by"],
         fks: &[
             Fk { key: "credential_uuid", col: "credential_id", ref_table: "credentials", required: false },
+            Fk { key: "gateway_credential_uuid", col: "rdp_gateway_credential_id", ref_table: "credentials", required: false },
             Fk { key: "folder_uuid", col: "folder_id", ref_table: "folders", required: false },
             Fk { key: "key_uuid", col: "key_id", ref_table: "ssh_keys", required: false },
             Fk { key: "jump_uuid", col: "jump_host_id", ref_table: "servers", required: false },
@@ -1530,7 +1532,7 @@ fn apply_entity(conn: &Connection, key: &[u8; 32], spec: &EntitySpec, rec: &Sync
         columns.push((*c).into());
         let val = obj.get(*c);
         if val.is_none() && sync_merge::LATE_COLS.contains(c) {
-            keep_local.push(c);
+            keep_local.extend(sync_merge::kept_with(c));
         }
         // Backward-compat shim: `position` was added to servers' synced cols in
         // 0.3.5. Records from a pre-0.3.5 peer omit the key entirely, so
@@ -4317,7 +4319,7 @@ mod sync_engine_tests {
             "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
-             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, start_dir TEXT, position INTEGER NOT NULL DEFAULT 0, terminal_theme TEXT, highlight TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
+             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, start_dir TEXT, rdp_gateway TEXT, rdp_gateway_credential_id INTEGER, position INTEGER NOT NULL DEFAULT 0, terminal_theme TEXT, highlight TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
              CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -5030,6 +5032,45 @@ mod sync_engine_tests {
         });
         apply_remote_records(&b, &KEY, &[cleared], &hb).unwrap();
         assert_eq!(got(&b), None, "none from a current peer is none");
+    }
+
+    // An RDP server's RD Gateway (#475): its address and its saved login sync
+    // (the login by its uuid), a peer from before them (neither key) editing
+    // the server keeps both, and one that has them can clear them.
+    #[test]
+    fn the_rd_gateway_syncs_and_an_older_peers_edit_keeps_it() {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO credentials(name, auth_type, username, password) VALUES('gw', 'password', 'CORP\\ann', 'pw')", []).unwrap();
+        let cred: String = a.query_row("SELECT uuid FROM credentials WHERE name='gw'", [], |r| r.get(0)).unwrap();
+        a.execute("INSERT INTO servers(name, host, port, protocol, rdp_gateway, rdp_gateway_credential_id) VALUES('desk', 'h', 3389, 'rdp', 'gw.example:8443', (SELECT id FROM credentials WHERE name='gw'))", []).unwrap();
+        let (b, hb) = device("B");
+        apply_remote_records(&b, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hb).unwrap();
+        let got = |c: &Connection| -> (Option<String>, Option<String>) {
+            c.query_row("SELECT s.rdp_gateway, g.uuid FROM servers s LEFT JOIN credentials g ON g.id = s.rdp_gateway_credential_id", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        assert_eq!(got(&b), (Some("gw.example:8443".into()), Some(cred.clone())), "both sync");
+
+        let edited = |rec: &SyncRecord, stamp: u64, edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut obj: serde_json::Value = serde_json::from_slice(&decrypt_entity(rec.blob.as_deref().unwrap(), &KEY).unwrap()).unwrap();
+            edit(obj.as_object_mut().unwrap());
+            SyncRecord { updated_at: ahead(stamp), blob: Some(encrypt_entity(&serde_json::to_vec(&obj).unwrap(), &KEY).unwrap()), ..rec.clone() }
+        };
+        let recs = collect_local_records(&a, &KEY, "").unwrap();
+        let older = edited(live(&recs, "servers"), 60_000, &|o| {
+            assert!(o.remove("rdp_gateway").is_some() && o.remove("gateway_credential_uuid").is_some(), "a current peer always sends both keys");
+            o.insert("host".into(), "h2".into());
+        });
+        apply_remote_records(&b, &KEY, &[older], &hb).unwrap();
+        let host: String = b.query_row("SELECT host FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!(host, "h2", "the edit applies");
+        assert_eq!(got(&b), (Some("gw.example:8443".into()), Some(cred.clone())), "the gateway and its login stay");
+
+        let cleared = edited(live(&recs, "servers"), 120_000, &|o| {
+            o.insert("rdp_gateway".into(), serde_json::Value::Null);
+            o.insert("gateway_credential_uuid".into(), serde_json::Value::Null);
+        });
+        apply_remote_records(&b, &KEY, &[cleared], &hb).unwrap();
+        assert_eq!(got(&b), (None, None), "none from a current peer is none");
     }
 
     #[test]
@@ -8053,6 +8094,12 @@ async fn setup_master_db_with(
             // it was last in. Synced; nullable so a record from an older peer
             // still lands.
             "ALTER TABLE servers ADD COLUMN start_dir TEXT",
+            // An RDP server's RD Gateway (#475, rdp_gateway.rs): its address,
+            // and the saved login it takes (NULL: the server's own). Synced
+            // like the rest of the route; nullable so a record from an older
+            // peer still lands.
+            "ALTER TABLE servers ADD COLUMN rdp_gateway TEXT",
+            "ALTER TABLE servers ADD COLUMN rdp_gateway_credential_id INTEGER",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let s = e.to_string();
@@ -8099,7 +8146,7 @@ async fn setup_master_db_with(
             "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(key_id) REFERENCES ssh_keys(id));
-             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, start_dir TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id));
+             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, start_dir TEXT, rdp_gateway TEXT, rdp_gateway_credential_id INTEGER, FOREIGN KEY(folder_id) REFERENCES folders(id));
              CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -8850,6 +8897,11 @@ async fn add_server(
     persist: Option<bool>,
 ) -> Result<i64, String> {
     check_server_port(port)?;
+    // An address pasted with a space at either end is that address: every
+    // connect path trims it before dialling, so keeping the space only made
+    // the saved row differ from the server actually used — and a sync compare,
+    // a duplicate check or a host-key lookup see two different servers.
+    let (host, proxy_host) = (host.trim().to_string(), proxy_host.trim().to_string());
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
 
@@ -9012,6 +9064,9 @@ async fn edit_server(
     persist: Option<bool>,
 ) -> Result<(), String> {
     check_server_port(port)?;
+    // As add_server: the address is saved as it is dialled, without the space
+    // a paste brought along.
+    let (host, proxy_host) = (host.trim().to_string(), proxy_host.trim().to_string());
     let tunnels_json = serde_json::to_string(&tunnels).unwrap_or_else(|_| "[]".to_string());
     let mirrors_json = mirrors.as_ref()
         .map(|m| serde_json::to_string(m).unwrap_or_else(|_| "[]".into()))
@@ -9333,6 +9388,29 @@ async fn set_server_start_dir(state: tauri::State<'_, DbState>, id: i32, value: 
     Ok(())
 }
 
+/// An RDP server's RD Gateway (#475, rdp_gateway.rs): its address (none for
+/// none) and the saved login it takes (none: the server's own). Its own write,
+/// like the start folder. Part of the server's route: in a shared profile a
+/// synced change to it is held as a move (approvals.rs).
+#[tauri::command]
+async fn set_server_rdp_gateway(state: tauri::State<'_, DbState>, id: i32, address: Option<String>, credential_id: Option<i32>, persist: Option<bool>) -> Result<(), String> {
+    let address = rdp_gateway::normalize(address.as_deref())?;
+    // No gateway, no login of its own.
+    let credential_id = credential_id.filter(|_| address.is_some());
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    // Written only when it changes: every write stamps the server for sync.
+    let changed = conn.execute(
+        "UPDATE servers SET rdp_gateway=?1, rdp_gateway_credential_id=?2 WHERE id=?3 AND (rdp_gateway IS NOT ?1 OR rdp_gateway_credential_id IS NOT ?2)",
+        rusqlite::params![address, credential_id, id],
+    ).map_err(|e| format!("[DATABASE] SERVER_GATEWAY_FAILED: {}", e))?;
+    drop(conn_guard);
+    if changed > 0 {
+        save_unless_batched(&state, persist)?;
+    }
+    Ok(())
+}
+
 /// "At startup: Open the tab" (`auto_open`): the server's tab opens, not
 /// connected, when the profile is unlocked. Its own write, like the
 /// on-connect commands, so add_server and edit_server keep their arguments.
@@ -9642,7 +9720,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, os, terminal_theme, uuid, highlight, protocol, run_on_connect_every, auto_open, serial, start_dir FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, os, terminal_theme, uuid, highlight, protocol, run_on_connect_every, auto_open, serial, start_dir, rdp_gateway, rdp_gateway_credential_id FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -9678,6 +9756,11 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             // Where its files open (#463), empty for the folder used last. A
             // synced row can hold any text: what the form wouldn't take is none.
             "start_dir": normalize_start_dir(row.get::<_, Option<String>>(31)?.as_deref()).ok().flatten().unwrap_or_default(),
+            // An RDP server's RD Gateway (#475), empty for none, and the saved
+            // login it takes (null: the server's own). As with the folder, a
+            // synced address the form wouldn't take is none.
+            "rdp_gateway": rdp_gateway::normalize(row.get::<_, Option<String>>(32)?.as_deref()).ok().flatten().unwrap_or_default(),
+            "rdp_gateway_credential_id": row.get::<_, Option<i32>>(33)?,
             "jump_host_id": row.get::<_, Option<i32>>(19)?,
             // Attribution: HLC stamp (encodes last-edit time) + who last edited.
             "updated_at": row.get::<_, Option<String>>(20)?,
@@ -9858,14 +9941,33 @@ async fn add_credential(state: tauri::State<'_, DbState>, name: String, auth_typ
     Ok(())
 }
 
+/// Save an edited login. As for a server's own password, a `None` password
+/// keeps the one that is saved (`COALESCE`): the form sends it when it could
+/// not read that password to begin with, so saving a new name or user name
+/// doesn't wipe it. An empty one clears it, for "ask when connecting".
+fn update_credential_row(
+    conn: &rusqlite::Connection,
+    id: i32,
+    name: &str,
+    auth_type: &str,
+    username: &str,
+    password: Option<&str>,
+    key_id: Option<i32>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE credentials SET name=?1, auth_type=?2, username=?3, password=COALESCE(?4, password), key_id=?5 WHERE id=?6",
+        rusqlite::params![name, auth_type, username, password, key_id, id],
+    )
+}
+
 #[tauri::command]
 async fn edit_credential(state: tauri::State<'_, DbState>, id: i32, name: String, auth_type: String, username: String, password: Option<String>, key_id: Option<i32>) -> Result<(), String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-    
-    conn.execute("UPDATE credentials SET name=?1, auth_type=?2, username=?3, password=?4, key_id=?5 WHERE id=?6", rusqlite::params![name, auth_type, username, password, key_id, id])
+
+    update_credential_row(conn, id, &name, &auth_type, &username, password.as_deref(), key_id)
         .map_err(|e| format!("[DATABASE] CREDENTIAL_UPDATE_FAILED: {}", e))?;
-    
+
     drop(conn_guard);
     save_vault_internal(&state)?;
     Ok(())
@@ -18107,7 +18209,7 @@ async fn initiate_rdp(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let ((name, host, port, user, node_key, protocol, jump_id, jump_name), password, login_key, shared_profile, card_choice) = {
+    let ((name, host, port, user, node_key, protocol, jump_id, jump_name, gw_address, gw_login), password, login_key, shared_profile, card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         // Its jump host was deleted: never directly without asking (jump_gone.rs).
@@ -18115,7 +18217,8 @@ async fn initiate_rdp(
         let row = conn.query_row(
             "SELECT s.name, s.host, s.port,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.username ELSE s.username END,
-                    COALESCE(s.uuid, CAST(s.id AS TEXT)), s.protocol, s.jump_host_id, j.name
+                    COALESCE(s.uuid, CAST(s.id AS TEXT)), s.protocol, s.jump_host_id, j.name,
+                    s.rdp_gateway, s.rdp_gateway_credential_id
              FROM servers s
              LEFT JOIN credentials c ON s.credential_id = c.id
              LEFT JOIN servers j ON j.id = s.jump_host_id
@@ -18131,6 +18234,8 @@ async fn initiate_rdp(
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<i32>>(6)?,
                     r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
                 ))
             },
         )
@@ -18164,7 +18269,15 @@ async fn initiate_rdp(
     };
     let shared_for = options.shared_for.clone();
     let pin = rdp::pins_address(shared_profile, &shared_for);
-    let (options, moved) = options.for_target(&target, shared_profile);
+    let (mut options, moved) = options.for_target(&target, shared_profile);
+    // Its RD Gateway (#475), from its saved settings: named in the RDP app's
+    // file, as the built-in client goes through it (not with an SSH server).
+    if let Some(address) = rdp_gateway::normalize(gw_address.as_deref())? {
+        if jump_id.is_some() {
+            return Err(format!("{name} is set to go through an SSH server and an RD Gateway: one of them, in its settings."));
+        }
+        options.gateway = Some(rdp::FileGateway { address, same_login: gw_login.is_none() });
+    }
 
     let fp_txs = Arc::clone(&state.fp_txs);
     let kbi_txs = Arc::clone(&state.kbi_txs);
@@ -18432,13 +18545,14 @@ async fn forget_screen_client<C>(
 /// pinning one never touches an SSH host key of the same host.
 const RDP_CERT_KIND: &str = "rdp-certificate";
 
-/// What known_hosts says about this certificate: on file, or the ones on
-/// file instead (a changed certificate), or none.
-fn rdp_cert_verdict(conn: &rusqlite::Connection, host: &str, port: u16, fingerprint: &str) -> (bool, Vec<String>) {
+/// What known_hosts says about this certificate (`kind`: an RDP server's,
+/// `RDP_CERT_KIND`, or an RD Gateway's, `rdp_gateway::CERT_KIND`): on file,
+/// or the ones on file instead (a changed certificate), or none.
+fn rdp_cert_verdict(conn: &rusqlite::Connection, kind: &str, host: &str, port: u16, fingerprint: &str) -> (bool, Vec<String>) {
     let known: Vec<String> = conn
         .prepare("SELECT fingerprint FROM known_hosts WHERE host=?1 AND port=?2 AND key_type=?3")
         .and_then(|mut s| {
-            s.query_map(rusqlite::params![host, port, RDP_CERT_KIND], |r| r.get::<_, String>(0))
+            s.query_map(rusqlite::params![host, port, kind], |r| r.get::<_, String>(0))
                 .map(|rows| rows.flatten().collect())
         })
         .unwrap_or_default();
@@ -18446,16 +18560,217 @@ fn rdp_cert_verdict(conn: &rusqlite::Connection, host: &str, port: u16, fingerpr
     (on_file, if on_file { Vec::new() } else { known })
 }
 
-fn save_rdp_cert(conn: &rusqlite::Connection, host: &str, port: u16, fingerprint: &str) -> rusqlite::Result<()> {
+fn save_rdp_cert(conn: &rusqlite::Connection, kind: &str, host: &str, port: u16, fingerprint: &str) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM known_hosts WHERE host=?1 AND port=?2 AND key_type=?3",
-        rusqlite::params![host, port, RDP_CERT_KIND],
+        rusqlite::params![host, port, kind],
     )?;
     conn.execute(
         "INSERT INTO known_hosts (host, port, fingerprint, key_type) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![host, port, fingerprint, RDP_CERT_KIND],
+        rusqlite::params![host, port, fingerprint, kind],
     )?;
     Ok(())
+}
+
+/// An RDP server's RD Gateway as its row has it (#475): the address, whether
+/// it takes a saved login of its own (`own_login`), and that login if it is
+/// still there (`login_found`).
+struct GatewayRow {
+    address: Option<String>,
+    own_login: bool,
+    login_found: bool,
+    user: String,
+    password: zeroize::Zeroizing<String>,
+}
+
+/// What a gateway's route gives the RDP session: the stream, this side's
+/// address, and the task that carries the bytes (it ends with the session).
+type GatewayRoute = (tokio::io::DuplexStream, std::net::SocketAddr, tokio::task::JoinHandle<()>);
+
+/// The way to an RDP server through its RD Gateway (rdp_gateway.rs): the
+/// gateway's login (the server's own, or a saved one; a password missing is
+/// asked for, not saved), its certificate (one this computer trusts, or the
+/// one pinned or accepted now), its consent message (asked about in the tab),
+/// then the tunnel. `Err` is what to tell the user.
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
+async fn rdp_gateway_route(
+    app: &tauri::AppHandle,
+    db: &std::sync::Arc<StdMutex<Option<Connection>>>,
+    fp_txs: &std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    kbi_txs: &KbiTxs,
+    attempt: &ssh_manager::ConnectAttempt,
+    session_id: &str,
+    address: &str,
+    gateway: GatewayRow,
+    server_user: &str,
+    server_password: &zeroize::Zeroizing<String>,
+    server_host: &str,
+    server_port: u16,
+) -> Result<GatewayRoute, String> {
+    use tauri::Emitter;
+    let say = |msg: &str, ty: &str| {
+        if attempt.is_current_now() {
+            let _ = app.emit(&format!("session-log-{session_id}"), serde_json::json!({"msg": msg, "type": ty}));
+        }
+    };
+    let (gw_host, gw_port) = rdp_gateway::split(address)?;
+    say(&format!("Going through the RD Gateway {address}..."), "info");
+
+    // The login: a saved one that has since been deleted isn't replaced by
+    // the server's own without a word.
+    if gateway.own_login && !gateway.login_found {
+        return Err("The RD Gateway's saved login is gone: pick another one in the server's settings.".into());
+    }
+    let (user, mut password) = if gateway.own_login {
+        (gateway.user.trim().to_string(), gateway.password)
+    } else {
+        (server_user.to_string(), server_password.clone())
+    };
+    rdp::check_user(&user)?;
+    if password.is_empty() {
+        let nonce = format!("rdp-gw-pw-{session_id}-{}", rand::random::<u64>());
+        let (ptx, prx) = tokio::sync::oneshot::channel::<Option<Vec<String>>>();
+        kbi_txs.lock().await.insert(nonce.clone(), ptx);
+        let shown = if user.is_empty() { address.to_string() } else { format!("{user} on {address}") };
+        let _ = app.emit(
+            &format!("kbi-prompt-{session_id}"),
+            serde_json::json!({ "nonce": nonce, "name": "", "instructions": "", "prompts": [{ "prompt": format!("RD Gateway password for {shown}"), "echo": false }] }),
+        );
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(120), prx).await;
+        kbi_txs.lock().await.remove(&nonce);
+        let _ = app.emit(&format!("kbi-prompt-dismiss-{session_id}"), serde_json::json!({ "nonce": nonce }));
+        match answer {
+            Ok(Ok(Some(a))) if !a.is_empty() => {
+                let mut a = zeroize::Zeroizing::new(a);
+                password = zeroize::Zeroizing::new(std::mem::take(&mut a[0]));
+            }
+            _ => return Err("No password given for the RD Gateway.".into()),
+        }
+    }
+
+    // The certificate: trusted here, or pinned like the RDP server's.
+    let accepted = match rdp_gateway::probe(&gw_host, gw_port).await? {
+        rdp_gateway::CertCheck::Trusted { issuer } => {
+            // The issuer shows whether it is the gateway's own certificate or
+            // that of an antivirus or a firewall that opens HTTPS on the way.
+            say(&format!("The RD Gateway's certificate is trusted by this computer. Issued by: {issuer}"), "success");
+            None
+        }
+        rdp_gateway::CertCheck::Untrusted { der, reason } => {
+            let fingerprint = rdp_client::cert_fingerprint(&der);
+            let (on_file, prior) = {
+                let guard = db.lock().map_err(|_| "[STATE] LOCK_FAILED".to_string())?;
+                let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+                rdp_cert_verdict(conn, rdp_gateway::CERT_KIND, &gw_host, gw_port, &fingerprint)
+            };
+            if on_file {
+                say("The RD Gateway's certificate is the one on file.", "success");
+            } else {
+                if !attempt.may_prompt().await {
+                    return Err("The RD Gateway's certificate wasn't checked.".into());
+                }
+                let mismatch = !prior.is_empty();
+                say(
+                    &if mismatch {
+                        format!("⚠ The RD Gateway's certificate has CHANGED since the last time ({reason}). Check it before accepting.")
+                    } else {
+                        format!("This computer doesn't trust the RD Gateway's certificate ({reason}). Waiting for you to check it...")
+                    },
+                    if mismatch { "error" } else { "warn" },
+                );
+                let nonce = format!("rdp-gw-cert-{session_id}-{}", rand::random::<u64>());
+                let (ftx, frx) = tokio::sync::oneshot::channel::<bool>();
+                fp_txs.lock().await.insert(nonce.clone(), ftx);
+                let _ = app.emit(
+                    &format!("fingerprint-prompt-{session_id}"),
+                    serde_json::json!({
+                        "host": gw_host,
+                        "keyType": "RD Gateway certificate",
+                        "fingerprint": fingerprint,
+                        "mismatch": mismatch,
+                        "priorFingerprints": prior,
+                        "nonce": nonce,
+                    }),
+                );
+                let yes = matches!(tokio::time::timeout(std::time::Duration::from_secs(90), frx).await, Ok(Ok(true)));
+                fp_txs.lock().await.remove(&nonce);
+                let _ = app.emit(&format!("fingerprint-prompt-dismiss-{session_id}"), serde_json::json!({ "nonce": nonce }));
+                if !yes {
+                    return Err("The RD Gateway's certificate wasn't accepted.".into());
+                }
+                if let Ok(guard) = db.lock() {
+                    if let Some(conn) = guard.as_ref() {
+                        let _ = save_rdp_cert(conn, rdp_gateway::CERT_KIND, &gw_host, gw_port, &fingerprint);
+                    }
+                }
+                say("Certificate accepted and saved.", "success");
+            }
+            Some(fingerprint)
+        }
+    };
+
+    // The gateway's consent message, asked about in the tab. IronRDP asks
+    // synchronously: this task waits for the answer off the runtime's
+    // threads that run the others.
+    let mut consent = {
+        let (app, kbi_txs, sid) = (app.clone(), std::sync::Arc::clone(kbi_txs), session_id.to_string());
+        move |message: &str| -> bool {
+            let message = message.to_string();
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    let nonce = format!("rdp-gw-consent-{sid}-{}", rand::random::<u64>());
+                    let (ptx, prx) = tokio::sync::oneshot::channel::<Option<Vec<String>>>();
+                    kbi_txs.lock().await.insert(nonce.clone(), ptx);
+                    let _ = app.emit(
+                        &format!("kbi-prompt-{sid}"),
+                        serde_json::json!({ "nonce": nonce, "kind": "consent", "name": "RD Gateway", "instructions": message, "prompts": [] }),
+                    );
+                    let answer = tokio::time::timeout(std::time::Duration::from_secs(300), prx).await;
+                    kbi_txs.lock().await.remove(&nonce);
+                    let _ = app.emit(&format!("kbi-prompt-dismiss-{sid}"), serde_json::json!({ "nonce": nonce }));
+                    matches!(answer, Ok(Ok(Some(_))))
+                })
+            })
+        }
+    };
+    let login = rdp_gateway::Login { user, password };
+    let (client, client_addr) = rdp_gateway::connect(&gw_host, gw_port, &login, server_host, server_port, accepted, &mut consent).await?;
+    say(&format!("Reaching {} through the RD Gateway {address}.", rdp::address(server_host, server_port)), "success");
+    let (ours, theirs) = tokio::io::duplex(256 * 1024);
+    let (log_to, log_attempt, log_session) = (app.clone(), attempt.clone(), session_id.to_string());
+    let carrier = tokio::spawn(async move {
+        let (mut client, mut theirs) = (client, theirs);
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut theirs).await;
+        // Said before the RDP client sees its connection end.
+        if let Some(why) = rdp_gateway::ended_text(client.close_code()) {
+            if log_attempt.is_current_now() {
+                let _ = log_to.emit(&format!("session-log-{log_session}"), serde_json::json!({"msg": why, "type": "warn"}));
+            }
+        }
+    });
+    Ok((ours, client_addr, carrier))
+}
+
+/// On a phone there is no RD Gateway (rdp_gateway.rs).
+#[cfg(not(desktop))]
+#[allow(clippy::too_many_arguments)]
+async fn rdp_gateway_route(
+    _app: &tauri::AppHandle,
+    _db: &std::sync::Arc<StdMutex<Option<Connection>>>,
+    _fp_txs: &std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    _kbi_txs: &KbiTxs,
+    _attempt: &ssh_manager::ConnectAttempt,
+    _session_id: &str,
+    _address: &str,
+    _gateway: GatewayRow,
+    _server_user: &str,
+    _server_password: &zeroize::Zeroizing<String>,
+    _server_host: &str,
+    _server_port: u16,
+) -> Result<GatewayRoute, String> {
+    Err("An RD Gateway is used on a computer only: this server is set to go through one.".into())
 }
 
 /// Opens an RDP server in its tab with the built-in client (rdp_client.rs):
@@ -18510,36 +18825,47 @@ async fn rdp_builtin_open(
     };
     let attempt = ssh_manager::ConnectAttempt::new(Arc::clone(&state.session_generation), session_id.clone(), generation);
 
-    let ((name, host, port, user, password, protocol, jump_id, jump_name), shared_profile, card_choice) = {
+    let ((name, host, port, user, password, protocol, jump_id, jump_name), gateway, shared_profile, card_choice) = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         // Its jump host was deleted: never directly without asking (jump_gone.rs).
         jump_gone::refuse(conn, i64::from(server_id))?;
-        let row = conn.query_row(
+        let (row, gateway) = conn.query_row(
             "SELECT s.name, s.host, s.port,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.username ELSE s.username END,
                     CASE WHEN COALESCE(s.auth_type, 'vault') = 'vault' THEN c.password ELSE s.password END,
-                    s.protocol, s.jump_host_id, j.name
+                    s.protocol, s.jump_host_id, j.name,
+                    s.rdp_gateway, s.rdp_gateway_credential_id, g.id, g.username, g.password
              FROM servers s
              LEFT JOIN credentials c ON s.credential_id = c.id
              LEFT JOIN servers j ON j.id = s.jump_host_id
+             LEFT JOIN credentials g ON g.id = s.rdp_gateway_credential_id
              WHERE s.id = ?1",
             [server_id],
             |r| {
                 Ok((
-                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    zeroize::Zeroizing::new(r.get::<_, Option<String>>(4)?.unwrap_or_default()),
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<i32>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
+                    (
+                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        zeroize::Zeroizing::new(r.get::<_, Option<String>>(4)?.unwrap_or_default()),
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i32>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ),
+                    GatewayRow {
+                        address: r.get::<_, Option<String>>(8)?,
+                        own_login: r.get::<_, Option<i32>>(9)?.is_some(),
+                        login_found: r.get::<_, Option<i32>>(10)?.is_some(),
+                        user: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                        password: zeroize::Zeroizing::new(r.get::<_, Option<String>>(12)?.unwrap_or_default()),
+                    },
                 ))
             },
         )
         .map_err(|_| "Server not found".to_string())?;
-        (row, approvals::profile_is_shared(conn), server_card_choice(conn, server_id))
+        (row, gateway, approvals::profile_is_shared(conn), server_card_choice(conn, server_id))
     };
     if protocol.as_deref() != Some("rdp") {
         return Err(format!("{name} isn't an RDP server"));
@@ -18551,6 +18877,12 @@ async fn rdp_builtin_open(
     let port = u16::try_from(port).ok().filter(|p| *p > 0).unwrap_or(rdp::DEFAULT_PORT);
     let (width, height) = rdp_client::clamp_size(width, height);
     let target = rdp::address(&host, port);
+    // The RD Gateway (#475): a synced address the form wouldn't take, or one
+    // with an SSH server to go through, isn't tried.
+    let gateway_addr = rdp_gateway::normalize(gateway.address.as_deref())?;
+    if gateway_addr.is_some() && jump_id.is_some() {
+        return Err(format!("{name} is set to go through an SSH server and an RD Gateway: one of them, in its settings."));
+    }
     let shared_for = shared_for.unwrap_or_default();
     let shares = share.is_some() || allow_no_nla == Some(true) || clipboard == Some(true);
     let moved = shares && rdp::moved(shared_profile, &shared_for, &target);
@@ -18643,6 +18975,22 @@ async fn rdp_builtin_open(
         // task that carries the bytes is kept: it ends with the session.
         type Route = (tokio::io::DuplexStream, std::net::SocketAddr, Vec<russh::client::Handle<ssh_manager::ClientHandler>>, tokio::task::JoinHandle<()>);
         let (stream, client_addr, route, mut carrier): Route = match jump_id {
+            // Through the server's RD Gateway (#475).
+            None if gateway_addr.is_some() => {
+                let address = gateway_addr.clone().unwrap_or_default();
+                if card.is_some() {
+                    log("The network card chosen isn't used for the RD Gateway: it is reached the system's way.", "warning");
+                }
+                match rdp_gateway_route(&app, &db, &fp_txs, &kbi_txs, &attempt, &session_id, &address, gateway, &user, &password, &host, port).await {
+                    Ok((stream, addr, carrier)) => (stream, addr, Vec::new(), carrier),
+                    Err(reason) => {
+                        log(&reason, "error");
+                        forget_screen_client(&clients, &session_id, generation).await;
+                        fail(reason).await;
+                        return;
+                    }
+                }
+            }
             None => {
                 let tcp = match tokio::time::timeout(std::time::Duration::from_secs(15), dial::connect_via(&host, port, card.as_ref())).await {
                     Ok(Ok(s)) => s,
@@ -18747,7 +19095,7 @@ async fn rdp_builtin_open(
                 let (on_file, prior) = {
                     let guard = db.lock();
                     match guard.as_ref().ok().and_then(|g| g.as_ref()) {
-                        Some(conn) => rdp_cert_verdict(conn, &host, port, &fingerprint),
+                        Some(conn) => rdp_cert_verdict(conn, RDP_CERT_KIND, &host, port, &fingerprint),
                         None => return false,
                     }
                 };
@@ -18798,7 +19146,7 @@ async fn rdp_builtin_open(
                 if accepted {
                     if let Ok(guard) = db.lock() {
                         if let Some(conn) = guard.as_ref() {
-                            let _ = save_rdp_cert(conn, &host, port, &fingerprint);
+                            let _ = save_rdp_cert(conn, RDP_CERT_KIND, &host, port, &fingerprint);
                         }
                     }
                     say("Certificate accepted and saved.", "success");
@@ -19281,7 +19629,9 @@ async fn rdp_open_again(
             (password, approvals::profile_is_shared(conn))
         };
         if let Some(options) = options {
+            let gateway = session.options.gateway.take();
             session.options = options.checked().for_target(&session.target, shared_profile).0;
+            session.options.gateway = gateway;
         }
         let saved = password.as_deref().map(String::as_str);
         // Written again: another copy of the app may have cleared old files.
@@ -21161,27 +21511,33 @@ const INFO_SCRIPT_PORTS: &str = r#"if command -v ss >/dev/null 2>&1; then
   ss -tuln -p 2>/dev/null
 elif command -v netstat >/dev/null 2>&1; then
   printf 'ENGINE:netstat\n'
-  netstat -tulnp 2>/dev/null
+  # Those flags are Linux's. A BSD or macOS netstat has none of them (its -p
+  # wants a protocol) and exits on the spot, so there the sockets come out of
+  # `netstat -an`: every one of them, hence the picking out of the listening
+  # ones, with the port after a dot and no process column (that needs lsof).
+  netstat -tulnp 2>/dev/null || netstat -an 2>/dev/null | grep -E 'LISTEN|^udp'
 else
   printf 'ENGINE:none\n'
 fi
 "#;
 
 // Process list for the Processes tab. First line is a format tag the frontend
-// switches on. Prefer the procps `-eo` custom format (Linux); fall back to
-// BSD-style `ps aux` for minimal userlands. BusyBox's own `ps` (OpenWrt and
-// other routers, #386; Alpine) takes no `-eo` and has no %CPU column: on
-// OpenWrt it refuses `aux`, and on Alpine it takes `aux` and prints its own
-// PID USER TIME COMMAND, so `aux` counts only with a %CPU column. BusyBox's
-// `ps w` gives PID, USER and COMMAND (VSZ and STAT, or TIME, between them):
-// there CPU and memory come from /proc, in one awk over every process. %CPU is
-// the lifetime average, as procps' pcpu (utime+stime over the time since the
-// process started, in clock ticks of 100 a second); RSS is VmRSS (KiB), %MEM
-// that over MemTotal. Sorting + capping happen client-side so the probe stays
-// a single cheap snapshot suitable for a ~1s auto-refresh.
-const INFO_SCRIPT_PROCESSES: &str = r#"if ps -eo pid,user,pcpu,pmem,rss,comm >/dev/null 2>&1; then
+// switches on. Prefer the `-Ao` custom format (POSIX; `-A` is every process,
+// where `-e` means "with its environment" to a BSD or macOS ps, which then
+// lists only this login's own); fall back to BSD-style `ps aux` for minimal
+// userlands. BusyBox's own `ps` (OpenWrt and other routers, #386; Alpine)
+// takes no `-Ao` and has no %CPU column: on OpenWrt it refuses `aux`, and on
+// Alpine it takes `aux` and prints its own PID USER TIME COMMAND, so `aux`
+// counts only with a %CPU column. BusyBox's `ps w` gives PID, USER and
+// COMMAND (VSZ and STAT, or TIME, between them): there CPU and memory come
+// from /proc, in one awk over every process. %CPU is the lifetime average, as
+// procps' pcpu (utime+stime over the time since the process started, in clock
+// ticks of 100 a second); RSS is VmRSS (KiB), %MEM that over MemTotal.
+// Sorting + capping happen client-side so the probe stays a single cheap
+// snapshot suitable for a ~1s auto-refresh.
+const INFO_SCRIPT_PROCESSES: &str = r#"if ps -Ao pid,user,pcpu,pmem,rss,comm >/dev/null 2>&1; then
   printf 'PSFMT:full\n'
-  ps -eo pid,user,pcpu,pmem,rss,comm 2>/dev/null
+  ps -Ao pid,user,pcpu,pmem,rss,comm 2>/dev/null
 elif A=$(ps aux 2>/dev/null) && printf '%s\n' "$A" | head -n 1 | grep -q '%CPU'; then
   printf 'PSFMT:aux\n'
   printf '%s\n' "$A"
@@ -21279,10 +21635,16 @@ struct InfoSectionResult {
 // `ip`, `ifconfig`, `route` and `rc-service` too: without them the panel said
 // a server had no firewall, or no network, where it could have read them or
 // asked `sudo -n`. At the end, the user's own programs still come first.
-const INFO_PATH: &str = "PATH=\"${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin\"; export PATH\n";
+// … and the C locale, so what the panel reads comes in the words it reads.
+// A server logging its user in as de_DE answers "Die Operation ist nicht
+// zulässig" to a kill, and the retry with `sudo -n` — which looks for
+// "not permitted" — never happened; systemctl's "Interactive authentication
+// required" and sh's "not found" go the same way. Every probe and action the
+// panel sends goes through here (run_info_script, run_exec_capture).
+const INFO_ENV: &str = "PATH=\"${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin\"; export PATH\nLC_ALL=C; export LC_ALL\n";
 
-fn with_info_path(script: &str) -> String {
-    format!("{INFO_PATH}{script}")
+fn with_info_env(script: &str) -> String {
+    format!("{INFO_ENV}{script}")
 }
 
 // Run a script through a fresh exec channel on the live SSH session and
@@ -21309,7 +21671,7 @@ async fn run_info_script(
     let channel = shell_sftp::open_session_channel(&session_arc).await?;
     // Sending the script and reading what it prints share the time limit.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    remote_sh::run_script(&channel, &with_info_path(script), deadline).await?;
+    remote_sh::run_script(&channel, &with_info_env(script), deadline).await?;
     let mut stream = channel.into_stream();
 
     // 1 MB cap — defends the UI against pathological output (e.g. a server
@@ -21520,7 +21882,7 @@ async fn ssh_nft_chain(
 
 #[cfg(all(test, unix))]
 mod info_script_tests {
-    use super::{with_info_path, INFO_SCRIPT_PROCESSES};
+    use super::{with_info_env, INFO_SCRIPT_PROCESSES};
     use std::io::Write;
 
     /// `script` as the Info panel sends it, run by this machine's sh with
@@ -21533,7 +21895,7 @@ mod info_script_tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        sh.stdin.take().unwrap().write_all(crate::remote_sh::whole(&with_info_path(script)).as_bytes()).unwrap();
+        sh.stdin.take().unwrap().write_all(crate::remote_sh::whole(&with_info_env(script)).as_bytes()).unwrap();
         String::from_utf8_lossy(&sh.wait_with_output().unwrap().stdout).into_owned()
     }
 
@@ -21542,6 +21904,13 @@ mod info_script_tests {
     #[test]
     fn the_scripts_find_the_sbin_tools_after_the_users_own() {
         assert_eq!(run("printf %s \"$PATH\"", "/usr/local/bin:/usr/bin:/bin:/usr/games"), "/usr/local/bin:/usr/bin:/bin:/usr/games:/usr/local/sbin:/usr/sbin:/sbin");
+    }
+
+    // And answer in the words the panel reads them by, whatever language the
+    // login is in.
+    #[test]
+    fn the_scripts_ask_for_the_c_locale() {
+        assert_eq!(run("printf %s \"$LC_ALL\"", "/usr/bin:/bin"), "C");
     }
 
     // Alpine's BusyBox takes `ps aux` and prints its own PID USER TIME COMMAND:
@@ -21555,7 +21924,7 @@ mod info_script_tests {
         let ps = bin.join("ps");
         std::fs::write(
             &ps,
-            "#!/bin/sh\ncase \"$1\" in -eo) echo \"ps: bad -o argument 'pcpu'\" >&2; exit 1;; esac\nprintf 'PID   USER     TIME  COMMAND\\n    1 root      0:08 /sbin/init\\n'\n",
+            "#!/bin/sh\ncase \"$1\" in -Ao) echo \"ps: bad -o argument 'pcpu'\" >&2; exit 1;; esac\nprintf 'PID   USER     TIME  COMMAND\\n    1 root      0:08 /sbin/init\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -21606,7 +21975,7 @@ mod info_script_tests {
         let ps = bin.join("ps");
         std::fs::write(
             &ps,
-            "#!/bin/sh\ncase \"$1\" in -eo) exit 1;; esac\nprintf 'USER PID %%CPU %%MEM VSZ RSS TTY STAT START TIME COMMAND\\nroot 1 0.0 0.1 1000 900 ? Ss 10:00 0:01 /sbin/init\\n'\n",
+            "#!/bin/sh\ncase \"$1\" in -Ao) exit 1;; esac\nprintf 'USER PID %%CPU %%MEM VSZ RSS TTY STAT START TIME COMMAND\\nroot 1 0.0 0.1 1000 900 ? Ss 10:00 0:01 /sbin/init\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -21614,6 +21983,21 @@ mod info_script_tests {
         let out = run(INFO_SCRIPT_PROCESSES, &path);
         let _ = std::fs::remove_dir_all(&bin);
         assert_eq!(out.lines().collect::<Vec<_>>(), ["PSFMT:aux", "USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND", "root 1 0.0 0.1 1000 900 ? Ss 10:00 0:01 /sbin/init"], "{out}");
+    }
+}
+
+#[cfg(test)]
+mod info_probe_tests {
+    use super::{INFO_SCRIPT_PORTS, INFO_SCRIPT_PROCESSES};
+
+    /// What the probe asks of a BSD or macOS server. There `ps -e` means "with
+    /// its environment" and the list stays this login's own, and netstat takes
+    /// none of Linux's flags, so the fallback does without them.
+    #[test]
+    fn the_probe_asks_for_what_a_bsd_server_understands_too() {
+        assert!(INFO_SCRIPT_PROCESSES.contains("ps -Ao pid,user,pcpu,pmem,rss,comm"), "{INFO_SCRIPT_PROCESSES}");
+        assert!(!INFO_SCRIPT_PROCESSES.contains("ps -eo"), "{INFO_SCRIPT_PROCESSES}");
+        assert!(INFO_SCRIPT_PORTS.contains("netstat -tulnp 2>/dev/null || netstat -an"), "{INFO_SCRIPT_PORTS}");
     }
 }
 
@@ -21765,7 +22149,7 @@ async fn run_exec_capture_cut(
     };
     let channel = shell_sftp::open_session_channel(&session_arc).await?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    remote_sh::run_script(&channel, &with_info_path(cmd), deadline).await?;
+    remote_sh::run_script(&channel, &with_info_env(cmd), deadline).await?;
     let mut stream = channel.into_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut cut = false;
@@ -28328,7 +28712,7 @@ pub fn run() {
             accept_share, import_shared_profile, restore_personal_profile, share_set_role, share_revoke, share_leave, share_delete,
             profile_share_status, stop_sharing, profile_sync_stats, share_key_state, accept_share_key, share_replace_key, held_deletions_list, resolve_held_deletions, cloud_resume_profile, profile_copies, restore_profile_copy, folder_copy_status, folder_copy_choose, folder_copy_stop, folder_copy_now,
             set_editor_label,
-            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_start_dir, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
+            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_start_dir, set_server_rdp_gateway, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
             get_credentials, generate_ssh_key,
             add_folder, rename_folder, delete_folder, get_folders,
             tree_moves::move_servers, tree_moves::move_folder, tree_moves::delete_tree_items,
@@ -28499,6 +28883,34 @@ mod tests {
         state.bump_generation();
         assert!(state.has_unsaved_changes().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reading a saved password can fail (the login was deleted on another
+    /// device, the database is busy), and the form then opens with an empty
+    /// password box. Saving it must not take the password away.
+    #[test]
+    fn an_edited_login_keeps_a_password_the_form_could_not_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE credentials (id INTEGER PRIMARY KEY, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER)",
+            [],
+        ).unwrap();
+        conn.execute("INSERT INTO credentials (id, name, auth_type, username, password) VALUES (1, 'web', 'password', 'root', 'kept')", []).unwrap();
+        let saved = |c: &Connection| {
+            c.query_row("SELECT name, COALESCE(password, '') FROM credentials WHERE id = 1", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }).unwrap()
+        };
+
+        // No password sent: the name changes, the saved password stays.
+        update_credential_row(&conn, 1, "web 1", "password", "root", None, None).unwrap();
+        assert_eq!(saved(&conn), ("web 1".into(), "kept".into()));
+        // Emptied in the form: cleared, so it is asked for when connecting.
+        update_credential_row(&conn, 1, "web 1", "password", "root", Some(""), None).unwrap();
+        assert_eq!(saved(&conn), ("web 1".into(), String::new()));
+        // Typed: saved.
+        update_credential_row(&conn, 1, "web 1", "password", "root", Some("new"), None).unwrap();
+        assert_eq!(saved(&conn), ("web 1".into(), "new".into()));
     }
 
     /// A profile that has moved the generation on stays. And the name stays
