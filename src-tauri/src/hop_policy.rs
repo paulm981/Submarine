@@ -683,7 +683,7 @@ mod tests {
         );
         // The speed tests of a shared login run with the fork's tests there.
         assert_hooks("ssh_manager/fork_tests.rs", include_str!("ssh_manager/fork_tests.rs"), &[("", "mod jump_share;", 1)]);
-        assert_hooks("monitor.rs", include_str!("monitor.rs"), &[("run_poller", "hop_policy::queue_key(", 1)]);
+        assert_hooks("monitor/fork.rs", include_str!("monitor/fork.rs"), &[("jump_turn", "hop_policy::queue_key(", 1)]);
         // Moved out of lib.rs into a fork file of its own (#136).
         assert_hooks("connect_diag.rs", include_str!("connect_diag.rs"), &[("first_hop_route", "hop_policy::first_hop_in_config(", 1)]);
     }

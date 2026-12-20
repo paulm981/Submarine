@@ -44,7 +44,7 @@ fn next_body<'a>(src: &'a str, name: &str) -> Option<(&'a str, bool, &'a str)> {
             None => {
                 let code = text.trim_start();
                 let indent = &text[..text.len() - code.len()];
-                let after_fn = ["pub(crate) async fn ", "pub(crate) fn ", "pub async fn ", "pub fn ", "async fn ", "fn "]
+                let after_fn = ["pub(crate) async fn ", "pub(crate) fn ", "pub(super) async fn ", "pub(super) fn ", "pub async fn ", "pub fn ", "async fn ", "fn "]
                     .iter()
                     .find_map(|p| code.strip_prefix(p));
                 if after_fn.is_some_and(|rest| rest.strip_prefix(name).is_some_and(|r| r.starts_with(['(', '<']))) {
@@ -161,7 +161,7 @@ mod tests {
             include_str!("lib.rs"),
             &[("", "    mod fork;", 4), ("", "mod monitor_resume_tests;", 1), ("", "mod clone_server_tests;", 1)],
         );
-        assert_hooks("monitor.rs", include_str!("monitor.rs"), &[("", "mod jump_host_tests;", 1)]);
+        assert_hooks("monitor/fork.rs", include_str!("monitor/fork.rs"), &[("", "mod jump_host_tests;", 1)]);
         assert_hooks("docker.rs", include_str!("docker.rs"), &[("", "mod cmd_tests;", 1)]);
         assert_hooks("about.rs", include_str!("about.rs"), &[("", "    mod fork;", 1)]);
     }

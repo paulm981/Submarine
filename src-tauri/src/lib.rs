@@ -492,19 +492,23 @@ pub(crate) fn vault_decompress(compressed: &[u8]) -> Result<Vec<u8>, String> {
 
 fn save_vault_internal(state: &DbState) -> Result<(), String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] MUTEX_POISON_CONN")?;
-    let key_guard = state.master_key.lock().map_err(|_| "[STATE] MUTEX_POISON_KEY")?;
-    let salt_guard = state.salt.lock().map_err(|_| "[STATE] MUTEX_POISON_SALT")?;
-    let path_guard = state.db_path.lock().map_err(|_| "[STATE] MUTEX_POISON_PATH")?;
-
-    if let (Some(conn), Some(key), Some(salt), Some(path)) =
-        (&*conn_guard, &*key_guard, &*salt_guard, &*path_guard)
     {
+        let key_guard = state.master_key.lock().map_err(|_| "[STATE] MUTEX_POISON_KEY")?;
+        let salt_guard = state.salt.lock().map_err(|_| "[STATE] MUTEX_POISON_SALT")?;
+        let path_guard = state.db_path.lock().map_err(|_| "[STATE] MUTEX_POISON_PATH")?;
+
+        let (Some(conn), Some(key), Some(salt), Some(path)) =
+            (&*conn_guard, &*key_guard, &*salt_guard, &*path_guard)
+        else {
+            return Err("[STATE] MISSING_REQUIRED_RESOURCES_FOR_SAVE".into());
+        };
         save_vault_blocking(conn, key, salt, path)?;
         state.saved_at.store(conn.total_changes(), std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    } else {
-        Err("[STATE] MISSING_REQUIRED_RESOURCES_FOR_SAVE".into())
     }
+    // Free again: a running monitor looks whether its server changed.
+    drop(conn_guard);
+    monitor::vault_saved();
+    Ok(())
 }
 
 /// A command's save, unless the page saves once at the end of a batch of them
@@ -7434,6 +7438,9 @@ async fn save_vault_async(state: &DbState) -> Result<(), String> {
         let conn = cg.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         save_vault_blocking(conn, &key, &salt, &path)?;
         saved_at.store(conn.total_changes(), std::sync::atomic::Ordering::SeqCst);
+        // Free again, as in `save_vault_internal`.
+        drop(cg);
+        monitor::vault_saved();
         Ok(())
     })
     .await
@@ -9839,8 +9846,6 @@ async fn edit_server(
     app: tauri::AppHandle,
     state: tauri::State<'_, DbState>,
     ssh_state: tauri::State<'_, SshState>,
-    monitors: tauri::State<'_, MonitorMap>,
-    settings: tauri::State<'_, SharedSettings>,
     id: i32,
     name: String,
     host: String,
@@ -9945,13 +9950,6 @@ async fn edit_server(
     // `session-{server_id}` (see openServer in the frontend).
     if tunnels_changed {
         forget_session_rules(&app, &ssh_state, id).await;
-    }
-    // A running monitor of this server logs in again with the new details.
-    // The edit is saved either way.
-    if monitor::list(monitors.inner().clone()).await.iter().any(|m| m.node_id == id && !m.paused) {
-        if let Err(e) = restart_monitor(app, &state, monitors.inner(), settings.inner(), id).await {
-            eprintln!("[monitor] couldn't restart the monitor of server {id} after an edit: {e}");
-        }
     }
     Ok(())
 }
@@ -10685,12 +10683,11 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
 async fn allow_held(
     db_state: tauri::State<'_, DbState>,
     ssh: tauri::State<'_, SshState>,
-    map: tauri::State<'_, MonitorMap>,
     server_id: i32,
     items: Vec<String>,
     shown: approvals::Shown,
 ) -> Result<usize, String> {
-    let (allowed, customs) = {
+    let allowed = {
         let guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
         let uuid = approvals::server_uuid(conn, server_id as i64).ok_or("[SYNC] NO_SUCH_SERVER")?;
@@ -10698,19 +10695,8 @@ async fn allow_held(
         if allowed.is_empty() {
             return Ok(0);
         }
-        let customs = if allowed.iter().any(|i| i.starts_with("metric:")) {
-            load_monitor_config(conn, server_id)
-                .map(|(_, customs, _)| approvals::without_held_metrics(conn, Some(&uuid), customs))
-        } else {
-            None
-        };
-        (allowed, customs)
+        allowed
     };
-    if let Some(customs) = customs {
-        // Only a running poller takes the list; a stopped one reads it from
-        // the database when it starts.
-        let _ = monitor::set_custom_metrics(map.inner().clone(), server_id, customs).await;
-    }
     if allowed.iter().any(|i| i.starts_with("tunnel:")) {
         let mut rules_by_session = ssh.session_tunnel_specs.lock().await;
         if let Some(rules) = rules_by_session.get_mut(&format!("session-{server_id}")) {
@@ -14925,10 +14911,9 @@ pub(crate) fn ssh_preferred_algorithms() -> russh::Preferred {
     russh::Preferred {
         kex: Cow::Borrowed(KEX),
         key: Cow::Borrowed(KEY),
-        // No `*-cert-v01@openssh.com` host-key algorithms by default: they're
-        // added only for a host an @cert-authority line in known_hosts covers
-        // (client_config_for_target), so a server otherwise presents its plain
-        // host key (TOFU). See trust_policy::decide_certificate.
+        // No `*-cert-v01@openssh.com` host-key algorithms here: they're asked
+        // for only where an `@cert-authority` line can check a certificate
+        // (apply_host_key_algorithms). Elsewhere a server shows its plain key.
         host_key_certificates: Cow::Borrowed(&[]),
         cipher: Cow::Borrowed(CIPHER),
         mac: Cow::Borrowed(MAC),
@@ -14997,26 +14982,8 @@ fn build_ssh_client_config() -> russh::client::Config {
     config
 }
 
-/// `build_ssh_client_config`, asking `host:port` for the kinds of host key
-/// already on file for it first (`prefer_known_host_keys`).
-fn build_ssh_client_config_for(
-    db: &std::sync::Arc<StdMutex<Option<Connection>>>,
-    host: &str,
-    port: u16,
-) -> russh::client::Config {
-    let mut config = build_ssh_client_config();
-    if let Ok(guard) = db.lock() {
-        if let Some(conn) = guard.as_ref() {
-            prefer_known_host_keys(&mut config.preferred, &ssh_manager::known_host_families(conn, host, port));
-        }
-    }
-    config
-}
-
-/// The client config for one connection: `build_ssh_client_config_for`, then
-/// what known_hosts and `HostKeyAlgorithms` say. Host certificates are only
-/// asked for when an `@cert-authority` line can check them; `log` gets what
-/// was skipped.
+/// The client config for one connection: `build_ssh_client_config`, asking for
+/// the host keys this device can trust (`ask_for_trusted_host_keys`).
 fn client_config_for_target(
     db: &std::sync::Arc<StdMutex<Option<Connection>>>,
     host: &str,
@@ -15025,10 +14992,38 @@ fn client_config_for_target(
     host_key_algorithms: Option<&str>,
     log: &mut Vec<String>,
 ) -> russh::client::Config {
-    let mut config = build_ssh_client_config_for(db, host, port);
-    apply_host_key_algorithms(&mut config.preferred, trust.is_some_and(|t| t.has_cas()), host_key_algorithms, log);
-    trust_policy::keep_known_kinds_first(db, host, port, &mut config.preferred, log); // fork (#43)
+    let mut config = build_ssh_client_config();
+    ask_for_trusted_host_keys(&mut config.preferred, db, host, port, trust, host_key_algorithms, log);
     config
+}
+
+/// Which of its host keys `host:port` is asked for, in `preferred`. The kinds
+/// already trusted come first, whether the app accepted them or the user's
+/// known_hosts lists them (`trust`): a server shows one key, and another kind
+/// than the trusted one would look new. Host certificates are only asked for
+/// when an `@cert-authority` line can check them. `HostKeyAlgorithms` from
+/// `~/.ssh/config` has the last word; `log` gets what was skipped.
+///
+/// Monitoring's connections go through here too: asked in another order, a
+/// server would show it another key than the terminal accepted.
+pub(crate) fn ask_for_trusted_host_keys(
+    preferred: &mut russh::Preferred,
+    db: &StdMutex<Option<Connection>>,
+    host: &str,
+    port: u16,
+    trust: Option<&known_hosts::HostTrust>,
+    host_key_algorithms: Option<&str>,
+    log: &mut Vec<String>,
+) {
+    let mut families = trust.map(|t| t.key_families()).unwrap_or_default();
+    if let Ok(guard) = db.lock() {
+        if let Some(conn) = guard.as_ref() {
+            families.extend(ssh_manager::known_host_families(conn, host, port));
+        }
+    }
+    prefer_known_host_keys(preferred, &families);
+    apply_host_key_algorithms(preferred, trust.is_some_and(|t| t.has_cas()), host_key_algorithms, log);
+    trust_policy::keep_known_kinds_first(db, host, port, preferred, log); // fork (#43): terminals and monitoring
 }
 
 /// Host-key algorithms for a host. With a CA to check them, certificates of
@@ -15108,13 +15103,13 @@ fn apply_host_key_algorithms(preferred: &mut russh::Preferred, trusts_ca: bool, 
     preferred.host_key_certificates = std::borrow::Cow::Owned(certs);
 }
 
-/// Moves the host-key algorithms for kinds of key already on file for a host
+/// Moves the host-key algorithms for kinds of key already trusted for a host
 /// ahead of the others, each group in its usual order. A server with several
 /// host keys then shows the one this device trusts: a host first saved with
 /// its RSA key keeps showing that one after it gains an Ed25519 key, instead
 /// of an unknown key that would now get the "changed" warning
 /// (ssh_manager::judge_host_key).
-pub(crate) fn prefer_known_host_keys(preferred: &mut russh::Preferred, families: &[String]) {
+fn prefer_known_host_keys(preferred: &mut russh::Preferred, families: &[String]) {
     if families.is_empty() {
         return;
     }
@@ -15447,7 +15442,7 @@ mod connect_timeout_tests {
 
 #[cfg(test)]
 mod ssh_config_tests {
-    use super::{build_ssh_client_config, prefer_known_host_keys, ssh_preferred_algorithms};
+    use super::{build_ssh_client_config, client_config_for_target, prefer_known_host_keys, ssh_preferred_algorithms};
     use crate::ssh_test_server::{connect, connect_with_client, TestClient, TestServer};
     use std::borrow::Cow;
     use std::sync::Arc;
@@ -15481,18 +15476,29 @@ mod ssh_config_tests {
     }
 
     /// Against a real (in-process) server with an Ed25519 and an ECDSA host
-    /// key: the usual order gets the Ed25519 one, and with the ECDSA kind on
-    /// file for the host, the ECDSA one, which is the key this device trusts.
+    /// key: the usual order gets the Ed25519 one. With the ECDSA one trusted
+    /// for the host, accepted in the app or listed in the user's known_hosts,
+    /// it's the ECDSA one.
     #[tokio::test]
-    async fn a_server_with_two_host_keys_shows_the_kind_on_file() {
+    async fn a_server_with_two_host_keys_shows_the_kind_that_is_trusted() {
+        use russh::keys::PublicKeyBase64;
         let ecdsa = russh::keys::PrivateKey::random(
             &mut rand::rng(),
             russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 },
         )
         .unwrap();
-        for (on_file, shown) in [(vec![], "ssh-ed25519"), (vec!["ecdsa-sha2-nistp256".to_string()], "ecdsa-sha2-nistp256")] {
-            let mut config = build_ssh_client_config();
-            prefer_known_host_keys(&mut config.preferred, &on_file);
+        let file = std::env::temp_dir().join(format!("submarine-known-hosts-order-{}", std::process::id()));
+        std::fs::write(&file, format!("listed {} {}\n", ecdsa.public_key().algorithm(), ecdsa.public_key().public_key_base64())).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE known_hosts(host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
+             INSERT INTO known_hosts VALUES ('accepted', 22, 'FP', 'ecdsa-sha2-nistp256');",
+        )
+        .unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(Some(conn)));
+        for (host, shown) in [("new", "ssh-ed25519"), ("accepted", "ecdsa-sha2-nistp256"), ("listed", "ecdsa-sha2-nistp256")] {
+            let trust = crate::known_hosts::for_host(Some(vec![file.to_string_lossy().into_owned()]), host, 22).await;
+            let config = client_config_for_target(&db, host, 22, trust.as_ref(), None, &mut Vec::new());
             let client = TestClient::default();
             let negotiated = Arc::clone(&client.negotiated);
             let ecdsa = ecdsa.clone();
@@ -15500,8 +15506,9 @@ mod ssh_config_tests {
                 .await
                 .expect("in-process SSH connection");
             let names = negotiated.lock().unwrap().clone().expect("kex done");
-            assert_eq!(names.key.to_string(), shown);
+            assert_eq!(names.key.to_string(), shown, "{host}");
         }
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -16841,8 +16848,11 @@ async fn initiate_connection(
     };
     // Its jump host, proxy or ProxyCommand (see connect_route).
     let route = connect_route(jump_host_id, &proxy_type, proxy_host, proxy_port, &mut config_target);
-    let identities = config_target.identities(&user);
-    let known_files = config_target.known_hosts_files(&user);
+    // Who logs in, for `%r` in the config's paths: its `User` too, when the
+    // server is saved without one.
+    let login = config_target.user.clone();
+    let identities = config_target.identities(&login);
+    let known_files = config_target.known_hosts_files(&login);
     let host_trust = known_hosts::for_host(known_files, &config_target.host, config_target.port).await;
     let host_key_algorithms = config_target.host_key_algorithms();
     let mut config_log = config_target.log.clone();
@@ -27513,7 +27523,7 @@ async fn parse_ssh_config(path: Option<String>) -> Result<Vec<ImportedHost>, Str
             if meta.len() > 1024 * 1024 {
                 return Err(format!("{} is too large to be an SSH config.", read_path.display()));
             }
-            fs::read_to_string(&read_path).map_err(|e| format!("Failed to read {}: {}", read_path.display(), e))
+            fs::read(&read_path).map(ssh_config::text_of).map_err(|e| format!("Failed to read {}: {}", read_path.display(), e))
         })
         .await
         .map_err(|e| format!("Failed to read SSH config: {e}"))??;
@@ -27742,6 +27752,29 @@ mod client_import_tests {
     use super::{parse_client_hosts, parse_client_import, parse_mobaxterm_sessions_in, mobaxterm_skipped, expand_mobaxterm_path};
     // The fork's own tests of this, in a file of their own (#136).
     mod fork;
+
+    /// A `Match` block ends the `Host` block above it: what it sets went to
+    /// that host, so an imported server got another one's user or jump host.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn an_ssh_configs_match_block_is_nobodys_host() {
+        let path = std::env::temp_dir().join(format!("submarine-import-cfg-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            b"\xef\xbb\xbfHost web\r\n  HostName 10.0.0.5\r\n  IdentityFile ~/.ssh/first\r\n  IdentityFile ~/.ssh/second\r\n  User deploy # B\xfcro\r\n\
+              Match host *.corp exec \"test -z $X\"\r\n  User admin\r\n  ProxyJump bastion\r\n  Port 2222\r\n\
+              Host db # the old one\r\n  ProxyJump none\r\nHost=lab \"my lab\"\r\n  ProxyJump me@bastion:2200\r\n",
+        )
+        .unwrap();
+        let hosts = super::parse_ssh_config(Some(path.to_string_lossy().into_owned())).await;
+        let _ = std::fs::remove_file(&path);
+        let hosts = hosts.unwrap();
+        assert_eq!(hosts.iter().map(|h| h.host_alias.as_str()).collect::<Vec<_>>(), ["web", "db", "lab", "my lab"]);
+        let web = &hosts[0];
+        assert_eq!((web.hostname.as_str(), web.port, web.user.as_str(), web.proxy_jump.as_deref()), ("10.0.0.5", 22, "deploy", None));
+        assert_eq!(web.identity_file.as_deref(), Some("~/.ssh/first"));
+        assert_eq!((hosts[1].proxy_jump.as_deref(), hosts[2].proxy_jump.as_deref()), (None, Some("me@bastion:2200")));
+    }
 
     /// Lines as MobaXterm writes them: a blank before the first `#`, the
     /// icon, the `%`-separated settings, then the terminal settings.
@@ -28984,39 +29017,19 @@ mod local_browse_tests {
 /// Pulls the auth bundle needed to open a monitor session for a node. Returns
 /// the resolved (username, password, key_pem, passphrase) following the same
 /// "vault vs custom_*" rule the interactive connect path uses — so monitor
-/// auth never silently diverges from what the user sees in the form. A node
-/// with a jump host carries the jump host's bundle too; like
-/// resolve_jump_auth, the jump host's own jump host is never followed.
+/// auth never silently diverges from what the user sees in the form.
 fn resolve_node_auth_for_monitor(
     conn: &rusqlite::Connection,
     node_id: i32,
 ) -> Result<monitor::NodeAuth, String> {
     check_way_to(conn, node_id)?;
-    let (mut auth, jump_host_id) = resolve_node_auth_row(conn, node_id)?;
-    if let Some(jid) = jump_host_id.filter(|j| *j != node_id) {
-        let (mut jump, _) = resolve_node_auth_row(conn, jid)
-            .map_err(|e| format!("its jump host: {}", e))?;
-        // Reached directly, as connect_jump_host does.
-        jump.proxy_type = "none".into();
-        // By the card chosen for the server, else the jump host's own (netcard.rs).
-        jump.card = auth.card.clone().or(jump.card);
-        auth.jump = Some(Box::new(jump));
-    }
-    Ok(auth)
-}
-
-fn resolve_node_auth_row(
-    conn: &rusqlite::Connection,
-    node_id: i32,
-) -> Result<(monitor::NodeAuth, Option<i32>), String> {
     let mut stmt = conn.prepare("
         SELECT s.host, s.port,
                s.username, c.username,
                s.password, c.password,
                s.key_id,   c.key_id,
                s.auth_type, c.auth_type as cred_auth_type,
-               s.proxy_type, s.proxy_host, s.proxy_port,
-               s.jump_host_id, s.protocol
+               s.proxy_type, s.proxy_host, s.proxy_port, s.protocol, s.jump_host_id
         FROM servers s
         LEFT JOIN credentials c ON s.credential_id = c.id
         WHERE s.id = ?1
@@ -29037,13 +29050,44 @@ fn resolve_node_auth_row(
     let proxy_type: String = row.get::<_, Option<String>>(10).ok().flatten().unwrap_or_else(|| "none".into());
     let proxy_host: Option<String> = row.get(11).ok().flatten();
     let proxy_port: Option<i32> = row.get(12).ok().flatten();
-    let jump_host_id: Option<i32> = row.get(13).ok().flatten();
-    // An RDP, telnet or VNC server has no SSH shell to read numbers from
-    // (issue #3). The monitor panel doesn't offer them; this holds for a
-    // server that changed type since it was added there.
-    if let Some(kind) = non_ssh_kind(row.get::<_, Option<String>>(14).ok().flatten().as_deref()) {
-        return Err(format!("{kind} server can't be monitored"));
+    // Only an SSH server has a shell to read numbers from (issue #3, #179).
+    // One that was changed to another kind stays in the list, and says so.
+    if let Some(kind) = non_ssh_kind(row.get::<_, Option<String>>(13).ok().flatten().as_deref()) {
+        return Err(format!("{kind} server can't be monitored, only an SSH server"));
     }
+    let port = u16::try_from(port).map_err(|_| format!("port {port} isn't one"))?;
+    // Through its saved jump host, as its terminal goes (#472): one level,
+    // the jump host with its own saved login (`resolve_jump_auth`, which
+    // refuses one that isn't an SSH server) and reached the way the terminal
+    // reaches it, by this server's network card when it has one.
+    let jump = match row.get::<_, Option<i64>>(14).ok().flatten() {
+        Some(jid) => {
+            let jid = i32::try_from(jid).map_err(|_| "the jump host this server goes through isn't there any more".to_string())?;
+            let (j_host, j_port, j_user, j_password, j_key, j_agent) =
+                resolve_jump_auth(conn, jid)?.ok_or("the jump host this server goes through isn't there any more")?;
+            let (j_key, j_passphrase) = match j_key {
+                Some((pem, passphrase, _name)) => (Some(pem), passphrase),
+                None => (None, None),
+            };
+            Some(Box::new(monitor::NodeAuth {
+                host: j_host,
+                port: u16::try_from(j_port).map_err(|_| format!("the jump host's port {j_port} isn't one"))?,
+                username: j_user,
+                password: j_password,
+                private_key: j_key,
+                passphrase: j_passphrase,
+                // As in the terminal: no saved proxy on the way to the jump host.
+                proxy_type: "none".into(),
+                proxy_host: None,
+                proxy_port: None,
+                via_agent: j_agent,
+                card: server_card_choice(conn, node_id).or_else(|| server_card_choice(conn, jid)),
+                jump: None,
+                name: server_display_name(conn, jid),
+            }))
+        }
+        None => None,
+    };
 
     let (username, password, key_id) = if auth_type == "vault" {
         (c_user.unwrap_or_default(), c_pass, c_key)
@@ -29073,27 +29117,23 @@ fn resolve_node_auth_row(
         (None, None)
     };
 
-    Ok((
-        monitor::NodeAuth {
-            host,
-            port: valid_port(port)?,
-            // Blank stays blank: connect_for_monitor reports it instead of
-            // guessing root (#54).
-            username,
-            password,
-            private_key,
-            passphrase,
-            proxy_type,
-            proxy_host: proxy_host.filter(|s| !s.is_empty()),
-            proxy_port: proxy_port.map(|p| p as u16),
-            jump: None,
-            name: server_display_name(conn, node_id),
-            known_hosts: Default::default(),
-            via_agent: auth_type == "agent",
-            card: server_card_choice(conn, node_id),
-        },
-        jump_host_id,
-    ))
+    Ok(monitor::NodeAuth {
+        host,
+        port,
+        // Blank stays blank: the login reports it instead of guessing root
+        // (#54).
+        username,
+        password,
+        private_key,
+        passphrase,
+        proxy_type,
+        proxy_host: proxy_host.filter(|s| !s.is_empty()),
+        proxy_port: proxy_port.map(|p| p as u16),
+        via_agent: auth_type == "agent",
+        card: server_card_choice(conn, node_id),
+        jump,
+        name: None,
+    })
 }
 
 #[cfg(test)]
@@ -29124,6 +29164,17 @@ fn load_monitor_config(
     let metrics: Vec<String> = serde_json::from_str(&json_metrics).unwrap_or_else(|_| default_metrics());
     let customs: Vec<monitor::CustomMetric> = serde_json::from_str(&json_customs).unwrap_or_default();
     Some((metrics, customs, paused != 0))
+}
+
+/// What monitoring goes by for a node, as the vault has it now: its route and
+/// login, and what to read there. `None` when it isn't monitored (any more):
+/// turned off, or the server deleted, here or on another device.
+fn monitored_node(conn: &rusqlite::Connection, node_id: i32) -> Result<Option<monitor::Node>, String> {
+    let Some((metrics, customs, _)) = load_monitor_config(conn, node_id) else { return Ok(None) };
+    // Commands held for this device's OK don't run (see approvals.rs).
+    let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
+    let auth = resolve_node_auth_for_monitor(conn, node_id)?;
+    Ok(Some(monitor::Node { name: fetch_node_name(conn, node_id), auth, metrics, customs }))
 }
 
 fn upsert_monitor_config(
@@ -29343,10 +29394,11 @@ async fn monitor_remove(
     Ok(())
 }
 
+/// A running poller reads the new list by itself (monitor.rs `Plan`), as it
+/// does after `monitor_set_custom_metrics`.
 #[tauri::command]
 async fn monitor_set_metrics(
     db_state: tauri::State<'_, DbState>,
-    map: tauri::State<'_, MonitorMap>,
     node_id: i32,
     metrics: Vec<String>,
 ) -> Result<(), String> {
@@ -29359,31 +29411,26 @@ async fn monitor_set_metrics(
         upsert_monitor_config(conn, node_id, &metrics, &customs, paused)?;
     }
     save_vault_internal(&db_state)?;
-    // If a live poller exists, hot-update it; otherwise it'll pick up on resume.
-    let _ = monitor::set_enabled_metrics(map.inner().clone(), node_id, metrics).await;
     Ok(())
 }
 
+/// The list comes back whole from the panel, held commands included; those
+/// still don't run (`monitored_node`). An edited command is the user's own, and
+/// the write releases it (see approvals.rs).
 #[tauri::command]
 async fn monitor_set_custom_metrics(
     db_state: tauri::State<'_, DbState>,
-    map: tauri::State<'_, MonitorMap>,
     node_id: i32,
     customs: Vec<monitor::CustomMetric>,
 ) -> Result<(), String> {
-    let running = {
+    {
         let guard = db_state.conn.lock().map_err(|_| "lock")?;
         let conn = guard.as_ref().ok_or("db not ready")?;
         let (metrics, _, paused) = load_monitor_config(conn, node_id)
             .unwrap_or((default_metrics(), vec![], true));
         upsert_monitor_config(conn, node_id, &metrics, &customs, paused)?;
-        // The list comes back whole from the panel, held commands included;
-        // those still don't run (see approvals.rs). An edited command is the
-        // user's own, and the write above has already released it.
-        approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs)
-    };
+    }
     save_vault_internal(&db_state)?;
-    let _ = monitor::set_custom_metrics(map.inner().clone(), node_id, running).await;
     Ok(())
 }
 
@@ -29408,24 +29455,19 @@ async fn monitor_resume(
         upsert_monitor_config(conn, node_id, &metrics, &customs, false)?;
     }
     save_vault_internal(&db_state)?;
-    // Always a new poller: a paused one keeps the login it was started with,
-    // and the server may have been edited since.
+    // Always a new poller, so a resume tries at once.
     restart_monitor(app, &db_state, map.inner(), settings.inner(), node_id).await
 }
 
-/// Starts `node_id`'s poller again with what the vault holds now. A poller
-/// keeps the login it was started with, so an edited server needs a new one.
+/// Starts `node_id`'s poller, in place of the one it has, if any. `Err`: the
+/// server can't be monitored as it's saved now.
 async fn restart_monitor(app: tauri::AppHandle, db_state: &DbState, map: &MonitorMap, settings: &SharedSettings, node_id: i32) -> Result<(), String> {
-    let (auth, metrics, customs, name) = {
+    let node = {
         let guard = db_state.conn.lock().map_err(|_| "lock")?;
         let conn = guard.as_ref().ok_or("db not ready")?;
-        let (metrics, customs, _) = load_monitor_config(conn, node_id).unwrap_or((default_metrics(), vec![], false));
-        let name = fetch_node_name(conn, node_id);
-        // Commands held for this device's OK don't run (see approvals.rs).
-        let customs = approvals::without_held_metrics(conn, approvals::server_uuid(conn, node_id as i64).as_deref(), customs);
-        (resolve_node_auth_for_monitor(conn, node_id)?, metrics, customs, name)
+        monitored_node(conn, node_id)?.ok_or_else(|| format!("Node {} is not in the monitor list", node_id))?
     };
-    monitor::start_monitor(app, map.clone(), std::sync::Arc::clone(&db_state.conn), settings.clone(), node_id, name, auth, metrics, customs, false).await;
+    monitor::start_monitor(app, map.clone(), std::sync::Arc::clone(&db_state.conn), settings.clone(), node_id, node).await;
     Ok(())
 }
 
@@ -29487,8 +29529,7 @@ async fn monitor_resume_all(
     };
     save_vault_internal(&db_state)?;
 
-    // A new poller for each paused or missing one (a paused one keeps the
-    // login it was started with); running ones go on as they are.
+    // A new poller for each paused or missing one; running ones go on.
     let running: std::collections::HashSet<i32> =
         monitor::list(map.inner().clone()).await.into_iter().filter(|m| !m.paused).map(|m| m.node_id).collect();
     // One that can't start (its jump host was deleted, say) doesn't keep the

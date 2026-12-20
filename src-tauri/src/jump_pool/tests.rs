@@ -69,7 +69,7 @@ async fn refused_login(link: &ShapedLink) -> Result<client::Handle<TestClient>, 
     );
     let mut h = client::connect_stream(Arc::new(tune(client::Config::default())), c, TestClient::default()).await?;
     let k = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
-    if crate::ssh_manager::authenticate_with_key(&mut h, "alice", k).await? {
+    if crate::ssh_manager::authenticate_with_key_result(&mut h, "alice", k).await?.success() {
         Ok(h)
     } else {
         Err(russh::Error::NotAuthenticated)
