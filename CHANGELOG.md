@@ -9,6 +9,16 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.6.0-fork.2
+
+- **Share a set of servers with the AI in one step.** Right-click a folder in the session tree, or servers you selected, and pick Share with Claude Code (or Codex): the ones not open yet open, and each is shared as soon as it connects. Stop sharing takes them all off. In the AI pane, the Servers button lists the open servers with a tick each, and All and None. Each command still waits for your Allow, as before. ([#356](https://github.com/paulm981/Submarine/issues/356))
+- **Remote Desktop fixes from the original project.** A held Shift no longer turns on Sticky Keys, Ctrl+Alt+End sends Ctrl+Alt+Del, the mouse pointer takes the server's shapes (resize arrows, the I-beam), Num Lock and Caps Lock stay in step, and the notes over the desktop no longer make it resize. ([#357](https://github.com/paulm981/Submarine/issues/357))
+- **Monitoring: servers behind a jump host can be added again.** The Monitor page's Add list had stopped showing them; monitoring them through the jump host works as before. ([#357](https://github.com/paulm981/Submarine/issues/357))
+- **Terminal: input methods on a Mac, and Nerd Font icons.** Typing Chinese or Japanese through a Mac input method no longer drops the next word after Shift or Caps Lock. Nerd Font icons (in a prompt, or tools like Zellij) draw when a Nerd Font is installed, and a glyph wider than its cell is scaled to fit. From the original project. ([#357](https://github.com/paulm981/Submarine/issues/357))
+- **Serial ports: a port name per computer, local echo and the Enter key.** A serial server can have its own port name on each computer (COM3 on one, /dev/ttyUSB0 on another), local echo for a device that doesn't send back what you type, and a choice of what Enter sends. Android phones and tablets can open a serial port through a USB adapter. From the original project. ([#357](https://github.com/paulm981/Submarine/issues/357))
+- **The AI chat: pick a model from a list, and answer its questions.** The chat's options list the provider's own models. The assistant can stop and ask you a question, with choices to press or a box to type in. A right-click on a chat opens its menu (rename, duplicate, continue in a new chat), a chat keeps answering while you work elsewhere, and Full access is confirmed by pressing twice instead of waiting 5 seconds. From the original project. ([#357](https://github.com/paulm981/Submarine/issues/357))
+- **Share with AI from the title bar, like Broadcast.** The AI panel (the title bar's AI button) has a Servers button on each AI tab: it lists your open servers with a tick each, and All and None. Tick to share, untick to stop. ([#363](https://github.com/paulm981/Submarine/issues/363))
+
 ## v0.6.0-fork.1
 
 - **A network card per server.** In a server's settings, pick which network card (Wi-Fi, Ethernet, a VPN) its connections leave by, on this computer. A jump host's connection follows it too. (Their [#440](https://github.com/SinaXhpm/submarine/pull/440); [#349](https://github.com/paulm981/Submarine/issues/349))
