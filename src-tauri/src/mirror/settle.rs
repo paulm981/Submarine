@@ -14,6 +14,23 @@ pub(crate) fn is_plain_file(attrs: &FileAttributes) -> bool {
     attrs.permissions.is_some_and(|p| p & 0o170000 == 0o100000)
 }
 
+/// A symbolic link, by the file type in its permissions (lstat).
+pub(crate) fn is_link(attrs: &FileAttributes) -> bool {
+    attrs.permissions.is_some_and(|p| p & 0o170000 == 0o120000)
+}
+
+/// The permissions of a file pushed in place of a link: the local file's,
+/// no more open than the file the link led to; with none of its own (a
+/// Windows disk), the target's; with neither, 0600.
+pub(crate) fn link_replaced_mode(local: Option<u32>, led_to: Option<u32>) -> u32 {
+    match (local, led_to.filter(|&m| m != 0)) {
+        (Some(l), Some(t)) => l & t,
+        (Some(l), None) => l,
+        (None, Some(t)) => t,
+        (None, None) => 0o600,
+    }
+}
+
 /// The permissions a pushed file takes over from the one it replaces:
 /// without setuid and setgid, which would run it as whoever owned the old
 /// file.
@@ -80,7 +97,9 @@ mod hook_tests {
                 ("dry_run", "patterns_in_bounds(&spec)?;", 1),
                 // A push looks at what's there without following a link, and
                 // writes a new file it made itself (#317).
-                ("sftp_upload_file", "sftp.symlink_metadata(remote).await.ok().filter(is_plain_file)", 1),
+                ("sftp_upload_file", "sftp.symlink_metadata(remote).await.ok()", 1),
+                ("sftp_upload_file", "there.clone().filter(is_plain_file)", 1),
+                ("sftp_upload_file", "link_replaced_mode(local, led_to)", 1),
                 ("sftp_upload_file", "map(pushed_mode)", 1),
                 ("shell_sync_put", "map(pushed_mode)", 1),
                 ("shell_sync_scan", "!is_plain_file(a)", 1),
@@ -140,5 +159,22 @@ mod pattern_bound_tests {
         assert!(only.contains("\"Only these\" is longer than 512"), "{only}");
         let skip = patterns_in_bounds(&spec(vec![], long)).unwrap_err();
         assert!(skip.contains("\"Skip these\" is longer than 512"), "{skip}");
+    }
+}
+
+#[cfg(test)]
+mod link_mode_tests {
+    use super::link_replaced_mode;
+
+    /// A link's replacement is no more open than what it led to, never
+    /// setuid, and private when nothing says otherwise.
+    #[test]
+    fn a_link_replaced_is_no_more_open_than_its_target() {
+        assert_eq!(link_replaced_mode(Some(0o644), Some(0o600)), 0o600, "a private target stays private");
+        assert_eq!(link_replaced_mode(Some(0o640), Some(0o755)), 0o640, "the local file's when it's tighter");
+        assert_eq!(link_replaced_mode(None, Some(0o600)), 0o600, "Windows: the target's");
+        assert_eq!(link_replaced_mode(Some(0o755), None), 0o755, "a dangling link: the local file's");
+        assert_eq!(link_replaced_mode(None, None), 0o600);
+        assert_eq!(link_replaced_mode(None, Some(0)), 0o600, "none told is none known");
     }
 }

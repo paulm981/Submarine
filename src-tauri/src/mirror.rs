@@ -605,11 +605,21 @@ async fn sftp_upload_file(sftp: &SftpSession, local: &Path, remote: &str, is_new
     // The file there itself, not what a link leads to (lstat): someone who
     // can write in the folder could put a link to a setuid program there.
     // Only a regular file's permissions and owner are taken over.
-    let existing = if is_new { None } else { sftp.symlink_metadata(remote).await.ok().filter(is_plain_file) };
+    let there = if is_new { None } else { sftp.symlink_metadata(remote).await.ok() };
+    let existing = there.clone().filter(is_plain_file);
     let mode = match &existing {
         // No permissions told (an FTP server may not: none at all) is the
         // server's own for a new file, as in the original project's #498.
         Some(a) => a.permissions.map(pushed_mode).filter(|&m| m != 0),
+        // A link is replaced, never written through: the local file's
+        // permissions, but no more open than the file the link led to, read
+        // only (a link to a private file stays private). With no local ones
+        // (Windows), the target's, or 0600 when those can't be read.
+        None if there.as_ref().is_some_and(is_link) => {
+            let local = tokio::fs::metadata(local).await.ok().and_then(|m| shell_sync_local_mode(&m));
+            let led_to = sftp.metadata(remote).await.ok().filter(is_plain_file).and_then(|a| a.permissions.map(|p| p & 0o777));
+            Some(link_replaced_mode(local, led_to))
+        }
         None => tokio::fs::metadata(local).await.ok().and_then(|m| shell_sync_local_mode(&m)),
     };
     let tmp = format!("{}.submarine-tmp", remote);
@@ -3773,7 +3783,8 @@ mod tests {
             // upload must not touch, and a mirror may run as root. The link
             // is replaced by the file, as a new one; what it led to is left.
             assert_eq!(files["/srv/link.conf"].to, None);
-            assert_eq!(now("link.conf").2, &b"new"[..]);
+            // No more open than the file it led to.
+            assert_eq!((now("link.conf").0, now("link.conf").2), (0o640, &b"new"[..]));
             assert_eq!(now("real.conf"), (0o640, 1000, &b"old"[..]));
             // No mode told (FTP): the server's own for a new file, not none at all.
             assert_eq!(now("unknown").0, 0o644);
