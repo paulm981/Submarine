@@ -1,39 +1,15 @@
 //! The fork's parts of the sync engine (lib.rs, collect_local_records,
 //! apply_remote_records, apply_remote_inner, resolve_held and apply_entity),
 //! kept here so a sync with the original project doesn't conflict on them:
-//! one batch's merge (`merge_batch`), what comes after it, and the late
-//! columns.
+//! one batch's merge (`merge_batch`), what comes after it, and the columns
+//! this device leaves out of what it sends.
 
 use crate::*;
 use rusqlite::Connection;
 
-/// Nullable synced columns added after their entity already synced. A peer on
-/// an older build sends records without the key, which means "this build
-/// doesn't know the field", not "clear it" — so the merge keeps this device's
-/// value then (and leaves it NULL on a fresh insert). `position` has its own
-/// shim in apply_entity, as it is NOT NULL. `scope` is a command's (#185).
-/// `protocol` is a server's type (#173: NULL for SSH, "rdp", "telnet",
-/// "vnc"): a peer from before it doesn't turn this device's RDP, telnet or
-/// VNC server back into an SSH one. `is_secret` and `tags` are a command's
-/// (their #356): a peer from before them doesn't clear a secret flag or tags.
-/// `auto_open` is a server's "At startup: Open the tab" (their #394): a peer
-/// from before it doesn't turn it off. `serial` is a serial port's line
-/// settings (their #453), and `start_dir` the folder a server's files open
-/// in (their #466): a peer from before them doesn't clear them.
-pub(crate) const LATE_COLS: &[&str] = &["terminal_theme", "highlight", "scope", "protocol", "run_on_connect_every", "is_secret", "tags", "auto_open", "serial", "start_dir", "rdp_gateway", "icon"];
-
-/// A LATE_COLS column a record doesn't carry, and what is kept with it: an
-/// RDP server's gateway (the original project's #478) with the saved login
-/// it takes, which a peer from before them knows neither of.
-pub(crate) fn kept_with(col: &str) -> Vec<&str> {
-    match col {
-        "rdp_gateway" => vec!["rdp_gateway", "rdp_gateway_credential_id"],
-        _ => vec![col],
-    }
-}
-
-/// LATE_COLS whose NULL means "not known here", and so is left out of what
-/// this device sends, as an older peer leaves it out. A server's row inserted
+/// Columns whose NULL means "not known here", and so is left out of what
+/// this device sends, as an older peer leaves it out: a record without a
+/// column leaves this device's value as it is (apply_entity). A server's row inserted
 /// from an older peer's record has them NULL; sent on as null (the store sync
 /// sends every row each time, and a merge may pick that copy), it would
 /// clear the scheme or highlight set on a device that has one. The app's
@@ -161,6 +137,7 @@ pub(crate) fn merge_batch(tx: &Connection, key: &[u8; 32], records: &[&SyncRecor
     // Re-resolve every optional FK against the FINAL state of the batch, now that
     // both the entities and the tombstones have landed.
     repair_links(tx, fk_fixups);
+    restore_links(tx)?;
     for (table, uuid, before) in &watched {
         approvals::hold_changes(tx, table, uuid, before.as_ref())?;
     }
@@ -212,7 +189,6 @@ mod hook_tests {
             &[
                 ("", "mod sync_merge;", 1),
                 ("collect_local_records", "sync_merge::outgoing(conn, spec.table, &uuid, payload)?", 1),
-                ("apply_entity", "sync_merge::LATE_COLS.contains(c)", 1),
                 ("apply_remote_records", "sync_merge::after_merge(conn, r)", 1),
                 ("apply_remote_inner", "sync_merge::merge_batch(&tx, key, &records, refused.len(), true)?", 1),
                 ("resolve_held", "sync_merge::merge_batch(&tx, key, &records, 0, false)?", 1),

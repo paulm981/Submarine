@@ -149,39 +149,6 @@ pub fn keep_ssh(conn: &Connection, uuid: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Refused when on-connect commands are allowed against a text that isn't
-/// theirs any more. The frontend looks for `HELD_CHANGED`.
-pub const HELD_CHANGED: &str =
-    "[SYNC] HELD_CHANGED: These on-connect commands were changed again after they were shown to you. Look at them again before you allow them.";
-
-/// The on-connect commands are held by their item alone, which a newer synced
-/// text keeps. So an OK counts only for what the user was shown: `seen` must
-/// be the text the row has now, and is needed whenever `allowing` them, and
-/// `seen_every` whether they were shown as going into each new terminal (no
-/// answer counts as "no"). Anything else is refused (`HELD_CHANGED`), and the
-/// user is asked again.
-pub fn check_seen_run_on_connect(
-    conn: &Connection,
-    uuid: &str,
-    allowing: bool,
-    seen: Option<&str>,
-    seen_every: Option<bool>,
-) -> Result<(), String> {
-    let Some(seen) = seen else {
-        return if allowing { Err(HELD_CHANGED.into()) } else { Ok(()) };
-    };
-    let (now, every): (String, bool) = conn
-        .query_row("SELECT COALESCE(run_on_connect, ''), run_on_connect_every FROM servers WHERE uuid = ?1", [uuid], |r| {
-            Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0) != 0))
-        })
-        .map_err(|e| format!("[SYNC] ALLOW: {e}"))?;
-    if now == seen && every == seen_every.unwrap_or(false) {
-        Ok(())
-    } else {
-        Err(HELD_CHANGED.into())
-    }
-}
-
 // Every call from the original project's code into this file (fork_hooks.rs):
 /// "Keep it SSH" (or RDP, or FTPS) for a server whose switch to telnet, VNC
 /// or plain FTP is held:
@@ -224,8 +191,6 @@ mod hook_tests {
             include_str!("../lib.rs"),
             &[
                 ("run", "approvals::keep_server_ssh", 1),
-                // A held run-on-connect is asked about again (#317).
-                ("allow_held", "approvals::check_seen_run_on_connect(conn, &uuid, allowing_commands, run_on_connect.as_deref(), run_on_connect_every)?", 1),
             ],
         );
         // The sync merge's batch, out of lib.rs into a fork file (#163).

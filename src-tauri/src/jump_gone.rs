@@ -173,6 +173,14 @@ pub async fn jump_host_connect_directly(state: tauri::State<'_, crate::DbState>,
 
 fn connect_directly(conn: &Connection, server_id: i64) -> Result<(), String> {
     clear(conn, server_id)?;
+    // The original project's note of the same (lib.rs, `LOST_LINKS`; their
+    // #496) goes too, or it would refuse the server in turn.
+    conn.execute_batch(crate::LOST_LINKS).map_err(db("JUMP_GONE_DIRECT_FAILED"))?;
+    conn.execute(
+        "DELETE FROM lost_links WHERE tab = 'servers' AND col = 'jump_host_id' AND uuid = (SELECT uuid FROM servers WHERE id = ?1)",
+        params![server_id],
+    )
+    .map_err(db("JUMP_GONE_DIRECT_FAILED"))?;
     conn.execute(
         "UPDATE servers SET jump_host_id = NULL
          WHERE id = ?1 AND jump_host_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM servers j WHERE j.id = servers.jump_host_id)",
@@ -303,9 +311,11 @@ mod tests {
             ("monitor_resume_all", "jump_gone::resume_skipped(&db_state, skipped)", 1),
             ("run", "jump_gone::jump_host_connect_directly", 1),
         ];
-        // Every way of connecting to a saved server asks first.
+        // Every way of connecting to a saved server asks first: the original
+        // project's check of the way there (their #496) asks this too.
+        lib.push(("check_way_to", "jump_gone::refuse(", 1));
         for opens in ["initiate_connection", "initiate_rdp", "rdp_builtin_open", "telnet_connect", "vnc_open", "ftp_connect", "resolve_node_auth_for_monitor"] {
-            lib.push((opens, "jump_gone::refuse(", 1));
+            lib.push((opens, "check_way_to(conn, ", 1));
         }
         assert_hooks("lib.rs", include_str!("lib.rs"), &lib);
         assert_hooks("tree_moves.rs", include_str!("tree_moves.rs"), &[("unlink_jump_hosts", "jump_gone::note_behind(", 1)]);

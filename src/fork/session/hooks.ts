@@ -9,6 +9,7 @@ import type { ConfirmOptions } from "../../ui/confirm";
 import { reorderById, useTabDrag } from "../../ui/tabDrag";
 import { dockedTerminal } from "../../ui/terminalDock";
 import { findAiTools, sharedWith, useAi } from "../../util/ai";
+import { heldAsShown, heldChanged } from "../../util/held";
 import { withoutPasteControls } from "../../util/pasteText";
 import { writeTerminal } from "../../util/terminalWrite";
 import { IS_ANDROID } from "../../util/platform";
@@ -149,11 +150,11 @@ export const useOnConnect = ({ session, terminals, connectionEpoch, confirmRef, 
               return null;
             }
             try {
-              await invoke("allow_held", { serverId: session.serverId, items: ["run_on_connect"], runOnConnect: text, runOnConnectEvery: every });
+              await invoke("allow_held", { serverId: session.serverId, items: ["run_on_connect"], shown: heldAsShown({ run_on_connect: text, run_on_connect_every: every }) });
               window.dispatchEvent(new Event("submarine-held-changed"));
               return text;
             } catch (e) {
-              if (!String(e).includes("HELD_CHANGED")) {
+              if (!heldChanged(e)) {
                 addLog(`ALLOW_FAILED: ${e}`, "error");
                 return null;
               }

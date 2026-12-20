@@ -18,6 +18,7 @@ import { CLOSE_TAB_ASKING } from "../session/split";
 import { logLine } from "../../util/diagnostics";
 import { visibleName } from "../../util/fileName";
 import { folderTree } from "../../util/folderTree";
+import { isMove, movedOnTheWay } from "../../util/held";
 import { readRdpOptions, writeRdpOptions } from "../../util/rdpOptions";
 import { readSessionKeep, writeSessionKeep } from "../../util/sessionKeep";
 import { serverProtocol } from "../../util/serverProtocol";
@@ -83,26 +84,12 @@ export const useHighlightRules = (addLog: AddLog) => {
 };
 
 /** The review dialog's answers in the server list, beyond the original
- *  project's allowHeld: `allowHeldSeen` allows on-connect commands only as
- *  they were shown (`runOnConnect`, and `runOnConnectEvery` whether they go
- *  into each new terminal): when either changed meanwhile the OK is refused
- *  and the review shows them as they are now. `keepServerSsh` declines a
- *  held switch to telnet, VNC or plain FTP: the server stays SSH (or RDP, or
- *  FTPS), and the
- *  other computers get it back as that with the next sync. `keepAiPolicy`
- *  keeps a teammate's move that let the AI do more on a server as it was:
- *  the server stays at "Ask every time" here until it's changed (#115). */
+ *  project's allowHeld: `keepServerSsh` declines a held switch to telnet,
+ *  VNC or plain FTP: the server stays SSH (or RDP, or FTPS), and the other
+ *  computers get it back as that with the next sync. `keepAiPolicy` keeps a
+ *  teammate's move that let the AI do more on a server as it was: the
+ *  server stays at "Ask every time" here until it's changed (#115). */
 export const useHeldActions = (addLog: AddLog, refreshServers: () => Promise<void>) => {
-  const allowHeldSeen = useCallback(async (serverId: number, items: string[], runOnConnect?: string, runOnConnectEvery?: boolean) => {
-    try {
-      await invoke("allow_held", { serverId, items, runOnConnect: runOnConnect ?? null, runOnConnectEvery: runOnConnectEvery ?? null });
-      addLog(items.length ? `Allowed ${items.length} held change${items.length === 1 ? "" : "s"}.` : "Allowed the held changes.", "success");
-    } catch (e) {
-      if (String(e).includes("HELD_CHANGED")) addLog("Those on-connect commands were changed again. Look at them again before you allow them.", "warn");
-      else addLog(`ALLOW_FAILED: ${e}`, "error");
-    }
-    await refreshServers();
-  }, [addLog, refreshServers]);
   const keepServerSsh = useCallback(async (serverId: number) => {
     try {
       if (await invoke<boolean>("keep_server_ssh", { serverId })) addLog("Kept the server as it was.", "success");
@@ -120,7 +107,7 @@ export const useHeldActions = (addLog: AddLog, refreshServers: () => Promise<voi
     }
     await refreshServers();
   }, [addLog, refreshServers]);
-  return { allowHeldSeen, keepServerSsh, keepAiPolicy };
+  return { keepServerSsh, keepAiPolicy };
 };
 
 /** The title bar's tab strip: dragging a server tab to a new place reorders
@@ -359,7 +346,7 @@ export const useSessionTree = (o: {
   profile: string | null; servers: any[]; folders: any[]; sessions: DesktopSession[];
   statuses: Record<string, string>; waiting: Set<string>; activeView: string;
   setSessions: SetList<DesktopSession>; setActiveView: (v: string) => void; setMergedSessionIds: (ids: string[]) => void;
-  allowHeld: (serverId: number, items: string[]) => Promise<void>;
+  allowHeld: (server: any, items: string[]) => Promise<boolean>;
   editServer: (server: any) => void; renameFolder: (id: number, name: string) => Promise<void>;
   newServer: { setNewNode: (node: any) => void; defaultNode: any; setFormError: (e: string) => void; setIsPanelOpen: (open: boolean) => void };
   refreshFolders: () => Promise<void>; refreshServers: () => Promise<void>; bumpSync: () => void; addLog: AddLog;
@@ -455,20 +442,20 @@ export const useSessionTree = (o: {
   const passMoved = async (list: any[]) => {
     const isOpen = new Set(o.sessions.map((s) => s.id));
     const ok: any[] = [];
-    for (const server of list) {
-      const moved: string | undefined = isOpen.has(`session-${server.id}`)
-        ? undefined
-        : (server.held || []).find((i: string) => i.startsWith("moved:"));
-      if (moved) {
+    next: for (const server of list) {
+      // The server, or the jump host it goes through (the original project's
+      // movedOnTheWay, their #496): each move is asked about, and allowed only
+      // as it was shown.
+      for (const moved of isOpen.has(`session-${server.id}`) ? [] : movedOnTheWay(server, o.servers)) {
+        const item: string = moved.held.find(isMove);
         const yes = await confirm({
           title: "Connect to the new address?",
-          message: `${server.name} now connects to ${server.moved_to || "a new address"}. It connected to ${moved.slice("moved:".length)}, and this device hasn't allowed the change.`,
+          message: `${moved.name} now connects to ${moved.moved_to || "a new address"}. It connected to ${item.slice("moved:".length)}, and this device hasn't allowed the change.`,
           okLabel: "Allow and connect",
           cancelLabel: "Not now",
           safeDefault: true,
         });
-        if (!yes) continue;
-        await o.allowHeld(server.id, [moved]);
+        if (!yes || !(await o.allowHeld(moved, [item]))) continue next;
       }
       ok.push(server);
     }
