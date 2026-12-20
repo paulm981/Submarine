@@ -142,6 +142,7 @@ pub(crate) fn unlink_jump_hosts(conn: &Connection, servers: &[i64]) -> Result<()
     for id in servers {
         crate::jump_gone::note_behind(conn, *id)?;
     }
+    remember_links(conn, servers)?;
     crate::sync_merge::with_merge_flag(conn, |c| {
         let mut stmt =
             c.prepare("UPDATE servers SET jump_host_id = NULL WHERE jump_host_id = ?1").map_err(db("JUMP_UNLINK_FAILED"))?;
@@ -150,6 +151,28 @@ pub(crate) fn unlink_jump_hosts(conn: &Connection, servers: &[i64]) -> Result<()
         }
         Ok(())
     })
+}
+
+/// What points at the servers is remembered first, as the original
+/// project's delete trigger would have (lib.rs, `remember_links_sql`), which
+/// finds nothing once the links are cleared: the rows go on sending the jump
+/// host's uuid, so another device doesn't take the link as cleared and
+/// connect them directly.
+fn remember_links(conn: &Connection, servers: &[i64]) -> Result<(), String> {
+    conn.execute_batch(crate::LOST_LINKS).map_err(db("JUMP_UNLINK_FAILED"))?;
+    let remember = crate::remember_links_sql("servers", "?1", "(SELECT uuid FROM servers WHERE id = ?1)");
+    for id in servers {
+        let has_uuid = conn
+            .query_row("SELECT 1 FROM servers WHERE id = ?1 AND uuid IS NOT NULL", params![id], |_| Ok(()))
+            .is_ok();
+        if !has_uuid {
+            continue;
+        }
+        for sql in &remember {
+            conn.execute(sql, params![id]).map_err(db("JUMP_UNLINK_FAILED"))?;
+        }
+    }
+    Ok(())
 }
 
 fn delete_in(conn: &Connection, servers: &[i64], folders: &[i64]) -> Result<(), String> {
