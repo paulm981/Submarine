@@ -13,7 +13,7 @@ import { useBroadcast } from "./ui/broadcast";
 import ProfileSelectPage from "./components/ProfileSelectPage";
 import logoUrl from "./assets/logo-ui.png";
 import PasswordField from "./components/PasswordField";
-import type { QuickAuth } from "./components/QuickConnectModal";
+import type { QuickAuth, QuickSaved } from "./components/QuickConnectModal";
 import { fromWorkspace, loadWorkspace, workspaceNow } from "./workspaceLoader";
 import SecretTextarea from "./components/SecretTextarea";
 import { tagsProblem } from "./util/commandTags";
@@ -68,6 +68,8 @@ import { FormError, unsavedQuestion, useUnsavedGuard } from "./ui/slideOverForm"
 import { normalizeMirror, normalizeTunnel, parseObjectList } from "./util/serverJson";
 import { tk, tn, tx, useT } from "./i18n";
 import { joinSentences } from "./util/sentences";
+import { heldAsShown, heldChanged, isMove, movedOnTheWay, shareGoneFrom, type ShareGone } from "./util/held";
+import { sameServerFields } from "./util/serverRow";
 
 // The unlocked app is a chunk of its own (workspace.ts); these stand in for its
 // components and render them directly once it is loaded.
@@ -367,6 +369,15 @@ function DesktopApp() {
   const [activeFolderId, setActiveFolderId] = useState<number | null>(null);
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [isQuickConnectOpen, setIsQuickConnectOpen] = useState(false);
+  // Whether the host it saves goes to other people too, asked as it opens.
+  const [quickToMembers, setQuickToMembers] = useState(false);
+  useEffect(() => {
+    if (!isQuickConnectOpen) return;
+    let closed = false;
+    invoke<{ share_id: string | null; role: string | null }>("profile_share_status")
+      .then((s) => { if (!closed) setQuickToMembers(!!s.share_id && s.role !== "user"); }, () => {});
+    return () => { closed = true; };
+  }, [isQuickConnectOpen]);
   const [servers, setServers] = useState<any[]>([]);
   const [credentials, setCredentials] = useState<any[]>([]);
   const [sshKeys, setSshKeys] = useState<any[]>([]);
@@ -485,6 +496,9 @@ function DesktopApp() {
     // flag a transient `reveal_server_password` failure would silently
     // wipe the stored secret.
     password_dirty: false,
+    // The row it was filled from when editing a server, for Save to see what
+    // changed in it since (handleEditNode).
+    loaded: null as Record<string, unknown> | null,
   };
 
   // Live width-based "narrow viewport" flag. Replaces a one-shot UA check
@@ -780,17 +794,22 @@ function DesktopApp() {
     });
   }, [servers]);
   // Allow what this device holds back for a server (see the review dialog in
-  // the server list), then show the list as it now is.
-  const allowHeld = useCallback(async (serverId: number, items: string[]) => {
+  // the server list), then show the list as it now is. `server` is the row the
+  // user read: if a sync changed it meanwhile, nothing is allowed. Says
+  // whether it was.
+  const allowHeld = useCallback(async (server: any, items: string[]): Promise<boolean> => {
+    let allowed = true;
     try {
-      await invoke("allow_held", { serverId, items });
-      addLog(items.length ? tn(items.length, "Allowed {count} held change.", "Allowed {count} held changes.") : t("Allowed the held changes."), "success");
+      await invoke("allow_held", { serverId: server.id, items, shown: heldAsShown(server) });
+      addLog(tn(items.length, "Allowed {count} held change.", "Allowed {count} held changes."), "success");
     } catch (e) {
-      addLog(`ALLOW_FAILED: ${e}`, "error");
+      allowed = false;
+      addLog(heldChanged(e) ? t("{name} was changed again meanwhile, so nothing was allowed. Look at it again.", { name: server.name }) : `ALLOW_FAILED: ${e}`, "error");
     }
     await refreshServers();
+    return allowed;
   }, [addLog, refreshServers]);
-  const { allowHeldSeen, keepServerSsh, keepAiPolicy } = Fork.useHeldActions(addLog, refreshServers);
+  const { keepServerSsh, keepAiPolicy } = Fork.useHeldActions(addLog, refreshServers);
   const refreshCredentials = useCallback(async () => {
     try { setCredentials((await invoke("get_credentials")) as any[]); }
     catch (e) { addLog(`SYNC_CREDENTIALS: ${e}`, "error"); }
@@ -849,6 +868,9 @@ function DesktopApp() {
   // and deletions someone else's sync would have made here (see HeldDeletions).
   const [shareKeyChange, setShareKeyChange] = useState<string | null>(null);
   const [shareGrant, setShareGrant] = useState<"locked" | "checking" | "unreadable" | null>(null);
+  // The server says this device isn't in the share any more (`removed`), or
+  // that there is none (`ended`): nothing syncs until the user leaves it.
+  const [shareGone, setShareGone] = useState<ShareGone | null>(null);
   const [heldDeletions, setHeldDeletions] = useState<HeldDeletion[]>([]);
   const refreshSharedState = useCallback(async () => {
     try {
@@ -875,6 +897,7 @@ function DesktopApp() {
     setCloudSyncing(true);
     try {
       const report = await invoke<{ pushed: number; pulled: number; key_change: boolean; removed?: number; emptied?: number; backup?: string | null }>("sync_now");
+      setShareGone(null);
       await refreshAll();
       refreshSharedState();
       setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
@@ -885,6 +908,7 @@ function DesktopApp() {
       }
     } catch (e) {
       const msg = String(e);
+      setShareGone(shareGoneFrom(e));
       if (/NOT_SET_UP/.test(msg)) {
         addLog("Sync: this profile doesn't sync anywhere yet — set that up on its Profile tab.", "error");
       } else if (/NO_TOKEN|NOT_SIGNED_IN|invalid_token|Missing auth|401/i.test(msg)) {
@@ -916,7 +940,7 @@ function DesktopApp() {
   // What a shared profile still waits on from an earlier session shows on unlock.
   useEffect(() => {
     if (isUnlocked) refreshSharedState();
-    else { setShareKeyChange(null); setShareGrant(null); setHeldDeletions([]); }
+    else { setShareKeyChange(null); setShareGrant(null); setShareGone(null); setHeldDeletions([]); }
   }, [isUnlocked, refreshSharedState]);
   // The user compared the new key's fingerprint with the owner's: use it, and
   // sync, which uploads again. `fingerprint` is the one they saw: the backend
@@ -953,13 +977,17 @@ function DesktopApp() {
     setCloudSyncing(true);
     try {
       const report = await invoke<{ pushed: number; pulled: number; key_change: boolean; removed?: number; emptied?: number; backup?: string | null }>("sync_now");
+      setShareGone(null);
       if (report.pulled > 0) await refreshAllRef.current();
       refreshSharedState();
       setLastSyncLabel(t("Last synced {time}", { time: new Date().toLocaleTimeString() }));
       logRemoved(report);
-    } catch {
+    } catch (e) {
       // Silent by design — not signed in, offline, or a viewer with nothing to
-      // push. The manual Sync-now button is where errors surface loudly.
+      // push. The manual Sync-now button is where errors surface loudly. Being
+      // out of a share isn't one that passes: the Servers page says so.
+      const gone = shareGoneFrom(e);
+      if (gone) setShareGone(gone);
     } finally {
       // Stamped even on failure: a server that's down shouldn't turn every
       // window focus into a fresh retry storm.
@@ -1208,7 +1236,7 @@ function DesktopApp() {
       // And a server someone else moved waits for it before its tab opens:
       // Connect in that tab wouldn't ask about the new address, as opening
       // the server by hand does.
-      const isMoved = (s: any) => (s.held || []).some((i: string) => i.startsWith("moved:"));
+      const isMoved = (s: any) => movedOnTheWay(s, list).length > 0;
       // Open and connect: only SSH servers start by themselves (an RDP server
       // would open an app).
       const connects = (s: any) => !!s.autostart && !isHeld(s) && (s.protocol ?? "ssh") === "ssh";
@@ -1463,23 +1491,30 @@ function DesktopApp() {
   const openServer = async (server: any, stay = false) => {
     const sessionId = `session-${server.id}`;
     const existing = sessions.find(s => s.id === sessionId);
-    if (!existing) {
-      // Someone moved this server and this device hasn't allowed it: it still
-      // connects, but not unasked. Cancel has the focus, as for held commands.
-      const moved: string | undefined = (server.held || []).find((i: string) => i.startsWith("moved:"));
-      if (moved) {
-        const ok = await confirm({
-          title: t("Connect to the new address?"),
-          message: t("{name} now connects to {to}. It connected to {from}, and this device hasn't allowed the change.", { name: server.name, to: server.moved_to || t("a new address"), from: moved.slice("moved:".length) }),
-          okLabel: t("Allow and connect"),
-          cancelLabel: t("Not now"),
-          safeDefault: true,
-        });
-        if (!ok) return false;
-        await allowHeld(server.id, [moved]);
+    const status = sessionStatuses[sessionId] ?? "connecting";
+    // Someone moved this server, or the jump host it goes through, and this
+    // device hasn't allowed it: it still connects, but not unasked (check_way_to
+    // in the backend refuses it), in a tab that is there already too. Cancel
+    // has the focus, as for held commands.
+    let allowedNow = false;
+    for (const moved of existing && (status === "connected" || status === "connecting") ? [] : movedOnTheWay(server, serversRef.current)) {
+      const item: string = moved.held.find(isMove);
+      const ok = await confirm({
+        title: t("Connect to the new address?"),
+        message: t("{name} now connects to {to}. It connected to {from}, and this device hasn't allowed the change.", { name: moved.name, to: moved.moved_to || t("a new address"), from: item.slice("moved:".length) }),
+        okLabel: t("Allow and connect"),
+        cancelLabel: t("Not now"),
+        safeDefault: true,
+      });
+      if (!ok || !(await allowHeld(moved, [item]))) {
+        if (existing && !stay) setActiveView(sessionId);
+        return false;
       }
+      allowedNow = true;
+    }
+    if (!existing) {
       setSessions((prev: Session[]) => prev.some((s) => s.id === sessionId) ? prev : [...prev, sessionOf(server)]);
-    } else if (existing.openOnly && sessionStatuses[sessionId] === "idle") {
+    } else if (allowedNow || (existing.openOnly && status === "idle")) {
       // Its tab opened at startup and waits: opening the server connects it,
       // as Connect in the tab does (hooks/useWaitToConnect).
       window.dispatchEvent(new CustomEvent(`session-reconnect-${sessionId}`));
@@ -1576,6 +1611,7 @@ function DesktopApp() {
   // (serverId = 0 sentinel = "look at quickAuth, not the DB") so it works
   // exactly as before even if the save fails; the persisted node is a
   // best-effort side effect the backend dedups by (host, port, username).
+  const savedWithoutLogin = (name: string) => t("Saved node → {name}, without its password or key: this profile is shared.", { name });
   const openQuickConnect = (auth: QuickAuth) => {
     // An FTP server is saved first and then opened like any saved one: its tab
     // connects by the saved server (ftp_connect), with the certificate check
@@ -1584,11 +1620,12 @@ function DesktopApp() {
       setIsQuickConnectOpen(false);
       const shown = auth.username ? `${auth.username}@${auth.host}:${auth.port}` : `${auth.host}:${auth.port}`;
       addLog(t("Quick connect → {name}", { name: shown }), "info");
-      invoke<number>("save_quick_connect_node", { auth })
-        .then(async (id) => {
+      invoke<QuickSaved>("save_quick_connect_node", { auth })
+        .then(async ({ id, without_login }) => {
           const list = await invoke<any[]>("get_servers");
           refreshServers();
           bumpSync();
+          if (without_login) addLog(savedWithoutLogin(shown), "info");
           const server = list.find((s) => s.id === id);
           if (server) await openServer(server);
         })
@@ -1611,9 +1648,10 @@ function DesktopApp() {
     addLog(t("Quick connect → {name}", { name: displayName }), "info");
     // Persist a root-level profile for reuse. Best-effort: a failure here must
     // never block the live connection the user just asked for.
-    invoke<number>("save_quick_connect_node", { auth })
-      .then((id) => {
-        refreshServers(); bumpSync(); addLog(t("Saved node → {name}", { name: displayName }), "success");
+    invoke<QuickSaved>("save_quick_connect_node", { auth })
+      .then(({ id, without_login }) => {
+        refreshServers(); bumpSync();
+        addLog(without_login ? savedWithoutLogin(displayName) : t("Saved node → {name}", { name: displayName }), "success");
         // The saved server goes into Recent like any other: now if the tab
         // has connected already, else when it does. A failed list is logged
         // by refreshServers above; Recent only misses this connect then.
@@ -1692,6 +1730,8 @@ function DesktopApp() {
       // field. Save handler reads this to decide between `preserve_password`
       // and a real overwrite.
       password_dirty: false,
+      // The row the form was filled from, for Save to see a change made since.
+      loaded: server,
     });
     setFormError("");
     setIsPanelOpen(true);
@@ -2857,13 +2897,15 @@ function DesktopApp() {
                   setIsPanelOpen(true);
                 }}
                 onQuickConnect={() => setIsQuickConnectOpen(true)}
-                onAllowHeld={allowHeldSeen}
+                onAllowHeld={allowHeld}
                 onKeepSsh={keepServerSsh}
                 onKeepAi={keepAiPolicy}
                 keyChange={shareKeyChange}
                 onAcceptKey={acceptShareKey}
                 shareGrant={shareGrant}
                 onUnlockSharing={unlockSharing}
+                shareGone={shareGone}
+                onOpenProfile={() => setActiveView("profile")}
                 heldDeletions={heldDeletions}
                 onResolveDeletions={resolveHeldDeletions}
                 onRemoveServer={removeServer}
@@ -2887,6 +2929,7 @@ function DesktopApp() {
               <ErrorBoundary label={t("Profile")}>
                 <ProfilePanel
                   onSync={handleCloudSync}
+                  onShareLeft={() => { setShareGone(null); refreshSharedState(); }}
                   syncing={cloudSyncing}
                   lastSyncLabel={lastSyncLabel}
                   autoSync={appSettings.autoSync}
@@ -3875,6 +3918,21 @@ function DesktopApp() {
               return;
             }
           }
+          // Save writes every field of the form back. What someone else, or a
+          // panel of this server's tab, changed while it was open would go.
+          if (newNode.id && newNode.loaded) {
+            const now = (await invoke<any[]>("get_servers").catch(() => null))?.find((s) => s.id === newNode.id);
+            if (now && !sameServerFields(now, newNode.loaded)) {
+              const ok = await confirm({
+                title: t("Save over a newer change?"),
+                message: t("\"{name}\" was changed while this form was open. Saving puts everything back to what the form shows. To see the change, close the form without saving and open it again.", { name: now.name }),
+                okLabel: t("Save anyway"),
+                cancelLabel: t("Keep editing"),
+                safeDefault: true,
+              });
+              if (!ok) return;
+            }
+          }
           try {
             // Identity fields are only meaningful for inline (custom_*) modes;
             // in vault mode the credential owns username/password/key and we
@@ -4138,6 +4196,7 @@ function DesktopApp() {
       <ErrorBoundary overlay label={t("Quick connect")} onReset={() => setIsQuickConnectOpen(false)}>
         <QuickConnectModal
           isOpen={isQuickConnectOpen}
+          toMembers={quickToMembers}
           onClose={() => setIsQuickConnectOpen(false)}
           onConnect={openQuickConnect}
         />

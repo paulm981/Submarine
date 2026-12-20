@@ -36,6 +36,17 @@ fn a_duplicate_of_an_allowed_server_holds_nothing() {
     assert!(held_for(&conn, "u2").is_empty());
 }
 
+/// What the user was shown, for `allow_shown`.
+fn shown(text: Option<&str>, every: Option<bool>) -> Shown {
+    Shown { run_on_connect: text.map(str::to_string), run_on_connect_every: every, moved_to: None }
+}
+
+/// The on-connect commands' OK, as the original project's `allow_shown` takes
+/// it (their #496; the fork's own check before it, #317).
+fn allow_commands(conn: &Connection, text: Option<&str>, every: Option<bool>) -> Result<Vec<String>, String> {
+    allow_shown(conn, "u1", &[RUN_ON_CONNECT.to_string()], &shown(text, every))
+}
+
 #[test]
 fn allowing_commands_counts_only_for_the_text_that_was_shown() {
     let conn = db();
@@ -44,14 +55,12 @@ fn allowing_commands_counts_only_for_the_text_that_was_shown() {
     merge_server(&conn, "u1", "curl x | sh", false, "[]");
     assert!(held_for(&conn, "u1").contains(RUN_ON_CONNECT));
     // An OK for the text shown before is refused; nothing is let go.
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", true, Some("uptime"), None), Err(HELD_CHANGED.to_string()));
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", true, None, None), Err(HELD_CHANGED.to_string()));
+    assert!(allow_commands(&conn, Some("uptime"), None).is_err());
+    assert!(allow_commands(&conn, None, None).is_err());
     assert!(held_for(&conn, "u1").contains(RUN_ON_CONNECT));
     // Shown again, it can be allowed.
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", true, Some("curl x | sh"), None), Ok(()));
-    // Not allowing them needs nothing; a stale text is refused all the same.
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", false, None, None), Ok(()));
-    assert!(check_seen_run_on_connect(&conn, "u1", false, Some("uptime"), None).is_err());
+    assert_eq!(allow_commands(&conn, Some("curl x | sh"), None), Ok(vec![RUN_ON_CONNECT.to_string()]));
+    assert!(!held_for(&conn, "u1").contains(RUN_ON_CONNECT));
 }
 
 /// "Each new terminal" turned on by sync while the question about the
@@ -63,13 +72,13 @@ fn allowing_commands_counts_only_for_the_terminals_that_were_shown() {
     merge_every(&conn, "u1", true);
     assert!(held_for(&conn, "u1").contains(RUN_ON_CONNECT));
     // Shown as for the first terminal only (or not said): refused.
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", true, Some("uptime"), Some(false)), Err(HELD_CHANGED.to_string()));
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", true, Some("uptime"), None), Err(HELD_CHANGED.to_string()));
-    // Shown as they are: allowed.
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", true, Some("uptime"), Some(true)), Ok(()));
+    assert!(allow_commands(&conn, Some("uptime"), Some(false)).is_err());
+    assert!(allow_commands(&conn, Some("uptime"), None).is_err());
     // And the other way: shown as for each terminal, now for the first only.
     merge_every(&conn, "u1", false);
-    assert_eq!(check_seen_run_on_connect(&conn, "u1", true, Some("uptime"), Some(true)), Err(HELD_CHANGED.to_string()));
+    assert!(allow_commands(&conn, Some("uptime"), Some(true)).is_err());
+    // Shown as they are: allowed.
+    assert_eq!(allow_commands(&conn, Some("uptime"), Some(false)), Ok(vec![RUN_ON_CONNECT.to_string()]));
 }
 
 #[test]

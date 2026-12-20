@@ -59,7 +59,7 @@ fn add_fork_schema_with(conn: &Connection, install_id: impl FnOnce() -> String) 
         .map_err(|e| format!("[DATABASE] SERVER_OS_TRIGGER_FAILED: {}", e))?;
     // The server's own terminal color scheme (an id from
     // src/ui/terminalThemes.ts); "" = the app's default, NULL = never set
-    // (or set on an older peer only). Synced, and in LATE_COLS and
+    // (or set on an older peer only). Synced, and in
     // NULL_IS_UNKNOWN, so an older peer's edit doesn't clear it.
     if let Err(e) = conn.execute("ALTER TABLE servers ADD COLUMN terminal_theme TEXT", []) {
         let s = e.to_string();
@@ -68,7 +68,7 @@ fn add_fork_schema_with(conn: &Connection, install_id: impl FnOnce() -> String) 
         }
     }
     // The server's own highlight set (an id from src/ui/highlight.ts); "" or
-    // NULL = this device's. Synced and in LATE_COLS, like terminal_theme.
+    // NULL = this device's. Synced and in NULL_IS_UNKNOWN, like terminal_theme.
     if let Err(e) = conn.execute("ALTER TABLE servers ADD COLUMN highlight TEXT", []) {
         let s = e.to_string();
         if !s.contains("duplicate column name") {

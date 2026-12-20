@@ -8,7 +8,11 @@
 //!   identity, so a login's password mustn't go through it (vnc_open never
 //!   uses one).
 //! - E4. In a shared profile, a password saved reaches everyone in it: the
-//!   tick starts off, and a line under it says so.
+//!   tick starts off, and a line under it says so. The original project does
+//!   this now (lib.rs, `goes_to_members`; their #496), except for a viewer,
+//!   whose changes stay on their device. The fork counts a viewer too
+//!   (`reaches_members`): the owner can make them an editor, and what they
+//!   saved then goes up with their next sync, without their choosing it.
 //! - A typed password is saved only if the server is still the one it was
 //!   typed for (`save_fingerprint`): in a shared profile someone else can
 //!   change it while you log in, linking it to a saved login other servers
@@ -44,9 +48,6 @@ pub fn may_open_by_itself(conn: &Connection) -> bool {
 pub fn stop_opening_by_itself(app: &tauri::AppHandle, name: &str) {
     crate::quick_unlock::forget_auto(app, name);
 }
-
-/// E4: the line under "Save password" in a shared profile.
-pub const SHARED_PROFILE_NOTE: &str = "Off because this profile is shared: a password saved here goes to everyone in it.";
 
 /// Whether the server logs in with a saved login rather than its own
 /// password (as `rdp_saved_password` and `store_prompted_password` read it).
@@ -134,12 +135,6 @@ pub fn vnc_may_save(conn: &Connection, server_id: i32) -> bool {
     !uses_saved_login(conn, server_id)
 }
 
-/// E4: whether a password saved now reaches other people: the open profile
-/// is shared.
-pub fn saving_reaches_others(conn: &Connection) -> bool {
-    crate::approvals::profile_is_shared(conn)
-}
-
 /// E3: what vnc_open (lib.rs) logs for a VNC server with a saved login chosen,
 /// whose password it never uses.
 pub(crate) const VNC_NO_SAVED_LOGIN: &str = "A VNC server doesn't use saved logins: VNC sends its password with weak protection and doesn't check the server's identity. Type the VNC password when asked, or save it on the server.";
@@ -185,6 +180,12 @@ pub(crate) async fn check_terminal_server(ssh: &crate::SshState, terminal_id: &s
         }
     }
     Ok(())
+}
+
+/// Whether a password saved in the open profile may reach other people (E4):
+/// in any shared profile, a viewer's too.
+pub(crate) fn reaches_members(conn: &Connection) -> bool {
+    crate::approvals::profile_is_shared(conn)
 }
 
 #[cfg(test)]
@@ -302,14 +303,6 @@ mod tests {
         assert!(!may_save_for_login(false, "  "));
     }
 
-    #[test]
-    fn a_shared_profile_is_told_apart() {
-        let conn = db();
-        assert!(!saving_reaches_others(&conn));
-        conn.execute("INSERT INTO sync_meta VALUES ('share_id', 'abc')", []).unwrap();
-        assert!(saving_reaches_others(&conn));
-    }
-
     /// The app's own tables, with a saved login used by two SSH servers, an
     /// SSH server with its own password, an RDP server with its own password
     /// and one with the saved login, and a VNC server.
@@ -332,7 +325,7 @@ mod tests {
 
     fn target(conn: &Connection, server_id: i32, vnc: bool) -> crate::SaveTarget {
         let fingerprint = save_fingerprint(conn, server_id).expect("the app's servers table has every column the fingerprint reads");
-        crate::SaveTarget { server_id, generation: 0, ticked: true, keys: false, shared: false, fingerprint, vnc }
+        crate::SaveTarget { server_id, generation: 0, keys_tried: false, to_members: false, fingerprint, vnc }
     }
 
     fn login_pw(conn: &Connection) -> String {
@@ -383,14 +376,6 @@ mod tests {
         assert_eq!(login_pw(&conn), "login-pw");
     }
 
-    #[test]
-    fn in_the_apps_tables_a_shared_profile_starts_the_tick_off() {
-        let conn = app_db();
-        assert!(!saving_reaches_others(&conn));
-        conn.execute("INSERT INTO sync_meta(key, value) VALUES ('share_id', 'team')", []).unwrap();
-        assert!(saving_reaches_others(&conn));
-    }
-
     /// The hooks in the original project's code that call these rules, each
     /// where it must be. A sync that loses one in a merge fails here, naming
     /// it, instead of quietly dropping the rule (FORK.md, "The fork's own
@@ -407,14 +392,22 @@ mod tests {
     }
 
     #[test]
+    fn a_viewers_saved_password_counts_as_reaching_members() {
+        let conn = db();
+        assert!(!reaches_members(&conn), "a profile of one's own");
+        conn.execute("INSERT INTO sync_meta(key,value) VALUES('share_id','s1'), ('share_role','user')", []).unwrap();
+        assert!(crate::approvals::is_viewer(&conn));
+        assert!(reaches_members(&conn), "a viewer can be made an editor");
+    }
+
+    #[test]
     fn the_hooks_are_in_place() {
         let lib = include_str!("lib.rs");
         for (hook, times, place) in [
             ("SaveTarget::for_vnc_server(", 1, "vnc_open's save target (E3)"),
             ("secret_policy::VNC_NO_SAVED_LOGIN", 1, "vnc_open's log (E3)"),
-            ("secret_policy::saving_reaches_others(", 1, "SaveTarget::for_server (E4)"),
-            ("secret_policy::SHARED_PROFILE_NOTE", 1, "SaveTarget::offer (E4)"),
             ("secret_policy::save_fingerprint(", 1, "SaveTarget::for_server"),
+            ("secret_policy::reaches_members(conn)", 1, "SaveTarget::for_server (E4)"),
             ("secret_policy::save_typed_password(conn, &to, password)", 1, "save_prompted_password"),
             ("secret_policy::note_terminal_server(&state, &session_id, &terminal_id)", 2, "open_terminal and telnet_open_terminal"),
             ("secret_policy::check_terminal_server(&ssh, &terminal_id, server_id)", 1, "type_saved_password"),

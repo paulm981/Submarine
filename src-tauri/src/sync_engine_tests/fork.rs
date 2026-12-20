@@ -666,10 +666,11 @@ fn a_jump_host_deleted_by_a_sync_leaves_its_servers_refusing_to_go_direct() {
         .query_row("SELECT jump_host_id FROM servers WHERE name='app'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(dangling, None, "the link must be cleared, not left dangling");
-    // ...and C won't connect it directly without asking (jump_gone.rs).
+    // ...and C won't connect it directly without asking (jump_gone.rs, by the
+    // original project's note of the lost link, their #496).
     let app_id: i64 = c.query_row("SELECT id FROM servers WHERE name='app'", [], |r| r.get(0)).unwrap();
     let refused = crate::jump_gone::refuse(&c, app_id).unwrap_err();
-    assert!(refused.starts_with("[JUMP_GONE] app's jump host (bastion) was deleted"), "{refused}");
+    assert!(refused.starts_with("[JUMP_GONE] The jump host app went through was deleted on another device"), "{refused}");
     // A device that never had the bastion gets 'app' with a jump host it
     // can't find: refused too, without the name.
     let (d, hd) = device("D");
@@ -679,4 +680,36 @@ fn a_jump_host_deleted_by_a_sync_leaves_its_servers_refusing_to_go_direct() {
     apply_remote_records(&d, &KEY, &app_only, &hd).unwrap();
     let d_app: i64 = d.query_row("SELECT id FROM servers WHERE name='app'", [], |r| r.get(0)).unwrap();
     assert!(crate::jump_gone::refuse(&d, d_app).is_err(), "no jump host it can find: refused");
+}
+
+// The same, with the jump host deleted the way the app deletes it
+// (tree_moves::unlink_jump_hosts clears the links first), and the server's own
+// edit arriving with the deletion or after it: the server goes on sending the
+// jump host's uuid, so the other device still won't go direct.
+#[test]
+fn a_jump_host_deleted_in_the_app_leaves_its_servers_refusing_to_go_direct_elsewhere() {
+    for edit_after in [false, true] {
+        let (a, _ha) = device("A");
+        a.execute("INSERT INTO servers(name,host,port) VALUES('bastion','b',22)", []).unwrap();
+        a.execute(
+            "INSERT INTO servers(name,host,port,jump_host_id) VALUES('app','a',22,(SELECT id FROM servers WHERE name='bastion'))",
+            [],
+        )
+        .unwrap();
+        let (c, hc) = device("C");
+        apply_remote_records(&c, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hc).unwrap();
+        let bastion: i64 = a.query_row("SELECT id FROM servers WHERE name='bastion'", [], |r| r.get(0)).unwrap();
+        if !edit_after {
+            a.execute("UPDATE servers SET host='a2' WHERE name='app'", []).unwrap();
+        }
+        crate::tree_moves::unlink_jump_hosts(&a, &[bastion]).unwrap();
+        a.execute("DELETE FROM servers WHERE id=?1", [bastion]).unwrap();
+        apply_remote_records(&c, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hc).unwrap();
+        if edit_after {
+            a.execute("UPDATE servers SET host='a2' WHERE name='app'", []).unwrap();
+            apply_remote_records(&c, &KEY, &collect_local_records(&a, &KEY, "").unwrap(), &hc).unwrap();
+        }
+        let app_id: i64 = c.query_row("SELECT id FROM servers WHERE name='app'", [], |r| r.get(0)).unwrap();
+        assert!(crate::jump_gone::refuse(&c, app_id).is_err(), "edit after the deletion: {edit_after}");
+    }
 }
