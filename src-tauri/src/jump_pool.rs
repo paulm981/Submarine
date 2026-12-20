@@ -100,6 +100,9 @@ pub(crate) enum Via {
     Direct,
     /// Through this ProxyCommand.
     Command(String),
+    /// Through this SOCKS5 or HTTP proxy (kind, host, port): `10.0.0.5`
+    /// behind a proxy is never the `10.0.0.5` dialled from here.
+    Proxy(String),
     /// Through the pool's login with this id: the exact connection of the hop
     /// before it, so `10.0.0.5` behind one gateway login never matches
     /// `10.0.0.5` behind another.

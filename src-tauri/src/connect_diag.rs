@@ -16,18 +16,19 @@ pub(crate) fn valid_port(port: i32) -> Result<u16, String> {
 
 impl ConfigTarget {
     /// A jump host as `connect_jump_host` reaches it, for the connect, the
-    /// check under a failed one and the monitor alike: its saved port
-    /// checked, `~/.ssh/config` applied, and the ProxyCommand or ProxyJump
-    /// the config gives it (a jump host is reached without its own proxy
-    /// setting, so the config's has nothing to give way to).
+    /// check under a failed one alike: its saved port checked,
+    /// `~/.ssh/config` applied, and the ProxyCommand or ProxyJump the config
+    /// gives it, unless it has a SOCKS5 or HTTP proxy of its own (`own`),
+    /// which wins, as when it's opened itself.
     pub(crate) async fn resolve_jump_host(
         host: &str,
         port: i32,
         user: &str,
         name: Option<String>,
+        own: Option<&dial::Proxy>,
     ) -> Result<(Self, Option<ssh_config::Proxy>), String> {
         let mut target = Self::resolve(host, valid_port(port)?, user, name).await;
-        let proxy = target.proxy(None);
+        let proxy = target.proxy(own.map(|p| format!("{} proxy", p.kind.name())).as_deref());
         Ok((target, proxy))
     }
 }
@@ -48,6 +49,18 @@ pub(crate) enum ConnectRoute {
     ConfigJump(String),
     /// Straight there.
     Direct,
+}
+
+/// `proxy`, unless it's an HTTP proxy and `host` is one it can't be asked
+/// for (`http_connect_host_ok`): that's said once, not retried, as no try
+/// can change it.
+pub(crate) fn askable(proxy: Option<dial::Proxy>, host: &str) -> Result<Option<dial::Proxy>, String> {
+    match &proxy {
+        Some(p) if p.kind == dial::ProxyKind::Http && !http_connect_host_ok(host) => {
+            Err(format!("'{}' can't be asked of an HTTP proxy: a host has no spaces or control characters.", host.escape_debug()))
+        }
+        _ => Ok(proxy),
+    }
 }
 
 /// The route for a server saved with this jump host and proxy, and the
@@ -74,9 +87,12 @@ pub(crate) fn connect_route(
         return ConnectRoute::Jump(id);
     }
     let host = proxy_host.filter(|h| !h.is_empty());
+    // A saved port that isn't one (a sync, an import) is the usual port, as
+    // dial::Proxy::of_row has it, not another port by a wrapping cast.
+    let saved_port = proxy_port.and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
     match proxy_type {
-        "socks5" => return ConnectRoute::Proxy { socks5: true, host, port: proxy_port.map_or(1080, |p| p as u16) },
-        "http" => return ConnectRoute::Proxy { socks5: false, host, port: proxy_port.map_or(8080, |p| p as u16) },
+        "socks5" => return ConnectRoute::Proxy { socks5: true, host, port: saved_port.unwrap_or(1080) },
+        "http" => return ConnectRoute::Proxy { socks5: false, host, port: saved_port.unwrap_or(8080) },
         _ => {}
     }
     match config_proxy {
@@ -111,7 +127,9 @@ pub(crate) async fn diagnose_connect(
     // The user a server logs in as: its credential's in vault mode, its own
     // otherwise (as in initiate_connection and resolve_jump_auth).
     const USER: &str = "CASE WHEN COALESCE({s}.auth_type, 'vault') = 'vault' THEN {c}.username ELSE {s}.username END";
-    struct Hop { name: Option<String>, host: String, port: i32, user: Option<String> }
+    // `proxy`: the SOCKS5 or HTTP proxy saved with the jump host, which the
+    // connect reaches it through; an error when it's saved without a host.
+    struct Hop { name: Option<String>, host: String, port: i32, user: Option<String>, proxy: Result<Option<dial::Proxy>, String> }
     struct Row {
         name: Option<String>, host: String, port: i32, user: Option<String>,
         proxy_type: String, proxy_host: Option<String>, proxy_port: Option<i32>,
@@ -128,7 +146,7 @@ pub(crate) async fn diagnose_connect(
         let conn = guard.as_ref().ok_or("Database is not open")?;
         let sql = format!(
             "SELECT s.name, s.host, s.port, {}, s.proxy_type, s.proxy_host, s.proxy_port, s.jump_host_id,
-                    j.name, j.host, j.port, {}
+                    j.name, j.host, j.port, {}, j.proxy_type, j.proxy_host, j.proxy_port
              FROM servers s LEFT JOIN credentials c ON c.id = s.credential_id
              LEFT JOIN servers j ON j.id = s.jump_host_id LEFT JOIN credentials jc ON jc.id = j.credential_id
              WHERE s.id=?1",
@@ -137,7 +155,10 @@ pub(crate) async fn diagnose_connect(
         );
         conn.query_row(&sql, [server_id], |r| {
             let jump = match (r.get::<_, Option<String>>(9)?, r.get::<_, Option<i32>>(10)?) {
-                (Some(host), Some(port)) => Some(Hop { name: r.get(8)?, host, port, user: r.get(11)? }),
+                (Some(host), Some(port)) => {
+                    let proxy = dial::Proxy::of_row(r.get::<_, Option<String>>(12)?.as_deref(), r.get::<_, Option<String>>(13)?.as_deref(), r.get(14)?);
+                    Some(Hop { name: r.get(8)?, host, port, user: r.get(11)?, proxy })
+                }
                 _ => None,
             };
             Ok(Row {
@@ -163,10 +184,15 @@ pub(crate) async fn diagnose_connect(
             // The connect fails on its own when the jump host is gone.
             let Some(hop) = row.jump else { return Ok(Vec::new()) };
             let label = hop.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| hop.host.clone());
+            // A proxy saved without a host: the connect says so.
+            let Ok(own) = hop.proxy else { return Ok(Vec::new()) };
             let (resolved, proxy) =
-                ConfigTarget::resolve_jump_host(&hop.host, hop.port, hop.user.as_deref().unwrap_or(""), hop.name).await?;
-            // connect_jump_host takes the jump host's ProxyCommand or
-            // ProxyJump when it has one.
+                ConfigTarget::resolve_jump_host(&hop.host, hop.port, hop.user.as_deref().unwrap_or(""), hop.name, own.as_ref()).await?;
+            // connect_jump_host goes through the jump host's own proxy, else
+            // its ProxyCommand or ProxyJump when it has one.
+            if let Some(p) = own {
+                return Ok(diagnose::diagnose(&resolved.host, resolved.port, diagnose::Route::Proxy { kind: p.kind.name(), host: p.host, port: p.port }).await);
+            }
             match proxy {
                 Some(ssh_config::Proxy::Command(_)) => diagnose::Route::Command,
                 Some(ssh_config::Proxy::Jump(spec)) => match first_hop_route(&spec, 1).await {
@@ -205,6 +231,25 @@ pub(crate) async fn first_hop_route(spec: &str, depth: usize) -> Option<diagnose
 #[cfg(test)]
 mod connect_route_tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_port_that_isnt_one_is_the_usual_port() {
+        for (saved, socks, http) in [(Some(70000), 1080, 8080), (Some(0), 1080, 8080), (Some(-1), 1080, 8080), (None, 1080, 8080), (Some(3128), 3128, 3128)] {
+            let route = |kind| connect_route(None, kind, Some("px".into()), saved, &mut target(None));
+            assert_eq!(route("socks5"), ConnectRoute::Proxy { socks5: true, host: Some("px".into()), port: socks }, "{saved:?}");
+            assert_eq!(route("http"), ConnectRoute::Proxy { socks5: false, host: Some("px".into()), port: http }, "{saved:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_an_http_proxy_cant_be_asked_for_is_refused_once() {
+        let proxy = |kind| Some(dial::Proxy { kind, host: "px".into(), port: 8080 });
+        assert!(askable(proxy(dial::ProxyKind::Http), "bad host").unwrap_err().contains("can't be asked of an HTTP proxy"));
+        assert_eq!(askable(proxy(dial::ProxyKind::Http), "web.example").unwrap(), proxy(dial::ProxyKind::Http));
+        // SOCKS5 takes the name as it is; no proxy, nothing to ask.
+        assert_eq!(askable(proxy(dial::ProxyKind::Socks5), "bad host").unwrap(), proxy(dial::ProxyKind::Socks5));
+        assert_eq!(askable(None, "bad host").unwrap(), None);
+    }
 
     /// `web` as ~/.ssh/config would give it, with this proxy line.
     fn target(proxy: Option<ssh_config::Proxy>) -> ConfigTarget {
@@ -309,6 +354,7 @@ mod hook_tests {
                 ("run", "diagnose_connect", 1),
                 ("initiate_connection", "valid_port(port)?", 1),
                 ("connect_jump_host", "ConfigTarget::resolve_jump_host(", 1),
+                ("initiate_connection", ".and_then(|p| askable(p, &host))", 1),
             ],
         );
     }

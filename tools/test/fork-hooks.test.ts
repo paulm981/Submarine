@@ -74,7 +74,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
     // original project's shape, and `cardMenu.…`).
     imports: ["../fork/grid"],
     uses: [
-      "Fork.useFolderTree", "Fork.useCardMenu", "Fork.OsAvatar", "Fork.jumpHostNote", "Fork.deleteFolderMessage",
+      "Fork.useFolderTree", "Fork.useCardMenu", "Fork.OsAvatar", "Fork.deleteFolderMessage",
       "Fork.FolderPath", "Fork.CardMenu", "tree.serverCount", "cardMenu.open", "cardMenu.close",
     ], times: { "Fork.OsAvatar": 2, "cardMenu.open": 2 },
   },
