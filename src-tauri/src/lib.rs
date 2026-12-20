@@ -13,6 +13,7 @@ use std::fs;
 use tauri::Manager;
 use serde_json::json;
 use ssh_key::{private::{Ed25519Keypair, Ed25519PrivateKey}, PrivateKey};
+mod appimage;
 mod ssh_manager;
 mod tunnel;
 mod dial;
@@ -1057,11 +1058,11 @@ struct EntitySpec {
 // (zero-knowledge — it's inside the encrypted blob, never seen by the server).
 const ENTITIES: &[EntitySpec] = &[
     EntitySpec { table: "ssh_keys", cols: &["name", "public_key", "private_key", "passphrase", "edited_by"], fks: &[] },
-    EntitySpec { table: "folders", cols: &["name", "color", "edited_by"], fks: &[Fk { key: "parent_uuid", col: "parent_id", ref_table: "folders", required: false }] },
+    EntitySpec { table: "folders", cols: &["name", "color", "icon", "edited_by"], fks: &[Fk { key: "parent_uuid", col: "parent_id", ref_table: "folders", required: false }] },
     EntitySpec { table: "credentials", cols: &["name", "auth_type", "username", "password", "edited_by"], fks: &[Fk { key: "key_uuid", col: "key_id", ref_table: "ssh_keys", required: false }] },
     EntitySpec {
         table: "servers",
-        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "notes", "run_on_connect", "run_on_connect_every", "terminal_theme", "highlight", "protocol", "serial", "start_dir", "rdp_gateway", "position", "edited_by"],
+        cols: &["name", "host", "port", "username", "password", "proxy_type", "proxy_host", "proxy_port", "tunnels", "auth_type", "autostart", "auto_open", "mirrors", "color", "icon", "notes", "run_on_connect", "run_on_connect_every", "terminal_theme", "highlight", "protocol", "serial", "start_dir", "rdp_gateway", "position", "edited_by"],
         fks: &[
             Fk { key: "credential_uuid", col: "credential_id", ref_table: "credentials", required: false },
             Fk { key: "gateway_credential_uuid", col: "rdp_gateway_credential_id", ref_table: "credentials", required: false },
@@ -4316,10 +4317,10 @@ mod sync_engine_tests {
         let fk = |clause: &str| if fks { format!(", {clause}") } else { String::new() };
         conn.execute_batch(if fks { "PRAGMA foreign_keys = ON" } else { "PRAGMA foreign_keys = OFF" }).unwrap();
         conn.execute_batch(&format!(
-            "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+            "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, icon TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
-             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, start_dir TEXT, rdp_gateway TEXT, rdp_gateway_credential_id INTEGER, position INTEGER NOT NULL DEFAULT 0, terminal_theme TEXT, highlight TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
+             CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, auto_open INTEGER, mirrors TEXT, color TEXT, icon TEXT, notes TEXT, run_on_connect TEXT, run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, serial TEXT, start_dir TEXT, rdp_gateway TEXT, rdp_gateway_credential_id INTEGER, position INTEGER NOT NULL DEFAULT 0, terminal_theme TEXT, highlight TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT{});
              CREATE TABLE commands(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -8100,6 +8101,12 @@ async fn setup_master_db_with(
             // peer still lands.
             "ALTER TABLE servers ADD COLUMN rdp_gateway TEXT",
             "ALTER TABLE servers ADD COLUMN rdp_gateway_credential_id INTEGER",
+            // The glyph chosen for a server or a folder (src/util/nodeIcons.ts),
+            // NULL for the one it has by itself: a server's kind of connection,
+            // a folder's plain folder. Synced; a key this version doesn't know
+            // is drawn as that default, so a newer peer's choice lands safely.
+            "ALTER TABLE servers ADD COLUMN icon TEXT",
+            "ALTER TABLE folders ADD COLUMN icon TEXT",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let s = e.to_string();
@@ -8143,10 +8150,10 @@ async fn setup_master_db_with(
         conn = Connection::open_in_memory()
             .map_err(|e| format!("[DATABASE] MEM_INIT_FAILED: {}", e))?;
         conn.execute_batch(
-            "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
+            "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT, icon TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, FOREIGN KEY(key_id) REFERENCES ssh_keys(id));
-             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, start_dir TEXT, rdp_gateway TEXT, rdp_gateway_credential_id INTEGER, FOREIGN KEY(folder_id) REFERENCES folders(id));
+             CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, icon TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', run_on_connect_every INTEGER, jump_host_id INTEGER, protocol TEXT, position INTEGER NOT NULL DEFAULT 0, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, auto_open INTEGER, serial TEXT, start_dir TEXT, rdp_gateway TEXT, rdp_gateway_credential_id INTEGER, FOREIGN KEY(folder_id) REFERENCES folders(id));
              CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT, scope TEXT, is_secret INTEGER, tags TEXT);
              CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
              CREATE TABLE scripts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, keep_going INTEGER, uuid TEXT, updated_at TEXT, deleted INTEGER NOT NULL DEFAULT 0, edited_by TEXT);
@@ -9298,16 +9305,49 @@ async fn reorder_servers(state: tauri::State<'_, DbState>, ids: Vec<i32>) -> Res
     Ok(())
 }
 
+/// A chosen glyph's key, as `src/util/nodeIcons.ts` writes it: lower-case
+/// letters, digits and dashes, no longer than a name in that list. Anything
+/// else is no icon at all rather than an error — the lists then draw the glyph
+/// the row has by itself, which is what an unknown key gets anyway.
+fn normalize_icon(icon: Option<String>) -> Option<String> {
+    let key = icon?.trim().to_ascii_lowercase();
+    let ok = !key.is_empty()
+        && key.len() <= 32
+        && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    ok.then_some(key)
+}
+
+/// A folder's colour and glyph in one write (the picker on its card sets both).
+/// `None` for either takes it back to the plain folder in the accent colour.
 #[tauri::command]
-async fn set_folder_color(state: tauri::State<'_, DbState>, id: i32, color: Option<String>) -> Result<(), String> {
+async fn set_folder_look(state: tauri::State<'_, DbState>, id: i32, color: Option<String>, icon: Option<String>) -> Result<(), String> {
+    let icon = normalize_icon(icon);
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
     conn.execute(
-        "UPDATE folders SET color=?1 WHERE id=?2",
-        rusqlite::params![color, id],
-    ).map_err(|e| format!("[DATABASE] FOLDER_COLOR_FAILED: {}", e))?;
+        "UPDATE folders SET color=?1, icon=?2 WHERE id=?3",
+        rusqlite::params![color, icon, id],
+    ).map_err(|e| format!("[DATABASE] FOLDER_LOOK_FAILED: {}", e))?;
     drop(conn_guard);
     save_vault_internal(&state)?;
+    Ok(())
+}
+
+/// A server's glyph. Its own write, like the notes below: the colour rides
+/// along with the form's save, and an icon would otherwise have to be threaded
+/// through every add/edit_server signature. `None` leaves the glyph of its
+/// kind of connection.
+#[tauri::command]
+async fn set_server_icon(state: tauri::State<'_, DbState>, id: i32, value: Option<String>, persist: Option<bool>) -> Result<(), String> {
+    let icon = normalize_icon(value);
+    let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    conn.execute(
+        "UPDATE servers SET icon=?1 WHERE id=?2",
+        rusqlite::params![icon, id],
+    ).map_err(|e| format!("[DATABASE] SERVER_ICON_FAILED: {}", e))?;
+    drop(conn_guard);
+    save_unless_batched(&state, persist)?;
     Ok(())
 }
 
@@ -9720,7 +9760,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, os, terminal_theme, uuid, highlight, protocol, run_on_connect_every, auto_open, serial, start_dir, rdp_gateway, rdp_gateway_credential_id FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, updated_at, edited_by, position, os, terminal_theme, uuid, highlight, protocol, run_on_connect_every, auto_open, serial, start_dir, rdp_gateway, rdp_gateway_credential_id, icon FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -9743,6 +9783,10 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             "autostart": row.get::<_, i32>(14).unwrap_or(0) != 0,
             "mirrors": row.get::<_, Option<String>>(15)?.unwrap_or_else(|| "[]".to_string()),
             "color": row.get::<_, Option<String>>(16)?,
+            // The glyph chosen for it (src/util/nodeIcons.ts), NULL for the one
+            // its kind of connection gives it. A key this version doesn't know
+            // is drawn as that default.
+            "icon": row.get::<_, Option<String>>(34)?,
             "notes": row.get::<_, Option<String>>(17)?.unwrap_or_default(),
             "run_on_connect": row.get::<_, Option<String>>(18)?.unwrap_or_default(),
             // The commands go into every new terminal too, not only the first (#256).
@@ -10190,7 +10234,7 @@ mod mirror_folder_guard_tests {
 async fn get_folders(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json::Value>, String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
     let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-    let mut stmt = conn.prepare("SELECT id, name, parent_id, color, uuid FROM folders").map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT id, name, parent_id, color, uuid, icon FROM folders").map_err(|e| e.to_string())?;
 
     let rows = stmt.query_map([], |row| {
         Ok(json!({
@@ -10198,6 +10242,9 @@ async fn get_folders(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             "name": row.get::<_, String>(1)?,
             "parent_id": row.get::<_, Option<i32>>(2)?,
             "color": row.get::<_, Option<String>>(3)?,
+            // The glyph chosen for it (src/util/nodeIcons.ts), NULL for the
+            // plain folder. A key this version doesn't know is drawn as that.
+            "icon": row.get::<_, Option<String>>(5)?,
             // What a command's scope names a folder by (#22).
             "uuid": row.get::<_, Option<String>>(4)?,
         }))
@@ -17919,7 +17966,7 @@ async fn mirror_files(ssh: &SshState, session_id: &str) -> Result<mirror::Files,
         if !live.info.mlsd && !live.info.mdtm {
             return Err("This FTP server doesn't give exact file times (it has neither MLSD nor MDTM), so a mirror can't tell which copy is newer.".into());
         }
-        return Ok(mirror::Files::Ftp { sftp: Arc::clone(&live.sftp), exact: live.info.mlsd });
+        return Ok(mirror::Files::Ftp { sftp: Arc::clone(&live.sftp), exact: live.info.mlsd, at_once: live.transfers_at_once() });
     }
     let conns = ssh.connections.lock().await;
     conns.get(session_id).cloned().map(mirror::Files::Ssh).ok_or_else(|| "Session not connected".to_string())
@@ -18021,7 +18068,7 @@ async fn shell_sync_probe(
     state: tauri::State<'_, SshState>,
     session_id: String,
 ) -> Result<ShellSyncProbe, String> {
-    let local_shell = shell_basename(&std::env::var("SHELL").unwrap_or_default());
+    let local_shell = shell_basename(&local_default_shell().unwrap_or_default());
     if local_shell.is_empty() {
         return Ok(ShellSyncProbe { remote_shell: String::new(), local_shell, shell_mismatch: false });
     }
@@ -21009,10 +21056,14 @@ async fn disconnect_session(
 // "Use my default shell": `$SHELL`, which the login session sets on Linux and
 // macOS desktops (and launchd for an app started from Finder). Windows and
 // Android have no such shell, so the setting does nothing there and the
-// settings page doesn't offer it (see `local_shell`). The path is sent to the
+// settings page doesn't offer it (see `local_shell`). Nor does a Flatpak: it is
+// always told /bin/sh, whatever the user's shell. The path is sent to the
 // server, so only a plain absolute one is taken (`is_safe_remote_exec_path`).
 #[cfg(all(unix, desktop))]
 fn local_default_shell() -> Option<String> {
+    if about::in_flatpak() {
+        return None;
+    }
     let shell = std::env::var("SHELL").ok()?;
     let shell = shell.trim();
     is_safe_remote_exec_path(shell).then(|| shell.to_string())
@@ -24154,10 +24205,11 @@ async fn upload_dir_file(
 fn walk_upload_tree(
     root: &std::path::Path,
     cancel: &std::sync::atomic::AtomicBool,
-) -> Result<(Vec<(std::path::PathBuf, String, u64)>, Vec<String>, u64), Option<String>> {
+) -> Result<(Vec<(std::path::PathBuf, String, u64)>, Vec<String>, u64, u64), Option<String>> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut total_bytes: u64 = 0;
+    let mut links: u64 = 0;
     let mut stack: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -24179,11 +24231,13 @@ fn walk_upload_tree(
                 let size = path.metadata().map(|m| m.len()).unwrap_or(0);
                 total_bytes = total_bytes.saturating_add(size);
                 files.push((path, rel, size));
+            } else if ft.is_symlink() {
+                // Not followed, as in sftp_download_dir, but told.
+                links = links.saturating_add(1);
             }
-            // Symlinks and other types skipped — same as sftp_download_dir.
         }
     }
-    Ok((files, dirs, total_bytes))
+    Ok((files, dirs, total_bytes, links))
 }
 
 /// How many folders a folder download lists at once. A listing is at least
@@ -24198,8 +24252,30 @@ struct DownloadTree {
     /// Each file: its remote path, its path below the root, its size.
     files: Vec<(String, String, u64)>,
     total_bytes: u64,
-    /// Names left out, for the note on the finished card.
+    /// Left out, for `left_out_note`: names this device can't have, and links.
     skipped_names: u64,
+    skipped_links: u64,
+}
+
+impl DownloadTree {
+    /// Keeps one of each set of files that have the same place on a disk that
+    /// ignores case (`Report.csv`, `report.csv`), and returns the names of the
+    /// others: one after the other they'd take the first one's place, and all
+    /// of them would count as downloaded.
+    fn drop_case_clashes(&mut self) -> Vec<String> {
+        let mut places = std::collections::HashSet::new();
+        let mut dropped = Vec::new();
+        let total_bytes = &mut self.total_bytes;
+        self.files.retain(|(_, rel, size)| {
+            let first = places.insert(rel.to_lowercase());
+            if !first {
+                *total_bytes = total_bytes.saturating_sub(*size);
+                dropped.push(rel.clone());
+            }
+            first
+        });
+        dropped
+    }
 }
 
 /// Walks the remote tree under `remote_root` into `tree`, `at_once` folders at
@@ -24296,9 +24372,11 @@ async fn walk_download_tree(
                     let size = entry.metadata().size.unwrap_or(0);
                     tree.total_bytes = tree.total_bytes.saturating_add(size);
                     tree.files.push((full, rel, size));
+                } else if entry.file_type() == russh_sftp::protocol::FileType::Symlink {
+                    // Not followed, the same conservative policy as the
+                    // mirror module's, but told.
+                    tree.skipped_links = tree.skipped_links.saturating_add(1);
                 }
-                // Symlinks and other types skipped — same conservative policy
-                // as the mirror module.
             }
         }
     }
@@ -24552,7 +24630,7 @@ async fn sftp_download_dir(
     overwrite: Option<bool>,
     transfer_id: Option<String>,
     save_as: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24669,26 +24747,25 @@ async fn sftp_download_dir(
             return Err(msg);
         }
     }
-    let DownloadTree { mut files, total_bytes, skipped_names } = tree;
-
-    // Shown on the finished transfer card when the walk skipped names.
-    let skipped_note = DownloadNotes::filter(&mut files, &local_path, &folder_name, skipped_names); // and the fork's
-
-    if files.is_empty() {
-        // Still create the (empty) destination folder so the UI sees the
-        // shape — otherwise the user sees "done" with nothing to show for it.
-        let _ = tokio::fs::create_dir_all(&local_root).await;
-        emit_progress(0, 0, "done", skipped_note.text(0));
-        return Ok(());
-    }
 
     // Phase 2: download. The local destination tree is rooted at
     // {parent}/{folder_name}/... so multi-level files preserve their
     // structure. Create each parent directory lazily right before we open
-    // the file.
+    // the file. (An empty folder is made too: without it "done" would have
+    // nothing to show for itself.)
     if let Err(e) = tokio::fs::create_dir_all(&local_root).await {
-        emit_progress(0, total_bytes, "error", Some(format!("create {}: {}", local_root.display(), e)));
+        emit_progress(0, tree.total_bytes, "error", Some(format!("create {}: {}", local_root.display(), e)));
         return Err(format!("create root: {}", e));
+    }
+    let same_place = if mirror::folds_case(&local_root) { tree.drop_case_clashes() } else { Vec::new() };
+    let DownloadTree { mut files, total_bytes, skipped_names, skipped_links } = tree;
+    // Shown on the finished transfer card, and in a script's log.
+    let left_out = left_out_note(skipped_names, skipped_links, &same_place);
+    let skipped_note = DownloadNotes::filter(&mut files, &local_path, &folder_name, left_out); // and the fork's
+    if files.is_empty() {
+        let note = skipped_note.text(0);
+        emit_progress(0, 0, "done", note.clone());
+        return Ok(note);
     }
 
     let transferred = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -24716,8 +24793,9 @@ async fn sftp_download_dir(
     let got = transferred.load(Ordering::Relaxed);
     match ended {
         DirFilesEnd::Done => {
-            emit_progress(got, total_bytes, "done", skipped_note.text(skipped.load(Ordering::Relaxed)));
-            Ok(())
+            let note = skipped_note.text(skipped.load(Ordering::Relaxed));
+            emit_progress(got, total_bytes, "done", note.clone());
+            Ok(note)
         }
         DirFilesEnd::Stopped(_) => {
             emit_progress(got, total_bytes, "cancelled", None);
@@ -24922,7 +25000,7 @@ async fn sftp_upload_dir(
     overwrite: Option<bool>,
     transfer_id: Option<String>,
     save_as: Option<bool>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use tauri::Emitter;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24999,7 +25077,7 @@ async fn sftp_upload_dir(
         let (root, cancel) = (local_root.clone(), Arc::clone(&cancel));
         tokio::task::spawn_blocking(move || walk_upload_tree(&root, &cancel)).await
     };
-    let (files, mut dirs, total_bytes) = match walked {
+    let (files, mut dirs, total_bytes, links) = match walked {
         Ok(Ok(walked)) => walked,
         Ok(Err(None)) => {
             emit_progress(0, 0, "cancelled", None);
@@ -25014,11 +25092,20 @@ async fn sftp_upload_dir(
             return Err(e.to_string());
         }
     };
+    let left_out = left_out_note(0, links, &[]);
     let at_once = files_at_once(&state, &session_id).await;
 
     // Phase 2: mkdir the destination folder, then each enumerated subdir, a
-    // level at a time (a parent before its children), a few at once.
-    let _ = sftp.create_dir(&remote_root).await;
+    // level at a time (a parent before its children), a few at once. One that
+    // is there already is fine. A refusal isn't: for a folder without files
+    // nothing after this would notice it.
+    if let Err(e) = sftp.create_dir(&remote_root).await {
+        if !sftp.metadata(&remote_root).await.is_ok_and(|m| m.is_dir()) {
+            let msg = format!("mkdir {}: {}", remote_root, e);
+            emit_progress(0, total_bytes, "error", Some(msg.clone()));
+            return Err(msg);
+        }
+    }
     dirs.sort_by_key(|d| d.matches('/').count());
     for level in dirs.chunk_by(|a, b| a.matches('/').count() == b.matches('/').count()) {
         if cancel.load(Ordering::Relaxed) {
@@ -25073,8 +25160,8 @@ async fn sftp_upload_dir(
     }
 
     if files.is_empty() {
-        emit_progress(0, 0, "done", None);
-        return Ok(());
+        emit_progress(0, 0, "done", left_out.clone());
+        return Ok(left_out);
     }
 
     // Phase 3: the files, DIR_FILES_AT_ONCE at a time, with a shared progress
@@ -25106,8 +25193,8 @@ async fn sftp_upload_dir(
     let sent = transferred.load(Ordering::Relaxed);
     match ended {
         DirFilesEnd::Done => {
-            emit_progress(sent, total_bytes, "done", None);
-            Ok(())
+            emit_progress(sent, total_bytes, "done", left_out.clone());
+            Ok(left_out)
         }
         DirFilesEnd::Stopped(notes) => {
             emit_progress(sent, total_bytes, "cancelled", (!notes.is_empty()).then(|| notes.join(" ")));
@@ -25528,6 +25615,19 @@ async fn read_remote_capped(
     Ok(data)
 }
 
+/// The temp folder for files another program opens. A Flatpak's /tmp is its
+/// own: the editor that gets a file from there (or the file manager a copied
+/// or dragged one is dropped in) finds nothing at that path, and the desktop's
+/// portal turns the file down without a word. Its cache folder is at the same
+/// path inside and out.
+fn shared_temp_dir() -> std::path::PathBuf {
+    let cache = || std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    match about::in_flatpak().then(cache).flatten() {
+        Some(cache) => cache.join("tmp"),
+        None => std::env::temp_dir(),
+    }
+}
+
 /// Process-global, UNPREDICTABLE temp root for SFTP live-edit / drag staging,
 /// created once with a random name (and 0700 on Unix). The old code used a
 /// fully predictable `submarine_sftp_<session_id>` directory directly in the
@@ -25541,7 +25641,7 @@ fn app_temp_root() -> &'static std::path::PathBuf {
     ROOT.get_or_init(|| {
         let mut bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut bytes);
-        let root = std::env::temp_dir().join(app_temp_name(&bytes));
+        let root = shared_temp_dir().join(app_temp_name(&bytes));
         let _ = std::fs::create_dir_all(&root);
         #[cfg(unix)]
         {
@@ -26951,18 +27051,31 @@ fn own_remote_folder(remote_path: &str) -> Result<String, String> {
     }
 }
 
-/// The note on a finished folder-download card when the walk skipped names
-/// this computer can't store (see is_safe_dir_entry_name) or folders the path
-/// policy refuses.
-fn skipped_names_note(skipped: u64) -> Option<String> {
-    match skipped {
-        0 => None,
-        1 => Some("1 item skipped: its name or place isn't allowed on this computer".into()),
-        n => Some(format!(
-            "{} items skipped: their names or places aren't allowed on this computer",
-            n
+/// What a folder's copy left out, for its finished card and a script's log:
+/// names this computer can't store (see is_safe_dir_entry_name) or folders the
+/// path policy refuses, links, and files whose place another one has. `None`:
+/// nothing.
+fn left_out_note(names: u64, links: u64, same_place: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    match names {
+        0 => {}
+        1 => parts.push("1 item skipped: its name or place isn't allowed on this computer".to_string()),
+        n => parts.push(format!("{n} items skipped: their names or places aren't allowed on this computer")),
+    }
+    match links {
+        0 => {}
+        1 => parts.push("1 link skipped: links aren't followed".to_string()),
+        n => parts.push(format!("{n} links skipped: links aren't followed")),
+    }
+    match same_place {
+        [] => {}
+        [one] => parts.push(format!("{one} skipped: another file's name is the same on this computer but for upper and lower case")),
+        [one, rest @ ..] => parts.push(format!(
+            "{one} and {} more skipped: other files' names are the same on this computer but for upper and lower case",
+            rest.len()
         )),
     }
+    (!parts.is_empty()).then(|| parts.join(". "))
 }
 
 /// A local path the way it is shown and handed back to us. On Windows,
@@ -28557,9 +28670,11 @@ pub fn run() {
         }
         // Not in a Flatpak: its runtime has no mismatched library to avoid, and
         // on a Wayland desktop a Flatpak gets no X11 at all (--socket=fallback-x11),
-        // so GTK couldn't start.
+        // so GTK couldn't start. Elsewhere Wayland is the second choice: a
+        // desktop with XWayland off (Sway, niri) has nothing else, and the app
+        // ended there before it had a window.
         if std::env::var_os("GDK_BACKEND").is_none() && !about::in_flatpak() {
-            local_term::set_webview_env("GDK_BACKEND", "x11");
+            local_term::set_webview_env("GDK_BACKEND", "x11,wayland");
             own_render_env.push("GDK_BACKEND");
         }
         // Mesa software rasteriser flag kept as the final fallback in case
@@ -28712,7 +28827,7 @@ pub fn run() {
             accept_share, import_shared_profile, restore_personal_profile, share_set_role, share_revoke, share_leave, share_delete,
             profile_share_status, stop_sharing, profile_sync_stats, share_key_state, accept_share_key, share_replace_key, held_deletions_list, resolve_held_deletions, cloud_resume_profile, profile_copies, restore_profile_copy, folder_copy_status, folder_copy_choose, folder_copy_stop, folder_copy_now,
             set_editor_label,
-            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_folder_color, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_start_dir, set_server_rdp_gateway, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
+            add_server, save_quick_connect_node, edit_server, delete_server, add_mirror_to_server, get_servers, allow_held, get_ssh_keys, set_server_color, set_server_icon, set_folder_look, set_server_notes, set_server_run_on_connect, set_server_auto_open, set_server_serial, set_server_start_dir, set_server_rdp_gateway, set_server_jump_host, set_server_protocol, network_cards, get_server_network_card, set_server_network_card, reorder_servers, clone_server, reveal_server_password, reveal_credential_password, reveal_ssh_key,
             get_credentials, generate_ssh_key,
             add_folder, rename_folder, delete_folder, get_folders,
             tree_moves::move_servers, tree_moves::move_folder, tree_moves::delete_tree_items,
@@ -29097,10 +29212,26 @@ mod tests {
     }
 
     #[test]
-    fn skipped_names_note_counts() {
-        assert_eq!(skipped_names_note(0), None);
-        assert!(skipped_names_note(1).unwrap().starts_with("1 item skipped"));
-        assert!(skipped_names_note(7).unwrap().starts_with("7 items skipped"));
+    fn a_folders_copy_says_what_it_left_out() {
+        assert_eq!(left_out_note(0, 0, &[]), None);
+        assert!(left_out_note(1, 0, &[]).unwrap().starts_with("1 item skipped"));
+        assert!(left_out_note(7, 0, &[]).unwrap().starts_with("7 items skipped"));
+        assert_eq!(left_out_note(0, 1, &[]).unwrap(), "1 link skipped: links aren't followed");
+        let all = left_out_note(2, 3, &["a/report.csv".into(), "b".into()]).unwrap();
+        assert!(all.contains("2 items skipped") && all.contains(". 3 links skipped") && all.contains(". a/report.csv and 1 more skipped"), "{all}");
+    }
+
+    #[test]
+    fn two_names_with_one_place_on_this_disk_are_one_download() {
+        let file = |rel: &str, size| (format!("/srv/{rel}"), rel.to_string(), size);
+        let mut tree = DownloadTree {
+            files: vec![file("Report.csv", 10), file("report.csv", 20), file("Q1/a.txt", 1), file("q1/A.txt", 2), file("q1/b.txt", 4)],
+            total_bytes: 37,
+            ..Default::default()
+        };
+        assert_eq!(tree.drop_case_clashes(), ["report.csv", "q1/A.txt"]);
+        assert_eq!(tree.files.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["Report.csv", "Q1/a.txt", "q1/b.txt"]);
+        assert_eq!(tree.total_bytes, 15);
     }
 }
 

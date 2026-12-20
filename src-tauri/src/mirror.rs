@@ -171,6 +171,9 @@ pub struct DryRunReport {
     pub total_bytes: u64,
     /// Names left alone, as in `MirrorStatus::case_skipped`.
     pub case_clashes: Vec<String>,
+    /// What stays on the server though the mirror would take it: names this
+    /// device can't store, and what is behind a link here.
+    pub left_there: Vec<String>,
 }
 
 pub struct ActiveMirror {
@@ -402,12 +405,21 @@ impl Filter {
 /// The skips every mirror has: version control, packages, and the files
 /// editors and cut copies leave behind.
 fn builtin_skip(path: &str) -> bool {
-    const DEFAULTS: &[&str] = &[".git/", "node_modules/", ".DS_Store", "Thumbs.db"];
-    const DEFAULT_EXT: &[&str] = &[".swp", ".swo", ".tmp", ".part", MIRROR_TEMP];
+    const FOLDERS: &[&str] = &[".git", "node_modules"];
+    const FILES: &[&str] = &[".DS_Store", "Thumbs.db"];
+    const ENDINGS: &[&str] = &[".swp", ".swo", ".tmp", ".part", MIRROR_TEMP];
     // Every name on the path: a file in a folder named `build.tmp` is left out
-    // with the folder, as the scan leaves it out.
-    DEFAULTS.iter().any(|d| path.contains(d))
-        || path.split('/').any(|name| DEFAULT_EXT.iter().any(|e| name.ends_with(e)))
+    // with the folder, as the scan leaves it out. Whole names for the rest:
+    // `project.git` is a repository to copy, not a `.git` folder. (A folder is
+    // asked about with a "/" after it, or comes with what is in it.)
+    let mut names = path.split('/').peekable();
+    while let Some(name) = names.next() {
+        let is_folder = names.peek().is_some();
+        if (is_folder && FOLDERS.contains(&name)) || FILES.contains(&name) || ENDINGS.iter().any(|e| name.ends_with(e)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Translate a local path under `local_root` into the corresponding remote
@@ -485,7 +497,9 @@ pub enum Files {
     /// An FTP tab's file access, shared with the tab (it keeps to the
     /// server's limit on connections). `exact`: its listings give exact
     /// times (MLSD); otherwise each file is asked about (see the module).
-    Ftp { sftp: Arc<SftpSession>, exact: bool },
+    /// `at_once`: how many files may move at once, as for a folder transfer
+    /// (`ftp_sftp::Live::transfers_at_once`).
+    Ftp { sftp: Arc<SftpSession>, exact: bool, at_once: usize },
 }
 
 impl Files {
@@ -499,6 +513,17 @@ impl Files {
     /// The listing's times can't be compared as they are.
     fn coarse_times(&self) -> bool {
         matches!(self, Files::Ftp { exact: false, .. })
+    }
+
+    /// How many files the first sync moves at once. Over FTP each needs a
+    /// connection of its own, and one that finds none free fails: with four
+    /// at once, a server that allows three connections turned half of a first
+    /// sync down.
+    fn at_once(&self) -> usize {
+        match self {
+            Files::Ssh(_) => 4,
+            Files::Ftp { at_once, .. } => (*at_once).max(1),
+        }
     }
 }
 
@@ -568,7 +593,9 @@ fn times_of(meta: &std::fs::Metadata) -> Option<FileAttributes> {
 /// `0600` file stays private, a script keeps its `+x`), or the local file's
 /// for a new one, from the moment it's created, and the replaced file's
 /// owner and group where the server lets us set them.
-async fn sftp_upload_file(sftp: &SftpSession, local: &Path, remote: &str) -> Result<(), String> {
+/// `is_new`: the scan found nothing there, so there's nothing to look at
+/// (their #498).
+async fn sftp_upload_file(sftp: &SftpSession, local: &Path, remote: &str, is_new: bool) -> Result<(), String> {
     if let Some(parent) = std::path::Path::new(remote).parent() {
         let pstr = parent.to_string_lossy().replace('\\', "/");
         if !pstr.is_empty() && pstr != "/" {
@@ -578,9 +605,21 @@ async fn sftp_upload_file(sftp: &SftpSession, local: &Path, remote: &str) -> Res
     // The file there itself, not what a link leads to (lstat): someone who
     // can write in the folder could put a link to a setuid program there.
     // Only a regular file's permissions and owner are taken over.
-    let existing = sftp.symlink_metadata(remote).await.ok().filter(is_plain_file);
+    let there = if is_new { None } else { sftp.symlink_metadata(remote).await.ok() };
+    let existing = there.clone().filter(is_plain_file);
     let mode = match &existing {
-        Some(a) => a.permissions.map(pushed_mode),
+        // No permissions told (an FTP server may not: none at all) is the
+        // server's own for a new file, as in the original project's #498.
+        Some(a) => a.permissions.map(pushed_mode).filter(|&m| m != 0),
+        // A link is replaced, never written through: the local file's
+        // permissions, but no more open than the file the link led to, read
+        // only (a link to a private file stays private). With no local ones
+        // (Windows), the target's, or 0600 when those can't be read.
+        None if there.as_ref().is_some_and(is_link) => {
+            let local = tokio::fs::metadata(local).await.ok().and_then(|m| shell_sync_local_mode(&m));
+            let led_to = sftp.metadata(remote).await.ok().filter(is_plain_file).and_then(|a| a.permissions.map(|p| p & 0o777));
+            Some(link_replaced_mode(local, led_to))
+        }
         None => tokio::fs::metadata(local).await.ok().and_then(|m| shell_sync_local_mode(&m)),
     };
     let tmp = format!("{}.submarine-tmp", remote);
@@ -786,9 +825,11 @@ async fn not_copied_inside(sftp: &SftpSession, remote_root: &str, folder: &str, 
         for entry in read {
             entries = entries.saturating_add(1);
             let name = entry.file_name();
-            if !crate::is_safe_dir_entry_name(&name) { continue; }
+            if name == "." || name == ".." { continue; }
             let path = format!("{}/{}", dir.trim_end_matches('/'), name);
             let rel = rel_of(&path);
+            // A name this device can't store never got here.
+            if !crate::is_safe_dir_entry_name(&name) { return Some(rel); }
             let kind = entry.file_type();
             if kind.is_dir() && !filter.skips(&rel, true) {
                 path_bytes = path_bytes.saturating_add(path.len());
@@ -992,7 +1033,8 @@ pub async fn dry_run(
                &mut entries, &mut total_bytes, &mut seen, &mut scanned, &mut Vec::new(), Tidy::default()).await?;
     remote_only(&tree, &filter, &seen, &mut entries, &mut total_bytes);
     one_way(direction, &mut entries, &mut total_bytes);
-    Ok(DryRunReport { entries, total_bytes, case_clashes: tree.case.shown() })
+    let left_there = if direction.writes_here() { tree.left_there() } else { Vec::new() };
+    Ok(DryRunReport { entries, total_bytes, case_clashes: tree.case.shown(), left_there })
 }
 
 /// A copy from the server alone needs the server's folder: without it (a
@@ -1445,7 +1487,8 @@ async fn shell_sync_put(sftp: &SftpSession, item: &ShellSyncItem, backup_root: &
         }
     }
     let mode = match &item.existing {
-        Some(a) => a.permissions.map(pushed_mode),
+        // None told is the server's own for a new file (see sftp_upload_file).
+        Some(a) => a.permissions.map(pushed_mode).filter(|&m| m != 0),
         None => {
             let meta = tokio::fs::metadata(&item.local).await
                 .map_err(|e| format!("{}: {}", crate::display_path(&item.local), e))?;
@@ -1589,7 +1632,11 @@ async fn walk_local(
                 stack.push((path, hidden));
                 continue;
             }
-            if !meta.is_file() { continue; } // skip symlinks / sockets / pipes
+            if !meta.is_file() {
+                // A link or a junction (or a socket, a pipe): not followed.
+                tree.links_here.0.insert(rel);
+                continue;
+            }
             if !filter.keeps(&rel, false) { continue; }
             *scanned = scanned.saturating_add(1);
             let remote_path = match local_to_remote(&path, root, remote_root) {
@@ -1670,6 +1717,54 @@ struct RemoteTree {
     no_root: bool,
     /// Names that would land on one file here.
     case: CaseClashes,
+    /// What the filter takes under a name this device can't store (`a:b` on
+    /// Windows). Left out, and told where the mirror writes here.
+    unstorable: Vec<String>,
+    links_here: LinksHere,
+}
+
+/// The links (and junctions) a mirror has come across on this device, by their
+/// path below its top folder. It doesn't follow them, and leaves alone what is
+/// at or below one, on both sides: a download there would go through the link,
+/// over files the mirror never looked at, and a link that is deleted doesn't
+/// mean the server's folder of that name should be.
+#[derive(Default)]
+struct LinksHere(HashSet<String>);
+
+impl LinksHere {
+    /// `rel` and the folders it is in.
+    fn path_to(rel: &str) -> impl Iterator<Item = &str> {
+        rel.match_indices('/').map(|(end, _)| &rel[..end]).chain([rel])
+    }
+
+    /// Whether `rel` is one of them, or below one.
+    fn cover(&self, rel: &str) -> bool {
+        !self.0.is_empty() && Self::path_to(rel).any(|path| self.0.contains(path))
+    }
+
+    /// Whether the watcher leaves the change at `rel` alone. What it is now is
+    /// looked at: a link that came after the scan counts, and a file or folder
+    /// that took a link's place is the mirror's again.
+    async fn leave_alone(&mut self, local_root: &Path, rel: &str) -> bool {
+        let here = |path: &str| local_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        for path in Self::path_to(rel) {
+            if tokio::fs::symlink_metadata(here(path)).await.is_ok_and(|m| m.file_type().is_symlink()) {
+                self.0.insert(path.to_string());
+                return true;
+            }
+        }
+        if !self.cover(rel) {
+            return false;
+        }
+        if tokio::fs::symlink_metadata(here(rel)).await.is_ok() {
+            for path in Self::path_to(rel) {
+                self.0.remove(path);
+            }
+            return false;
+        }
+        // The link went, or what was behind it.
+        true
+    }
 }
 
 /// Names that differ only in letter case, for a local folder that takes them
@@ -1771,7 +1866,7 @@ impl CaseClashes {
 /// name: Windows and macOS as they come, a phone's shared storage, a FAT
 /// drive. Asked by the folder's own name with its letters in the other case;
 /// a name with no letters to turn leaves it to the system's usual answer.
-fn folds_case(root: &Path) -> bool {
+pub(crate) fn folds_case(root: &Path) -> bool {
     let usual = cfg!(any(windows, target_os = "macos", target_os = "ios", target_os = "android"));
     let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) else {
         return usual;
@@ -1817,6 +1912,25 @@ impl RemoteTree {
     fn hides(&self, rel: &str) -> bool {
         self.unread.contains(rel)
             || self.found.get(rel).is_some_and(|attr| !matches!(attr.file_type(), FileType::Dir | FileType::File))
+    }
+
+    /// The links on this device the server has something at or below.
+    fn links_in_the_way(&self) -> Vec<String> {
+        let has = |link: &str| {
+            let below = format!("{link}/");
+            self.found.contains_key(link) || self.found.range(below.clone()..).next().is_some_and(|(path, _)| path.starts_with(&below))
+        };
+        let mut links: Vec<String> = self.links_here.0.iter().filter(|link| has(link)).cloned().collect();
+        links.sort();
+        links
+    }
+
+    /// What stays on the server though the mirror would take it.
+    fn left_there(&self) -> Vec<String> {
+        let mut left = self.unstorable.clone();
+        left.extend(self.links_in_the_way());
+        left.sort();
+        left
     }
 }
 
@@ -1881,7 +1995,20 @@ async fn walk_remote(
             // SFTP server can return `../../x` or `..\x`; that rel path later feeds
             // local_root.join(...) in the transfer pool and would escape the mirror
             // root (zip-slip → arbitrary local write). See is_safe_dir_entry_name.
-            if !crate::is_safe_dir_entry_name(&name) { continue; }
+            // Ordinary names this device can't store are left out with them, and
+            // kept to be told: a copy without them isn't a whole one.
+            if !crate::is_safe_dir_entry_name(&name) {
+                let is_dir = entry.file_type().is_dir();
+                let rel = match remote_dir.strip_prefix(&prefix).unwrap_or("") {
+                    "" => name.clone(),
+                    dir => format!("{dir}/{name}"),
+                };
+                if name != "." && name != ".." && !filter.skips(&rel, is_dir) && (is_dir || filter.keeps(&rel, false)) {
+                    path_bytes = path_bytes.saturating_add(rel.len());
+                    tree.unstorable.push(rel);
+                }
+                continue;
+            }
             let remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
             let rel = remote_path.strip_prefix(&prefix)
                 .unwrap_or(remote_path.as_str())
@@ -1942,10 +2069,13 @@ async fn walk_remote(
 
 /// The files only the server has: walk_local already decided the fate of the
 /// others (`seen`), and what is left becomes a download-new entry, if the
-/// filter takes it and no other name differs from it only in case.
+/// filter takes it, no other name differs from it only in case, and no link
+/// on this device stands in its place or above it.
 fn remote_only(tree: &RemoteTree, filter: &Filter, seen: &HashSet<String>, out: &mut Vec<DryRunEntry>, total: &mut u64) {
     for (rel, attr) in &tree.found {
-        if attr.file_type().is_dir() || seen.contains(rel) || !filter.keeps(rel, false) || tree.case.hits(rel) { continue; }
+        if attr.file_type().is_dir() || seen.contains(rel) || !filter.keeps(rel, false) || tree.case.hits(rel) || tree.links_here.cover(rel) {
+            continue;
+        }
         let size = attr.size.unwrap_or(0);
         out.push(DryRunEntry { path: rel.clone(), size, action: "download-new".into() });
         *total = total.saturating_add(size);
@@ -2210,7 +2340,25 @@ async fn run_mirror(
         emit_log(&app, &session_id, &mirror_id, "warn", "case-clash", None,
                  Some(format!("{} more names like these are left alone", clashes.len() - CLASHES_LOGGED)));
     }
-    remote_dirs.retain(|rel| !tree.case.hits(rel));
+    remote_dirs.retain(|rel| !tree.case.hits(rel) && !tree.links_here.cover(rel));
+    // What can't be stored here isn't copied: each one counts as failed, as
+    // it does in a folder that wouldn't list, below.
+    let unstorable = if direction.writes_here() { std::mem::take(&mut tree.unstorable) } else { Vec::new() };
+    const NAMES_LOGGED: usize = 50;
+    for rel in unstorable.iter().take(NAMES_LOGGED) {
+        emit_log(&app, &session_id, &mirror_id, "warn", "cant-store", Some(rel.clone()),
+                 Some("This device can't store that name, so it wasn't copied. Rename it on the server to mirror it.".into()));
+    }
+    if unstorable.len() > NAMES_LOGGED {
+        emit_log(&app, &session_id, &mirror_id, "warn", "cant-store", None,
+                 Some(format!("{} more names like these weren't copied", unstorable.len() - NAMES_LOGGED)));
+    }
+    if direction.writes_here() {
+        for link in tree.links_in_the_way() {
+            emit_log(&app, &session_id, &mirror_id, "warn", "local-link", Some(link),
+                     Some("This is a link on this device, which a mirror doesn't follow: what the server has there stays there.".into()));
+        }
+    }
     // What is in a server folder that wouldn't list isn't copied: each one
     // counts as failed, so a run once doesn't end "0 failed" without it.
     for (rel, why) in &unlisted {
@@ -2218,9 +2366,9 @@ async fn run_mirror(
         emit_log(&app, &session_id, &mirror_id, "warn", "list-fail", Some(shown),
                  Some(format!("Couldn't list this server folder, so it was left out: {}", why)));
     }
-    if !unlisted.is_empty() {
+    if !unlisted.is_empty() || !unstorable.is_empty() {
         let mut s = status.lock().await;
-        s.failed = s.failed.saturating_add(unlisted.len().try_into().unwrap_or(u32::MAX));
+        s.failed = s.failed.saturating_add((unlisted.len() + unstorable.len()).try_into().unwrap_or(u32::MAX));
     }
     // Folders, empty ones too, end up on both sides: one with files would
     // come with its first file anyway, an empty one only this way (the
@@ -2256,7 +2404,6 @@ async fn run_mirror(
     // on packet round-trips, the others can be writing/reading.
     if !work.is_empty() {
         set_state(&app, &status, "initial-sync", None).await;
-        const PARALLEL: usize = 4;
         let mut set: JoinSet<(DryRunEntry, Result<(), String>, bool)> = JoinSet::new();
         let mut iter = work.into_iter();
 
@@ -2277,14 +2424,14 @@ async fn run_mirror(
                     let mt = sftp_remote_mtime(&*sftp, &remote_path).await;
                     sftp_download_file(&*sftp, &remote_path, &local_path, mt, &login_folders).await
                 } else {
-                    sftp_upload_file(&*sftp, &local_path, &remote_path).await
+                    sftp_upload_file(&sftp, &local_path, &remote_path, entry.action == "upload-new").await
                 };
                 (entry, res, is_download)
             });
         };
 
         // Prime the pool.
-        for _ in 0..PARALLEL {
+        for _ in 0..files.at_once() {
             if let Some(e) = iter.next() { spawn_one(&mut set, e); } else { break; }
         }
 
@@ -2424,6 +2571,7 @@ async fn run_mirror(
     // own events waiting until all of it is sent.
     let mut backlog: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
     const BACKLOG_AT_ONCE: usize = 16;
+    let mut links = std::mem::take(&mut tree.links_here);
 
     loop {
         tokio::select! {
@@ -2454,7 +2602,7 @@ async fn run_mirror(
                 let in_batch: HashSet<PathBuf> = paths.iter().cloned().collect();
                 for path in paths {
                     let mut found = match process_event(&app, &session_id, &mirror_id, &local_root, &spec, &filter,
-                                                        &sftp, &status, &path).await {
+                                                        &sftp, &status, &mut links, &path).await {
                         Ok(found) => found,
                         Err(e) => {
                             shutdown(debouncer, forward_join).await;
@@ -2474,7 +2622,7 @@ async fn run_mirror(
                 for _ in 0..BACKLOG_AT_ONCE {
                     let Some(path) = backlog.pop_front() else { break };
                     let found = match process_event(&app, &session_id, &mirror_id, &local_root, &spec, &filter,
-                                                    &sftp, &status, &path).await {
+                                                    &sftp, &status, &mut links, &path).await {
                         Ok(found) => found,
                         Err(e) => {
                             shutdown(debouncer, forward_join).await;
@@ -2550,6 +2698,7 @@ async fn process_event(
     filter: &Filter,
     sftp: &SftpSession,
     status: &Arc<Mutex<MirrorStatus>>,
+    links: &mut LinksHere,
     path: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     // Skips — apply BEFORE we look at metadata so we don't even stat
@@ -2557,6 +2706,8 @@ async fn process_event(
     let rel = path.strip_prefix(local_root).map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
     if rel.is_empty() || filter.skips(&rel, false) { return Ok(Vec::new()); }
+    // Links are left out, as in the first sync, with what is behind them.
+    if links.leave_alone(local_root, &rel).await { return Ok(Vec::new()); }
     let remote = match local_to_remote(path, local_root, &spec.remote) { Some(r) => r, None => return Ok(Vec::new()) };
 
     match tokio::fs::metadata(path).await {
@@ -2579,9 +2730,6 @@ async fn process_event(
             // place is named by the watcher once, with nothing about what is
             // in it (and one that fills up right after it was made can be
             // ahead of the watcher), so its entries get their turn next.
-            // Not through a link, though: links are left out, as above.
-            let through_link = tokio::fs::symlink_metadata(path).await.map(|m| !m.is_dir()).unwrap_or(true);
-            if through_link { return Ok(Vec::new()); }
             let mut entries = dir_entries(path).await;
             entries.retain(|entry| {
                 let rel = entry.strip_prefix(local_root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
@@ -2603,7 +2751,7 @@ async fn process_event(
             // Trust the watcher's event and just upload — sftp_upload_file
             // itself is a no-op on the byte level (TRUNCATE + write) so this
             // is cheap when the file truly didn't change.
-            match sftp_upload_file(sftp, path, &remote).await {
+            match sftp_upload_file(sftp, path, &remote, false).await {
                 Ok(_) => {
                     {
                         let mut s = status.lock().await;
@@ -2622,7 +2770,7 @@ async fn process_event(
                 }
             }
         }
-        Ok(_) => { /* a file "Only these" doesn't take, a symlink/special — skip */ }
+        Ok(_) => { /* a file "Only these" doesn't take, something special — skip */ }
         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Local path is gone → remove on remote (or soft-delete). ONLY
             // NotFound counts as "deleted"; every other io::ErrorKind is a
@@ -2732,7 +2880,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("victim"), remote.join("secret.submarine-tmp")).unwrap();
         let sftp = crate::shell_sftp::test_session(&root).await;
         for name in ["secret", "run.sh", "fresh.sh"] {
-            sftp_upload_file(&sftp, &local.join(name), remote.join(name).to_str().unwrap()).await.unwrap();
+            sftp_upload_file(&sftp, &local.join(name), remote.join(name).to_str().unwrap(), false).await.unwrap();
             assert_eq!(std::fs::read_to_string(remote.join(name)).unwrap(), "new", "{name}");
         }
         assert_eq!(mode(&remote.join("secret")), 0o600);
@@ -2770,11 +2918,11 @@ mod tests {
             set(&local.join(name), 0o640);
         }
         let sftp = crate::shell_sftp::test_session(&root).await;
-        sftp_upload_file(&sftp, &local.join("tool"), remote.join("tool").to_str().unwrap()).await.unwrap();
+        sftp_upload_file(&sftp, &local.join("tool"), remote.join("tool").to_str().unwrap(), false).await.unwrap();
         assert_eq!(mode(&remote.join("tool")), 0o640, "the local file's, not the link target's");
         assert_eq!(mode(&root.join("program")), 0o4755, "the program is left alone");
         assert_eq!(std::fs::read_to_string(root.join("program")).unwrap(), "elf");
-        sftp_upload_file(&sftp, &local.join("helper"), remote.join("helper").to_str().unwrap()).await.unwrap();
+        sftp_upload_file(&sftp, &local.join("helper"), remote.join("helper").to_str().unwrap(), false).await.unwrap();
         assert_eq!(mode(&remote.join("helper")), 0o750, "setuid isn't taken over");
 
         // A link swapped in for the open temporary file doesn't get the mode.
@@ -3410,6 +3558,244 @@ mod tests {
         (path.to_string(), action.to_string())
     }
 
+    /// A link to the folder `to` at `at`: a junction on Windows, which needs
+    /// no special rights there.
+    fn link_folder(at: &Path, to: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+    }
+
+    // The mirror doesn't look behind a link here, so it doesn't know what is
+    // there: the server's copies went over it all the same, as "new".
+    #[tokio::test]
+    async fn what_is_behind_a_link_here_stays_on_the_server() {
+        let (root, elsewhere) = (scan_root("linkhere"), scan_root("elsewhere"));
+        std::fs::write(elsewhere.join("x.txt"), "mine, edited").unwrap();
+        link_folder(&root.join("uploads"), &elsewhere);
+        link_folder(&root.join("only-here"), &elsewhere);
+        let lab = Lab::new(
+            &[("/srv", Dir), ("/srv/uploads", Dir), ("/srv/uploads/x.txt", File), ("/srv/uploads/new", Dir), ("/srv/uploads2.txt", File)],
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(scan(&lab, &root, false).await, [moved("uploads2.txt", "download-new")]);
+
+        // And it's said, for a link the server has something behind.
+        let mut tree = RemoteTree::default();
+        let (filter, mut dirs) = (Filter::default(), HashSet::new());
+        walk_remote(&lab.sftp, "/srv", "/srv", &filter, &mut tree, &mut 0, &mut dirs, Tidy::default()).await.unwrap();
+        walk_local(&root, &root, "/srv", &filter, &lab.sftp, "local", &mut tree, &mut Vec::new(), &mut 0, &mut HashSet::new(), &mut 0, &mut Vec::new(), Tidy::default())
+            .await
+            .unwrap();
+        assert_eq!(tree.left_there(), ["uploads"]);
+        dirs.retain(|rel| !tree.links_here.cover(rel));
+        assert!(dirs.is_empty(), "no folder is made through a link: {dirs:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(elsewhere.join("x.txt")).unwrap(), "mine, edited");
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_watcher_leaves_links_alone_also_when_they_go() {
+        let (root, elsewhere) = (scan_root("watchlink"), scan_root("watched"));
+        std::fs::write(elsewhere.join("x.txt"), "x").unwrap();
+        link_folder(&root.join("uploads"), &elsewhere);
+        let mut links = LinksHere::default();
+        assert!(links.leave_alone(&root, "uploads").await, "a link that came while it watches");
+        assert!(links.leave_alone(&root, "uploads/x.txt").await, "what is behind it");
+        assert!(!links.leave_alone(&root, "uploads2.txt").await);
+        // Deleted here: the server's folder of that name was never its copy.
+        #[cfg(windows)]
+        std::fs::remove_dir(root.join("uploads")).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(root.join("uploads")).unwrap();
+        assert!(links.leave_alone(&root, "uploads").await, "the link went");
+        assert!(links.leave_alone(&root, "uploads/x.txt").await);
+        // A real folder in its place is the mirror's, and so is its end.
+        std::fs::create_dir(root.join("uploads")).unwrap();
+        assert!(!links.leave_alone(&root, "uploads").await);
+        std::fs::remove_dir(root.join("uploads")).unwrap();
+        assert!(!links.leave_alone(&root, "uploads").await);
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+
+    // Skipped without a word, they made a copy that lacks files read "Already
+    // in sync". A folder with one in it isn't all copied either.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_name_this_device_cant_store_is_told() {
+        let entries = [
+            ("/srv", Dir),
+            ("/srv/db", Dir),
+            ("/srv/db/dump_03:00.sql", File),
+            ("/srv/db/ok.sql", File),
+            ("/srv/db/note:1.txt", File),
+            ("/srv/aux", Dir),
+            ("/srv/aux/in.sql", File),
+        ];
+        let lab = Lab::new(&entries, &[], &[]).await;
+        let filter = Filter::new(&spec_with(&["*.sql"], &[], "both")).unwrap();
+        let mut tree = RemoteTree::default();
+        walk_remote(&lab.sftp, "/srv", "/srv", &filter, &mut tree, &mut 0, &mut HashSet::new(), Tidy::default()).await.unwrap();
+        // A folder may hold files the patterns take; the note isn't one.
+        assert_eq!(tree.left_there(), ["aux", "db/dump_03:00.sql"]);
+        assert!(tree.found.contains_key("db/ok.sql") && !tree.found.keys().any(|rel| rel.contains(':')));
+        assert_eq!(not_copied_inside(&lab.sftp, "/srv", "/srv/db", &Filter::default()).await, Some("db/dump_03:00.sql".into()));
+    }
+
+    /// A file on `Disk`.
+    #[derive(Clone, Debug, PartialEq, Default)]
+    struct Kept {
+        mode: u32,
+        uid: u32,
+        data: Vec<u8>,
+        /// Where it leads, for a link.
+        to: Option<String>,
+    }
+
+    /// A server that keeps files, for uploads. Its login is uid 1000 with a
+    /// umask of 022, or root, the only one that may give files away.
+    struct Disk {
+        files: Arc<StdMutex<BTreeMap<String, Kept>>>,
+        root: bool,
+        /// The mode each new file was asked for.
+        #[allow(clippy::type_complexity)]
+        made: Arc<StdMutex<Vec<(String, Option<u32>)>>>,
+    }
+
+    impl Disk {
+        fn attrs(&self, id: u32, path: &str, follow: bool) -> Result<Attrs, StatusCode> {
+            let files = self.files.lock().unwrap();
+            if path == "/srv" {
+                return Ok(Attrs { id, attrs: attrs_of(Dir) });
+            }
+            let mut file = files.get(path).ok_or(StatusCode::NoSuchFile)?;
+            if let (true, Some(to)) = (follow, &file.to) {
+                file = files.get(to).ok_or(StatusCode::NoSuchFile)?;
+            }
+            let kind = if file.to.is_some() { 0o120000 } else { 0o100000 };
+            let attrs = FileAttributes { permissions: Some(kind | file.mode), uid: Some(file.uid), gid: Some(file.uid), size: Some(file.data.len() as u64), ..Default::default() };
+            Ok(Attrs { id, attrs })
+        }
+    }
+
+    impl russh_sftp::server::Handler for Disk {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            self.attrs(id, &path, true)
+        }
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+            self.attrs(id, &path, false)
+        }
+        async fn realpath(&mut self, id: u32, path: String) -> Result<russh_sftp::protocol::Name, StatusCode> {
+            let to = self.files.lock().unwrap().get(&path).and_then(|f| f.to.clone()).unwrap_or(path);
+            Ok(russh_sftp::protocol::Name { id, files: vec![russh_sftp::protocol::File::dummy(to)] })
+        }
+        async fn open(&mut self, id: u32, filename: String, _flags: OpenFlags, attrs: FileAttributes) -> Result<russh_sftp::protocol::Handle, StatusCode> {
+            let mode = attrs.permissions.map(|p| p & 0o7777);
+            self.made.lock().unwrap().push((filename.clone(), mode));
+            let uid = if self.root { 0 } else { 1000 };
+            self.files.lock().unwrap().insert(filename.clone(), Kept { mode: mode.unwrap_or(0o666) & !0o022, uid, ..Default::default() });
+            Ok(russh_sftp::protocol::Handle { id, handle: filename })
+        }
+        async fn write(&mut self, id: u32, handle: String, _offset: u64, data: Vec<u8>) -> Result<Status, StatusCode> {
+            self.files.lock().unwrap().get_mut(&handle).ok_or(StatusCode::Failure)?.data.extend(data);
+            Ok(ok(id))
+        }
+        async fn close(&mut self, id: u32, _handle: String) -> Result<Status, StatusCode> {
+            Ok(ok(id))
+        }
+        // The fork sets a pushed file's owner and permissions through its open
+        // handle (settle.rs), never by path; the handle here is its path.
+        async fn fsetstat(&mut self, id: u32, handle: String, attrs: FileAttributes) -> Result<Status, StatusCode> {
+            self.setstat(id, handle, attrs).await
+        }
+        async fn setstat(&mut self, id: u32, path: String, attrs: FileAttributes) -> Result<Status, StatusCode> {
+            let mut files = self.files.lock().unwrap();
+            let file = files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
+            if attrs.uid.is_some_and(|uid| uid != file.uid) && !self.root {
+                return Err(StatusCode::PermissionDenied);
+            }
+            file.uid = attrs.uid.unwrap_or(file.uid);
+            file.mode = attrs.permissions.map_or(file.mode, |p| p & 0o7777);
+            Ok(ok(id))
+        }
+        async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+            self.files.lock().unwrap().remove(&path).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile)
+        }
+        async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, StatusCode> {
+            let mut files = self.files.lock().unwrap();
+            if files.contains_key(&new) {
+                return Err(StatusCode::Failure);
+            }
+            let file = files.remove(&old).ok_or(StatusCode::NoSuchFile)?;
+            files.insert(new, file);
+            Ok(ok(id))
+        }
+    }
+
+    // A copy used to be a new file like any other: a script lost its "x", and
+    // a file only its owner could read became readable by everyone.
+    #[tokio::test]
+    async fn an_upload_takes_over_the_mode_and_the_owner_of_what_it_replaces() {
+        let root = scan_root("modes");
+        let local = root.join("f");
+        std::fs::write(&local, "new").unwrap();
+        let file = |mode, uid| Kept { mode, uid, data: b"old".to_vec(), to: None };
+        for as_root in [false, true] {
+            let files = Arc::new(StdMutex::new(BTreeMap::from([
+                ("/srv/deploy.sh".to_string(), file(0o755, 1000)),
+                ("/srv/.env".to_string(), file(0o600, 1000)),
+                ("/srv/page.php".to_string(), file(0o664, 33)),
+                ("/srv/real.conf".to_string(), file(0o640, 1000)),
+                ("/srv/link.conf".to_string(), Kept { mode: 0o777, uid: 1000, to: Some("/srv/real.conf".into()), ..Default::default() }),
+                ("/srv/unknown".to_string(), file(0, 1000)),
+            ])));
+            let made = Arc::new(StdMutex::new(Vec::new()));
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            russh_sftp::server::run(server, Disk { files: Arc::clone(&files), root: as_root, made: Arc::clone(&made) }).await;
+            let sftp = SftpSession::new(client).await.unwrap();
+            for name in ["deploy.sh", ".env", "page.php", "link.conf", "unknown"] {
+                sftp_upload_file(&sftp, &local, &format!("/srv/{name}"), false).await.unwrap();
+            }
+            sftp_upload_file(&sftp, &local, "/srv/new.txt", true).await.unwrap();
+
+            let files = files.lock().unwrap();
+            let now = |name: &str| files.get(&format!("/srv/{name}")).map(|f| (f.mode, f.uid, f.data.as_slice())).unwrap();
+            let me = if as_root { 0 } else { 1000 };
+            assert_eq!(now("deploy.sh"), (0o755, 1000, &b"new"[..]), "root: {as_root}");
+            assert_eq!(now(".env"), (0o600, 1000, &b"new"[..]));
+            // Only root may give a file away; the mode is kept all the same.
+            assert_eq!(now("page.php"), (0o664, if as_root { 33 } else { 1000 }, &b"new"[..]));
+            // fork: a link isn't followed (settle.rs, is_plain_file): someone
+            // who can write in the folder could put a link to a file the
+            // upload must not touch, and a mirror may run as root. The link
+            // is replaced by the file, as a new one; what it led to is left.
+            assert_eq!(files["/srv/link.conf"].to, None);
+            // No more open than the file it led to.
+            assert_eq!((now("link.conf").0, now("link.conf").2), (0o640, &b"new"[..]));
+            assert_eq!(now("real.conf"), (0o640, 1000, &b"old"[..]));
+            // No mode told (FTP): the server's own for a new file, not none at all.
+            assert_eq!(now("unknown").0, 0o644);
+            assert_eq!(now("new.txt"), (0o644, me, &b"new"[..]));
+            assert!(!files.keys().any(|name| name.ends_with(MIRROR_TEMP)), "{:?}", files.keys());
+            // Never open to more people while it's written.
+            assert!(made.lock().unwrap().contains(&("/srv/.env.submarine-tmp".to_string(), Some(0o600))));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     // One round trip per file, in a row, before anything moved. A folder's
     // listing has them all; a link is the one thing it can't speak for.
     #[tokio::test]
@@ -3848,7 +4234,17 @@ mod tests {
         ] {
             assert!(filter.skips(rel, is_dir), "{rel}");
         }
-        for (rel, is_dir) in [(".gitignore", false), (".github", true), ("my_node_modules.txt", false), ("notes.txt", false)] {
+        for (rel, is_dir) in [
+            (".gitignore", false),
+            (".github", true),
+            ("my_node_modules.txt", false),
+            ("notes.txt", false),
+            // Bare repositories: a backup of a folder of them copied nothing.
+            ("project.git", true),
+            ("project.git/HEAD", false),
+            ("repos/project.git/objects/ab/cdef", false),
+            ("my_node_modules/a.js", false),
+        ] {
             assert!(!filter.skips(rel, is_dir), "{rel}");
         }
         // No "Only these": every file.

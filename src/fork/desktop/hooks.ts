@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { TreeItems } from "../../components/SessionTree";
 import { useBroadcast } from "../../ui/broadcast";
+import { forgetMirrorRuns } from "../../util/mirrorRuns";
 import { broadcastLive, shownTabs } from "./broadcastWall";
 import { shareableServers, shareWhenConnected, stopWaiting, useShareWhenConnected } from "./shareSet";
 import { useConfirm } from "../../ui/confirm";
@@ -259,6 +260,7 @@ export const useCloseSessions = <S extends { id: string }, T extends { confirmCl
       o.broadcast.removeSession(id);
       o.unpinSessionFromWall(id);
       o.forgetScriptRun(id);
+      forgetMirrorRuns(id); // its mirrors' runs (their #498)
     }
     o.setActiveView(prev => (closing.has(prev) ? START_VIEW : prev));
     return true;

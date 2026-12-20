@@ -314,7 +314,9 @@ pub(crate) fn sweep_temp_roots(include_own: bool) {
         drop(APP_TEMP_LOCK.lock().unwrap_or_else(|e| e.into_inner()).take());
         remove_own_temp(app_temp_root());
     }
-    sweep_old_temp_roots(&std::env::temp_dir(), std::time::Duration::from_secs(24 * 60 * 60));
+    // Where this run made its own: the shared temp folder, which a Flatpak
+    // editor sees too (the original project's #499).
+    sweep_old_temp_roots(&crate::shared_temp_dir(), std::time::Duration::from_secs(24 * 60 * 60));
 }
 
 /// Removes this run's temp root, keeping Live Edit copies with edits that
