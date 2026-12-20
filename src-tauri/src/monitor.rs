@@ -7,14 +7,17 @@
 //! event with the resolved metrics. The frontend keeps a short ring buffer
 //! per metric (~5 min) for sparklines.
 //!
-//! Scope deliberately kept small for V1:
-//!   * No proxy support (direct TCP only)
-//!   * No fingerprint prompt — host must already be in `known_hosts`
-//!   * Six built-in metrics, no custom command support
-//!   * One round-trip per poll (cheap on the server, low overhead)
+//! It works in the background, so it never asks for anything:
+//!   * The host key has to be one a terminal takes without its prompt:
+//!     accepted on this device, or vouched for by the user's known_hosts
+//!     (`ssh_manager::check_host_key`).
+//!   * The login is the one saved with the server, or an ssh-agent's keys.
+//!   * One round-trip per poll (cheap on the server, low overhead), for the
+//!     built-in readings and the node's own commands together.
 //!
-//! Anything more ambitious (proxies, custom metrics, fingerprint UX) is a
-//! V2 concern and would be additive rather than restructuring this module.
+//! A poller goes by what the vault says now, not by what it said when the
+//! poller started (`Plan`): an edit of the server, of the login, key or jump
+//! host it uses, or one that comes with a sync reaches it by itself.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,8 +131,6 @@ pub fn set_use_agent(on: bool) {
 /// the monitor is removed; the poller task exits cleanly on receive.
 pub struct MonitorEntry {
     pub node_id: i32,
-    pub enabled_metrics: Arc<Mutex<Vec<String>>>,
-    pub custom_metrics: Arc<Mutex<Vec<CustomMetric>>>,
     pub paused: Arc<Mutex<bool>>,
     /// Told when `paused` goes off, for a poller that sleeps on it (`wait_while_paused`).
     pub resumed: Notify,
@@ -143,9 +144,10 @@ pub struct MonitorEntry {
     pub stop_tx: Mutex<Option<oneshot::Sender<()>>>,
     /// Set when the ssh-agent was asked to sign this node's login and didn't
     /// (refused, or no answer in time), with the message to show. Until a
-    /// resume clears it (`set_paused`), the poller doesn't ask the agent
-    /// again: a smartcard's PIN or an agent that confirms each use would
-    /// otherwise prompt at every reconnect in the background.
+    /// resume (`set_paused`) or another login for the node clears it, the
+    /// poller doesn't ask the agent again: a smartcard's PIN or an agent that
+    /// confirms each use would otherwise prompt at every reconnect in the
+    /// background.
     pub agent_stopped: Mutex<Option<String>>,
 }
 
@@ -169,8 +171,6 @@ pub type MonitorMap = Arc<Mutex<HashMap<i32, Arc<MonitorEntry>>>>;
 #[derive(Debug, Clone, Serialize)]
 pub struct MonitorInfo {
     pub node_id: i32,
-    pub enabled_metrics: Vec<String>,
-    pub custom_metrics: Vec<CustomMetric>,
     pub paused: bool,
     pub connected: bool,
     pub last_error: Option<String>,
@@ -198,11 +198,22 @@ pub struct Sample {
 }
 
 // ---------------------------------------------------------------------------
-// Public spec passed in from the command layer. Decoupled from DB rows so
-// callers can build it from anywhere.
+// What a poller goes by, read from the vault (`crate::monitored_node`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
+/// A node's monitoring as the vault has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    /// The server's name: for messages, and for `~/.ssh/config` (its Host alias).
+    pub name: String,
+    pub auth: NodeAuth,
+    pub metrics: Vec<String>,
+    /// Without the ones held for this device's OK (approvals.rs).
+    pub customs: Vec<CustomMetric>,
+}
+
+/// Where a node is and how to log in to it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct NodeAuth {
     pub host: String,
     pub port: u16,
@@ -217,19 +228,6 @@ pub struct NodeAuth {
     pub proxy_type: String,
     pub proxy_host: Option<String>,
     pub proxy_port: Option<u16>,
-    /// The jump host to go through (the server's ProxyJump), as the
-    /// interactive session does: one hop, reached directly, and the
-    /// server's own proxy setting then doesn't apply.
-    #[serde(default)]
-    pub jump: Option<Box<NodeAuth>>,
-    /// The server's name. A jump host's is matched against `~/.ssh/config`
-    /// Host patterns, as the terminal matches it.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// What the user's known_hosts says about this host (config_target):
-    /// a key marked `@revoked` there is refused (trust_policy.rs, #43).
-    #[serde(skip)]
-    pub known_hosts: KnownHosts,
     /// The node is set to log in with an ssh-agent's keys: the agent is used
     /// whatever the device's "Use keys from an ssh-agent" setting says.
     #[serde(default)]
@@ -238,6 +236,15 @@ pub struct NodeAuth {
     /// looked for at every check: one that isn't there fails the check.
     #[serde(default)]
     pub card: Option<crate::netcard::Choice>,
+    /// The saved jump host the node is reached through, the way its terminal
+    /// is (`ssh -J`): logged in to with its own saved login, then a channel
+    /// through it to the node. One level, as in the terminal.
+    #[serde(default)]
+    pub jump: Option<Box<NodeAuth>>,
+    /// The server's name, for `~/.ssh/config` (its Host alias) and for
+    /// messages. Set for a jump host.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 // The fork's own, in monitor/fork.rs (#215).
@@ -247,7 +254,7 @@ pub(crate) use fork::*;
 /// A user-defined metric. The probe loop wraps each command in BEGIN/END
 /// markers so we can carve its output back out of the composite script's
 /// single stdout stream — keeping us at one round-trip per poll cycle.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct CustomMetric {
     /// Stable identifier used as the event key. Frontend generates it.
     pub id: String,
@@ -268,6 +275,74 @@ pub struct CustomMetric {
     pub unit: Option<String>,
 }
 
+type Db = Arc<std::sync::Mutex<Option<rusqlite::Connection>>>;
+
+/// What a poller has to do, as the vault has it now.
+///
+/// A poller used to keep the route and login it was started with, and each
+/// command that changed either had to remember to restart it. The server's
+/// form did so after the first of its writes, before the jump host, the network
+/// card and the protocol were saved, so the monitor went on the old way; an
+/// edited login or key, and a change from another device, never reached it.
+// One per poller: its size costs nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Poll(Node),
+    /// Its server can't be monitored as it's saved now, and why.
+    Blocked(String),
+    /// Not monitored any more: turned off, or the server deleted, here or on
+    /// another device.
+    Gone,
+}
+
+impl Plan {
+    /// Where the node is and how to log in. Anything else that changes (its
+    /// name, what to read there) leaves a connection as it is.
+    fn route(&self) -> Option<&NodeAuth> {
+        match self {
+            Plan::Poll(node) => Some(&node.auth),
+            Plan::Blocked(_) | Plan::Gone => None,
+        }
+    }
+}
+
+/// The node's plan, or `None` while the vault is busy or closed. Never waits
+/// for it: a save holds it for as long as the disk takes.
+fn read_plan(db: &Db, node_id: i32) -> Option<Plan> {
+    let guard = db.try_lock().ok()?;
+    let conn = guard.as_ref()?;
+    Some(match crate::monitored_node(conn, node_id) {
+        Ok(Some(node)) => Plan::Poll(node),
+        Ok(None) => Plan::Gone,
+        Err(why) => Plan::Blocked(why),
+    })
+}
+
+/// Told after each save of the vault, which is how every edit and every sync ends.
+static VAULT_SAVED: Notify = Notify::const_new();
+
+/// The vault was saved, and is free again: a poller that waits looks whether
+/// that was about its node.
+pub(crate) fn vault_saved() {
+    VAULT_SAVED.notify_waiters();
+}
+
+/// Waits until the vault has a plan for the node that `wanted` takes. Only a
+/// save wakes it, so a node that waits costs nothing.
+async fn wait_for_plan(db: &Db, node_id: i32, wanted: impl Fn(&Plan) -> bool) {
+    loop {
+        // Armed before the look, so a save that comes meanwhile is heard.
+        let saved = VAULT_SAVED.notified();
+        match read_plan(db, node_id) {
+            Some(plan) if wanted(&plan) => return,
+            Some(_) => saved.await,
+            // Busy with another save, or closing (then the stop is on its way).
+            None => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
@@ -275,17 +350,14 @@ pub struct CustomMetric {
 /// Start (or resume) monitoring a node. Spawns the poller task and stashes
 /// the entry in the map. Returns immediately — the connect happens inside
 /// the spawned task so a slow / unreachable host doesn't block the caller.
+/// `node` is what to start with; from then on the poller reads the vault.
 pub async fn start_monitor(
     app: AppHandle,
     map: MonitorMap,
-    db: Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
+    db: Db,
     settings: SharedSettings,
     node_id: i32,
-    node_name: String,
-    auth: NodeAuth,
-    enabled_metrics: Vec<String>,
-    custom_metrics: Vec<CustomMetric>,
-    paused: bool,
+    node: Node,
 ) {
     // If a poller already exists for this node, stop it first so we never
     // double-poll.
@@ -299,9 +371,7 @@ pub async fn start_monitor(
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let entry = Arc::new(MonitorEntry {
         node_id,
-        enabled_metrics: Arc::new(Mutex::new(enabled_metrics)),
-        custom_metrics: Arc::new(Mutex::new(custom_metrics)),
-        paused: Arc::new(Mutex::new(paused)),
+        paused: Arc::new(Mutex::new(false)),
         resumed: Notify::new(),
         state: Arc::new(Mutex::new(MonitorState::default())),
         stop_tx: Mutex::new(Some(stop_tx)),
@@ -310,11 +380,7 @@ pub async fn start_monitor(
 
     map.lock().await.insert(node_id, Arc::clone(&entry));
 
-    let app_for_task = app.clone();
-    let entry_for_task = Arc::clone(&entry);
-    tauri::async_runtime::spawn(async move {
-        run_poller(app_for_task, entry_for_task, db, settings, node_name, auth, stop_rx).await;
-    });
+    tauri::async_runtime::spawn(run_poller(app, map, entry, db, settings, node, stop_rx));
 }
 
 pub async fn stop_monitor(map: MonitorMap, node_id: i32) {
@@ -373,36 +439,6 @@ pub async fn set_paused(map: MonitorMap, node_id: i32, paused: bool) -> Result<(
     Ok(())
 }
 
-pub async fn set_enabled_metrics(
-    map: MonitorMap,
-    node_id: i32,
-    metrics: Vec<String>,
-) -> Result<(), String> {
-    let entry = map
-        .lock()
-        .await
-        .get(&node_id)
-        .cloned()
-        .ok_or_else(|| format!("Node {} is not being monitored", node_id))?;
-    *entry.enabled_metrics.lock().await = metrics;
-    Ok(())
-}
-
-pub async fn set_custom_metrics(
-    map: MonitorMap,
-    node_id: i32,
-    metrics: Vec<CustomMetric>,
-) -> Result<(), String> {
-    let entry = map
-        .lock()
-        .await
-        .get(&node_id)
-        .cloned()
-        .ok_or_else(|| format!("Node {} is not being monitored", node_id))?;
-    *entry.custom_metrics.lock().await = metrics;
-    Ok(())
-}
-
 pub async fn list(map: MonitorMap) -> Vec<MonitorInfo> {
     let map = map.lock().await;
     let mut out = Vec::with_capacity(map.len());
@@ -420,14 +456,10 @@ pub async fn pause_all(map: MonitorMap) {
 }
 
 async fn entry_status(entry: &MonitorEntry) -> MonitorInfo {
-    let metrics = entry.enabled_metrics.lock().await.clone();
-    let customs = entry.custom_metrics.lock().await.clone();
     let paused = *entry.paused.lock().await;
     let s = entry.state.lock().await;
     MonitorInfo {
         node_id: entry.node_id,
-        enabled_metrics: metrics,
-        custom_metrics: customs,
         paused,
         connected: s.connected,
         last_error: s.last_error.clone(),
@@ -452,23 +484,26 @@ async fn wait_while_paused(entry: &MonitorEntry, stop_rx: &mut oneshot::Receiver
     }
 }
 
+/// The first and the longest wait between two connects to a node that fails.
+const BACKOFF_MIN: Duration = Duration::from_secs(2);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
 async fn run_poller(
     app: AppHandle,
+    map: MonitorMap,
     entry: Arc<MonitorEntry>,
-    db: Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
+    db: Db,
     settings: SharedSettings,
-    node_name: String,
-    mut auth: NodeAuth,
+    node: Node,
     mut stop_rx: oneshot::Receiver<()>,
 ) {
     let node_id = entry.node_id;
-    // Its jump host was deleted while it ran: what it was started with is
-    // read again once the user has chosen.
-    let mut auth_stale = false;
+    let mut plan = Plan::Poll(node);
     let mut last: Option<RawSnapshot> = None;
-    let mut handle: Option<MonitorSession> = None;
-    let mut backoff = Duration::from_secs(2);
-    let backoff_max = Duration::from_secs(60);
+    let mut handle: Option<russh::client::Handle<MonitorHandler>> = None;
+    // The jump host's connection the node's goes through, kept as long.
+    let mut via: Option<russh::client::Handle<MonitorHandler>> = None;
+    let mut backoff = BACKOFF_MIN;
 
     // Helper: record a failure, fire outage event if we just crossed the
     // threshold. Caller still has the responsibility to surface the actual
@@ -561,6 +596,7 @@ async fn run_poller(
         if *entry.paused.lock().await {
             mark_disconnected(&app, &entry, None).await;
             handle = None;
+            via = None;
             // Pause should NOT count as outage: clear streak so a resume
             // doesn't instantly fire a recovered event.
             {
@@ -574,7 +610,43 @@ async fn run_poller(
             continue;
         }
 
-        // 2) Pull current settings (hot-applied each cycle).
+        // 2) The node as the vault has it now (`Plan`).
+        if let Some(now) = read_plan(&db, node_id) {
+            if now.route() != plan.route() {
+                // Another way there or another login: the connection made with
+                // the old one goes, and the ssh-agent may be asked again.
+                handle = None;
+                via = None;
+                backoff = BACKOFF_MIN;
+                *entry.agent_stopped.lock().await = None;
+            }
+            plan = now;
+        }
+        // A profile tells its pollers to stop before it closes, so before
+        // another can open: what was just read may be another profile's.
+        if stop_rx.try_recv().is_ok() {
+            break;
+        }
+        let node = match &plan {
+            Plan::Poll(node) => node,
+            Plan::Blocked(why) => {
+                // Not a failure: no outage count, no alert.
+                mark_disconnected(&app, &entry, Some(format!("Not checked: {why}."))).await;
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = wait_for_plan(&db, node_id, |now| *now != plan) => continue,
+                }
+            }
+            Plan::Gone => {
+                let mut running = map.lock().await;
+                if running.get(&node_id).is_some_and(|e| Arc::ptr_eq(e, &entry)) {
+                    running.remove(&node_id);
+                }
+                break;
+            }
+        };
+
+        // 3) Pull current settings (hot-applied each cycle).
         let cfg = settings.lock().await.clone();
         let threshold = cfg.outage_threshold;
         let notify = cfg.notify_on_outage;
@@ -583,46 +655,12 @@ async fn run_poller(
         let poll_timeout = Duration::from_secs(cfg.poll_timeout_secs);
         let interval = Duration::from_secs(cfg.interval_secs);
 
-        // 3) Ensure we have a live SSH handle. Race the connect against the
+        // 4) Ensure we have a live SSH handle. Race the connect against the
         // stop signal so a Stop (profile switch, app close, toggle-off) during
         // a slow or hung handshake tears the poller down at once, instead of
         // waiting out the connect/handshake budget (up to connect_timeout * 2).
-        if handle.as_ref().map(|h| h.is_closed()).unwrap_or(true) {
-            // Its jump host was deleted: not checked, rather than directly or
-            // through the one it was started with (jump_gone.rs). Looked at
-            // again each interval; once the user chooses, it starts over
-            // with the server as it's saved now.
-            let refused = db.lock().ok().and_then(|g| g.as_ref().and_then(|c| crate::jump_gone::reason(c, i64::from(node_id))));
-            if let Some(why) = refused {
-                auth_stale = true;
-                mark_disconnected(&app, &entry, Some(why)).await;
-                tokio::select! {
-                    _ = &mut stop_rx => break,
-                    _ = tokio::time::sleep(interval) => {}
-                }
-                continue;
-            }
-            if auth_stale {
-                let fresh = db.lock().map_err(|_| "lock".to_string()).and_then(|g| match g.as_ref() {
-                    Some(c) => crate::resolve_node_auth_for_monitor(c, node_id),
-                    None => Err("db not ready".into()),
-                });
-                match fresh {
-                    Ok(a) => {
-                        auth = a;
-                        auth_stale = false;
-                    }
-                    Err(why) => {
-                        mark_disconnected(&app, &entry, Some(why)).await;
-                        tokio::select! {
-                            _ = &mut stop_rx => break,
-                            _ = tokio::time::sleep(interval) => {}
-                        }
-                        continue;
-                    }
-                }
-            }
-            let (target, agent_config) = match config_target(&db, &auth, &node_name).await {
+        if handle.as_ref().map(|h| h.is_closed()).unwrap_or(true) || via.as_ref().is_some_and(|v| v.is_closed()) {
+            let (target, jump) = match targets(node).await {
                 Ok(t) => t,
                 Err(why) => {
                     // Not a failure: no outage count, no alert. Looked at
@@ -630,6 +668,7 @@ async fn run_poller(
                     mark_disconnected(&app, &entry, Some(why)).await;
                     tokio::select! {
                         _ = &mut stop_rx => break,
+                        _ = wait_for_plan(&db, node_id, |now| now.route() != plan.route()) => {}
                         _ = tokio::time::sleep(interval) => {}
                     }
                     continue;
@@ -637,46 +676,41 @@ async fn run_poller(
             };
             // Read at each connect, so a change in Settings counts from the next one.
             let use_agent = USE_AGENT.load(Ordering::Relaxed);
-            // The node and its jump host (monitor/fork.rs).
-            let via_agent = route_uses_agent(&target, use_agent);
+            let via_agent = login_uses_agent(&target.auth, use_agent) || jump.as_ref().is_some_and(|j| login_uses_agent(&j.auth, use_agent));
+            // Two logins through a jump host: twice the time.
+            let limit = connect_limit(connect_timeout, via_agent) * if jump.is_some() { 2 } else { 1 };
             if via_agent {
                 let stopped = entry.agent_stopped.lock().await.clone();
                 if let Some(why) = stopped {
                     // The agent didn't sign last time: it isn't asked again
-                    // until a resume (or a stop). Counted as a failure then,
-                    // not again now.
+                    // until a resume, another login for the node, or a stop.
+                    // Counted as a failure then, not again now.
                     mark_disconnected(&app, &entry, Some(why)).await;
-                    if !wait_while_paused(&entry, &mut stop_rx).await {
+                    let go_on = tokio::select! {
+                        resumed = wait_while_paused(&entry, &mut stop_rx) => resumed,
+                        _ = wait_for_plan(&db, node_id, |now| now.route() != plan.route()) => true,
+                    };
+                    if !go_on {
                         break;
                     }
                     continue;
                 }
             }
-            // Through a jump host, a turn in its login queue first, as the
-            // terminals behind it take one, so resuming a hundred monitors
-            // doesn't log in to it a hundred times at once. The wait isn't
-            // part of the connect's budget: a busy queue isn't an outage.
-            // Its queue is its address (hop_policy::queue_key), as the
-            // terminals' and any ProxyJump chain's through it are.
-            let jump_queue = target.jump.as_ref().map(|j| crate::hop_policy::queue_key(&j.host, j.port));
-            let jump_turn = match jump_queue.as_deref() {
-                Some(key) => tokio::select! {
-                    _ = &mut stop_rx => break,
-                    turn = crate::multiexec::login_turn_until_dropped(&app, key) => turn,
-                },
-                None => None,
-            };
+            let _turn = tokio::select! { _ = &mut stop_rx => break, turn = jump_turn(&app, jump.as_ref()) => turn }; // fork: one login at a time per jump host
             let connected = tokio::select! {
                 _ = &mut stop_rx => break,
+                // Saved anew while it connects: start over, the new way.
+                _ = wait_for_plan(&db, node_id, |now| now.route() != plan.route()) => continue,
                 r = within(
-                    route_connect_limit(&target, connect_timeout, use_agent),
-                    connect_for_monitor(&db, &target, &agent_config, connect_timeout, use_agent, jump_turn),
+                    limit,
+                    connect_for_monitor(&db, &target, jump.as_ref(), connect_timeout, use_agent),
                 ) => r,
             };
             match connected {
-                Ok(h) => {
+                Ok((h, through)) => {
                     handle = Some(h);
-                    backoff = Duration::from_secs(2);
+                    via = through;
+                    backoff = BACKOFF_MIN;
                     // Not a recovery yet: only a sample is (below). A server
                     // that takes the login but fails each probe would else
                     // count 0, 1, 0, 1 and never reach the outage threshold.
@@ -689,33 +723,32 @@ async fn run_poller(
                     if agent_unsigned {
                         *entry.agent_stopped.lock().await = Some(message.clone());
                     }
-                    record_failure(&app, &entry, &node_name, threshold, &message, notify, beep).await;
+                    record_failure(&app, &entry, &node.name, threshold, &message, notify, beep).await;
                     mark_disconnected(&app, &entry, Some(message)).await;
                     tokio::select! {
                         _ = &mut stop_rx => break,
+                        // Saved anew: tried at once, not after up to a minute.
+                        _ = wait_for_plan(&db, node_id, |now| now.route() != plan.route()) => {}
                         _ = tokio::time::sleep(backoff) => {}
                     }
-                    backoff = (backoff * 2).min(backoff_max);
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
                     continue;
                 }
             }
         }
 
-        // 4) Poll once. Snapshot enabled + custom lists here so mid-cycle
-        // hot-updates from the UI take effect on the NEXT cycle.
-        let customs_snap: Vec<CustomMetric> = entry.custom_metrics.lock().await.clone();
+        // 5) Poll once.
         let h = handle.as_ref().unwrap();
         // Same as the connect: a Stop during a slow poll ends the poller now,
         // rather than after the per-poll exec timeout.
         let polled = tokio::select! {
             _ = &mut stop_rx => break,
             // Opening the channel and starting the probe had no limit; reading its answer has `poll_timeout`.
-            r = within(poll_timeout * 3, poll_once(&h.session, &customs_snap, poll_timeout)) => r,
+            r = within(poll_timeout * 3, poll_once(h, &node.customs, poll_timeout)) => r,
         };
         match polled {
             Ok(raw) => {
-                let enabled_snap = entry.enabled_metrics.lock().await.clone();
-                let sample = compute_sample(node_id, &raw, &last, &enabled_snap, &customs_snap);
+                let sample = compute_sample(node_id, &raw, &last, &node.metrics, &node.customs);
                 last = Some(raw);
                 {
                     let mut s = entry.state.lock().await;
@@ -727,26 +760,29 @@ async fn run_poller(
                     let s = entry.state.lock().await;
                     s.consecutive_failures >= threshold
                 };
-                record_recovery(&app, &entry, &node_name, notify, was_outage_threshold).await;
+                record_recovery(&app, &entry, &node.name, notify, was_outage_threshold).await;
                 let _ = app.emit(&format!("monitor-sample-{}", node_id), sample);
             }
             Err(e) => {
                 eprintln!("[monitor] poll failed for node {}: {}", node_id, e);
                 handle = None;
-                record_failure(&app, &entry, &node_name, threshold, &e, notify, beep).await;
+                via = None;
+                record_failure(&app, &entry, &node.name, threshold, &e, notify, beep).await;
                 mark_disconnected(&app, &entry, Some(e)).await;
             }
         }
 
-        // 5) Wait until the deadline computed at the START of this
+        // 6) Wait until the deadline computed at the START of this
         // iteration. A poll that overran `interval` sleeps zero and
         // the next tick fires immediately — drift bounded to one
-        // interval regardless of how slow a single probe gets.
+        // interval regardless of how slow a single probe gets. A change to
+        // the node that is saved meanwhile counts at once.
         let now = std::time::Instant::now();
         let next_tick = tick_started_at + interval;
         let wait = if next_tick > now { next_tick - now } else { Duration::ZERO };
         tokio::select! {
             _ = &mut stop_rx => break,
+            _ = wait_for_plan(&db, node_id, |now| *now != plan) => {}
             _ = tokio::time::sleep(wait) => {}
         }
     }
@@ -786,17 +822,21 @@ async fn mark_disconnected(app: &AppHandle, entry: &MonitorEntry, err: Option<St
 }
 
 // ---------------------------------------------------------------------------
-// SSH connect (minimal, no proxy)
+// SSH connect
 // ---------------------------------------------------------------------------
 
-/// Tiny handler that only authorises hosts whose fingerprint is already in
-/// `known_hosts`. There's no UI plumbing here — for V1 the user must have
-/// connected interactively at least once so the fingerprint is approved.
+/// Trusts the host keys a terminal on this device trusts without asking
+/// (`ssh_manager::check_host_key`), and turns every other one down: there's
+/// nobody to ask. `refusal` then says why, for the node's status line, where
+/// russh only has "Unknown server key".
 pub struct MonitorHandler {
-    db: Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
+    db: Db,
     host: String,
     port: u16,
-    known_hosts: KnownHosts,
+    /// What the user's known_hosts files say about the host, when "Use
+    /// settings from ~/.ssh/config" is on.
+    trust: Option<crate::known_hosts::HostTrust>,
+    refusal: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl client::Handler for MonitorHandler {
@@ -806,67 +846,35 @@ impl client::Handler for MonitorHandler {
         &mut self,
         offered: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // A host certificate passes only when it checks out against a CA
-        // known_hosts trusts for the host AND the key inside it is on file in
-        // the app (you approved it in a terminal): the monitor never asks.
-        let server_public_key = match offered {
-            PublicKeyOrCertificate::Certificate(cert) => {
-                let inner = russh::keys::PublicKey::from(cert.public_key().clone());
-                let fp = crate::ssh_manager::host_key_fingerprint(&inner);
-                let on_file = match self.db.lock() {
-                    Ok(guard) => guard.as_ref().and_then(|c| crate::ssh_manager::judge_host_key(c, &self.host, self.port, &fp).ok()),
-                    Err(_) => None,
-                };
-                let known = matches!(on_file, Some(crate::ssh_manager::HostKeyVerdict::Known));
-                let decision = on_file.map(|v| crate::trust_policy::decide_certificate(v, self.known_hosts.0.as_deref(), cert, crate::trust_policy::now()));
-                return Ok(match decision {
-                    Some(crate::trust_policy::HostKeyDecision::Trusted { .. }) if known => true,
-                    Some(crate::trust_policy::HostKeyDecision::Refused(why)) => {
-                        eprintln!("[monitor] {}:{}: host certificate refused: {why}", self.host, self.port);
-                        false
-                    }
-                    _ => {
-                        eprintln!(
-                            "[monitor] {}:{}: the key in its host certificate isn't one the app trusts for it, refusing",
-                            self.host, self.port
-                        );
-                        false
-                    }
-                });
-            }
-            PublicKeyOrCertificate::PublicKey { key, .. } => key,
-        };
-        // Must be byte-identical to what the interactive path stored in
-        // known_hosts — this handler only trusts fingerprints already on file,
-        // matched by fingerprint alone (the key identity), so the RSA key_type
-        // spelling change between russh versions is moot here.
-        let fp = crate::ssh_manager::host_key_fingerprint(server_public_key);
-        let on_file = match self.db.lock() {
-            Ok(guard) => match guard.as_ref() {
-                Some(conn) => crate::ssh_manager::judge_host_key(conn, &self.host, self.port, &fp).ok(),
-                None => None,
-            },
-            Err(_) => None,
-        };
-        let Some(on_file) = on_file else {
-            eprintln!("[monitor] {}:{}: the trusted host keys couldn't be read, refusing", self.host, self.port);
-            return Ok(false);
-        };
-        // Only a key the app trusts, and that known_hosts doesn't mark
-        // @revoked: the same rules as a terminal's (trust_policy.rs), with no
-        // question to ask and nothing to save.
-        match crate::trust_policy::decide_plain_key(on_file, self.known_hosts.0.as_deref(), server_public_key) {
-            crate::trust_policy::HostKeyDecision::Trusted { save: false, .. } => Ok(true),
-            crate::trust_policy::HostKeyDecision::Refused(why) => {
-                eprintln!("[monitor] {}:{}: host key refused: {why}", self.host, self.port);
-                Ok(false)
-            }
-            _ => Ok(false),
+        let check = crate::ssh_manager::check_host_key(&self.db, self.trust.as_ref(), &self.host, self.port, offered);
+        let Some(why) = host_key_refusal(check) else { return Ok(true) };
+        if let Ok(mut refusal) = self.refusal.lock() {
+            *refusal = Some(why);
         }
+        Ok(false)
     }
 
     // Every channel the server tries to open is refused (monitor/fork.rs).
     refuse_server_channels!();
+}
+
+const HOST_KEY_NEW: &str = "The server's host key isn't trusted on this device yet, and monitoring can't ask about it. Open a terminal to the server once and accept its key.";
+const HOST_KEY_CHANGED: &str = "The server shows another host key than the one trusted for it, so monitoring didn't log in. Open a terminal to the server to compare the two.";
+
+/// Why monitoring doesn't log in to a server with this host key; none: it's trusted.
+fn host_key_refusal(check: crate::ssh_manager::HostKeyCheck) -> Option<String> {
+    use crate::ssh_manager::HostKeyCheck;
+    let (text, note) = match check {
+        HostKeyCheck::Trusted { .. } => return None,
+        HostKeyCheck::Refused(why) => return Some(format!("Host key refused: {why}.")),
+        HostKeyCheck::Ask { changed: true, note, .. } => (HOST_KEY_CHANGED, note),
+        HostKeyCheck::Ask { changed: false, note, .. } => (HOST_KEY_NEW, note),
+    };
+    // What known_hosts has to say: it lists another key, or only other kinds.
+    Some(match note {
+        Some(note) => format!("{text} {note}"),
+        None => text.to_string(),
+    })
 }
 
 /// Trait-object wrapper so we can hand russh's `connect_stream` either a
@@ -1017,6 +1025,7 @@ fn login_uses_agent(auth: &NodeAuth, use_agent: bool) -> bool {
 const NO_SAVED_LOGIN: &str = "No password or key is saved for this node, and monitoring can't ask for one. Save a password or key, or turn on \"Use keys from an ssh-agent\" in Settings and load the key into the agent.";
 const NO_SAVED_LOGIN_NO_AGENT: &str = "No password or key is saved for this node, and monitoring can't ask for one. Save a password or key to monitor it.";
 const NO_AGENT_WITH_KEY: &str = "No password or key is saved for this node, and no ssh-agent with a key was found. Save a password or key, or load the key into an ssh-agent.";
+const DROPPED_AT_LOGIN: &str = "The server ended the connection during the login";
 const IDENTITIES_ONLY: &str = "No password or key is saved for this node, and ~/.ssh/config sets IdentitiesOnly yes for it, so the keys in an ssh-agent aren't used. Save a password or key to monitor it.";
 const AGENT_LOOKUP_SLOW: &str = "No password or key is saved for this node, and looking for an ssh-agent took too long. Save a password or key, or check that the agent is running.";
 /// Added to the message when the agent didn't sign (`MonitorEntry::agent_stopped`).
@@ -1169,18 +1178,55 @@ fn monitor_client_config() -> client::Config {
     config
 }
 
+/// A server to log in to, as `~/.ssh/config` resolves it.
+#[derive(Debug, Clone)]
+struct Target {
+    auth: NodeAuth,
+    agent: AgentConfig,
+    /// `UserKnownHostsFile`, paths expanded; none: OpenSSH's own files.
+    known_hosts_files: Option<Vec<String>>,
+    /// `HostKeyAlgorithms`, as written.
+    host_key_algorithms: Option<String>,
+}
+
+/// The node, and its saved jump host if it goes through one, as
+/// `~/.ssh/config` resolves them. `Err`: the config takes one of them a way
+/// status checks don't go (`with_ssh_config`).
+async fn targets(node: &Node) -> Result<(Target, Option<Target>), String> {
+    let target = with_ssh_config(&node.auth, &node.name).await?;
+    let jump = match node.auth.jump.as_deref() {
+        Some(jump) => Some(with_ssh_config(jump, jump.called()).await.map_err(|why| at_jump(jump, &why))?),
+        None => None,
+    };
+    Ok((target, jump))
+}
+
+impl NodeAuth {
+    /// The server's name, or its address when it has none.
+    fn called(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.host)
+    }
+}
+
+/// `why`, as said about the jump host.
+fn at_jump(jump: &NodeAuth, why: &str) -> String {
+    format!("Jump host {}: {why}", jump.called())
+}
+
 /// The node as `~/.ssh/config` resolves it: an alias's HostName and Port, and
-/// its User when none is saved, plus what it says about the ssh-agent
-/// (IdentityAgent, IdentitiesOnly) for a node with no saved password or key.
+/// its User when none is saved, plus what it says about host keys
+/// (UserKnownHostsFile, HostKeyAlgorithms), which count here as in a terminal,
+/// and about the ssh-agent (IdentityAgent, IdentitiesOnly) for a node with no
+/// saved password or key.
 /// The monitor takes nothing else from the config (no ProxyCommand /
 /// ProxyJump or key files): in the background it never runs commands or asks
 /// for anything. A node the config sends through a ProxyCommand or ProxyJump
 /// (and that has no proxy of its own) isn't checked at all: `Err` says why.
-// The fork resolves with monitor/fork.rs's config_target (#43, #215).
-#[allow(dead_code)]
-async fn with_ssh_config(auth: &NodeAuth, node_name: &str) -> Result<(NodeAuth, AgentConfig), String> {
+async fn with_ssh_config(auth: &NodeAuth, node_name: &str) -> Result<Target, String> {
     let mut t = crate::ConfigTarget::resolve(&auth.host, auth.port, &auth.username, Some(node_name.to_string())).await;
+    // A saved jump host comes first, as in the terminal.
     let own_route = match auth.proxy_type.as_str() {
+        _ if auth.jump.is_some() => Some("jump host"),
         "socks5" => Some("SOCKS5 proxy"),
         "http" => Some("HTTP proxy"),
         _ => None,
@@ -1193,7 +1239,11 @@ async fn with_ssh_config(auth: &NodeAuth, node_name: &str) -> Result<(NodeAuth, 
                 identity_agent: t.identity_agent(),
                 identities_only: t.config.as_ref().is_some_and(|c| c.identities_only == Some(true)),
             };
-            Ok((NodeAuth { host: t.host, port: t.port, username: t.user, ..auth.clone() }, agent))
+            let user = t.user.clone();
+            let known_hosts_files = t.known_hosts_files(&user);
+            let host_key_algorithms = t.host_key_algorithms();
+            let auth = NodeAuth { host: t.host, port: t.port, username: t.user, ..auth.clone() };
+            Ok(Target { auth, agent, known_hosts_files, host_key_algorithms })
         }
     }
 }
@@ -1203,15 +1253,39 @@ const NOT_CHECKED_PROXY_COMMAND: &str =
 const NOT_CHECKED_PROXY_JUMP: &str =
     "Not checked: ~/.ssh/config reaches this server through a ProxyJump, which status checks don't use.";
 
-/// How to log in to one hop: a saved key or password, or the keys of the
-/// ssh-agent, looked for here, before the server is contacted. `use_agent` is
-/// the device's "Use keys from an ssh-agent" setting; `agent_config` what
-/// `~/.ssh/config` says about the agent for this hop.
-async fn hop_login(
-    auth: &NodeAuth,
-    agent_config: &AgentConfig,
+/// Connect and log in to `node`, through `jump` when it has a jump host, as
+/// its terminal does: the jump host is logged in to with its own saved login
+/// (its host key has to be trusted, as the node's has), then a channel through
+/// it reaches the node. The jump host's connection comes back too, to be kept
+/// as long as the node's. `use_agent` is the device's "Use keys from an
+/// ssh-agent" setting.
+async fn connect_for_monitor(
+    db: &Db,
+    node: &Target,
+    jump: Option<&Target>,
+    connect_timeout: Duration,
     use_agent: bool,
-) -> Result<HopLogin, ConnectError> {
+) -> Result<(russh::client::Handle<MonitorHandler>, Option<russh::client::Handle<MonitorHandler>>), ConnectError> {
+    let Some(jump) = jump else {
+        return log_in(db, node, connect_timeout, use_agent, None).await.map(|node| (node, None));
+    };
+    let at_jump = |e: ConnectError| ConnectError { message: at_jump(&jump.auth, &e.message), ..e };
+    let via = log_in(db, jump, connect_timeout, use_agent, None).await.map_err(at_jump)?;
+    let channel = crate::hop_channel(&via, &node.auth.host, node.auth.port).await.map_err(|e| at_jump(e.into()))?;
+    let node = log_in(db, node, connect_timeout, use_agent, Some(Box::new(channel) as Box<dyn AsyncStream>)).await?;
+    Ok((node, Some(via)))
+}
+
+/// Connect to one server and log in: over `via` (a channel through its jump
+/// host) when given, else the way `open_transport` reaches it.
+async fn log_in(
+    db: &Db,
+    target: &Target,
+    connect_timeout: Duration,
+    use_agent: bool,
+    via: Option<Box<dyn AsyncStream>>,
+) -> Result<russh::client::Handle<MonitorHandler>, ConnectError> {
+    let auth = &target.auth;
     if auth.username.trim().is_empty() {
         // A node saved without a username is asked "Login as" when a terminal
         // connects (issue #54); monitoring can't ask, and falling back to root
@@ -1223,51 +1297,35 @@ async fn hop_login(
     let login = classify_auth(auth, use_agent)?;
     // Looked for before the server is contacted: without an agent that holds
     // a key there's nothing to log in with.
-    let agent = match login {
-        Login::Agent => match tokio::time::timeout(AGENT_LOOKUP_LIMIT, agent_for_monitor(agent_config)).await {
+    let mut agent = match login {
+        Login::Agent => match tokio::time::timeout(AGENT_LOOKUP_LIMIT, agent_for_monitor(&target.agent)).await {
             Ok(found) => Some(found?),
             Err(_) => return Err(AGENT_LOOKUP_SLOW.into()),
         },
         _ => None,
     };
-    Ok(HopLogin { login, agent })
-}
 
-/// Handshake over `transport` (checking the host key against known_hosts)
-/// and log in as `hop_login` said. The fork's `connect_for_monitor`
-/// (monitor/fork.rs) calls both for the node and for its jump host.
-async fn login_for_monitor(
-    db: &Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
-    auth: &NodeAuth,
-    transport: Box<dyn AsyncStream>,
-    connect_timeout: Duration,
-    login: HopLogin,
-) -> Result<russh::client::Handle<MonitorHandler>, ConnectError> {
-    let HopLogin { login, mut agent } = login;
-
-    // Asks the host for the kinds of host key on file for it first, as the
-    // session does, so both negotiate the key that's trusted.
+    // Judges the host key, and asks the server for it, the way a session does,
+    // so both get shown the key that's trusted.
+    let trust = crate::known_hosts::for_host(target.known_hosts_files.clone(), &auth.host, auth.port).await;
     let mut config = monitor_client_config();
-    // Host certificates are asked for only where known_hosts has a CA for
-    // the host, as a terminal asks (client_config_for_target).
-    if auth.known_hosts.0.as_ref().is_some_and(|t| t.has_cas()) {
-        crate::apply_host_key_algorithms(&mut config.preferred, true, None, &mut Vec::new());
-    }
-    if let Ok(guard) = db.lock() {
-        if let Some(conn) = guard.as_ref() {
-            let families = crate::ssh_manager::known_host_families(conn, &auth.host, auth.port);
-            crate::prefer_known_host_keys(&mut config.preferred, &families);
-        }
-    }
+    let algorithms = target.host_key_algorithms.as_deref();
+    crate::ask_for_trusted_host_keys(&mut config.preferred, db, &auth.host, auth.port, trust.as_ref(), algorithms, &mut Vec::new());
     let config = Arc::new(config);
+    let refusal = Arc::new(std::sync::Mutex::new(None));
 
     let handler = MonitorHandler {
         db: Arc::clone(db),
         host: auth.host.clone(),
         port: auth.port,
-        known_hosts: auth.known_hosts.clone(),
+        trust,
+        refusal: Arc::clone(&refusal),
     };
 
+    let transport = match via {
+        Some(channel) => channel,
+        None => open_transport(auth, connect_timeout).await?,
+    };
     // Handshake budget mirrors the interactive path. We don't expose it
     // separately in settings; it's bounded by `connect_timeout` * 2 so very
     // chatty hosts (algorithm negotiation through a slow proxy) still get
@@ -1279,7 +1337,7 @@ async fn login_for_monitor(
     )
     .await
     .map_err(|_| format!("SSH handshake to {}:{} timed out", auth.host, auth.port))?
-    .map_err(|e| format!("SSH connect: {}", e))?;
+    .map_err(|e| refusal.lock().ok().and_then(|mut r| r.take()).unwrap_or_else(|| format!("SSH connect: {}", e)))?;
 
     // Auth order: the saved key first (more secure), the saved password only
     // when no key is saved (`classify_auth`). We DO NOT silently fall back
@@ -1288,6 +1346,12 @@ async fn login_for_monitor(
     // the keys an ssh-agent holds.
     let mut last_err: Option<String> = None;
     let mut accepted = false;
+    let asks_for_more = |what: &str| {
+        format!(
+            "{}@{} asks for more than the saved {what}, such as a code, which monitoring can't give",
+            auth.username, auth.host,
+        )
+    };
 
     // A security key's file holds only a handle, and signing with it would end
     // the session: only an ssh-agent can sign for it, and monitoring offers no
@@ -1306,11 +1370,13 @@ async fn login_for_monitor(
         Login::Key { pem, passphrase } => match crate::decode_private_key_blocking(pem, passphrase.as_deref()).await {
             Ok(kp) if crate::agent_auth::is_security_key(&kp.algorithm()) => last_err = Some(security_key()),
             Ok(kp) => {
-                match crate::ssh_manager::authenticate_with_key(&mut session, &auth.username, kp)
-                    .await
-                {
-                    Ok(true) => accepted = true,
-                    Ok(false) => last_err = Some(format!(
+                use russh::client::AuthResult;
+                match crate::ssh_manager::authenticate_with_key_result(&mut session, &auth.username, kp).await {
+                    Ok(AuthResult::Success) => accepted = true,
+                    Ok(AuthResult::Failure { partial_success: true, .. }) => last_err = Some(asks_for_more("key")),
+                    // russh reports a dropped connection this way too.
+                    Ok(AuthResult::Failure { .. }) if session.is_closed() => last_err = Some(DROPPED_AT_LOGIN.into()),
+                    Ok(AuthResult::Failure { .. }) => last_err = Some(format!(
                         "publickey auth rejected by {}@{}",
                         auth.username, auth.host,
                     )),
@@ -1341,12 +1407,15 @@ async fn login_for_monitor(
         // Only when no key is saved. A saved key that was rejected is
         // reported instead — see the comment above.
         Login::Password(p) => {
-            match crate::ssh_manager::authenticate_with_password(&mut session, &auth.username, p).await {
-                Ok(true) => accepted = true,
-                Ok(false) => last_err = Some(format!(
+            use crate::ssh_manager::PasswordLogin;
+            match crate::ssh_manager::authenticate_with_saved_password(&mut session, &auth.username, p).await {
+                Ok(PasswordLogin::In) => accepted = true,
+                Ok(PasswordLogin::WantsMore) => last_err = Some(asks_for_more("password")),
+                Ok(PasswordLogin::Rejected) => last_err = Some(format!(
                     "password auth rejected by {}@{}",
                     auth.username, auth.host,
                 )),
+                Err(russh::Error::Disconnect) => last_err = Some(DROPPED_AT_LOGIN.into()),
                 Err(e) => last_err = Some(format!("password: {}", e)),
             }
         }
@@ -2089,6 +2158,232 @@ mod probe_tests {
     }
 }
 
+/// Which host keys monitoring takes: the ones a terminal takes without its
+/// prompt (#492). Against a real (in-process) server with an Ed25519 and an
+/// ECDSA key, which shows the first kind it's asked for.
+#[cfg(test)]
+mod host_key_tests {
+    use super::{log_in, AgentConfig, Db, NodeAuth, Target, HOST_KEY_CHANGED, HOST_KEY_NEW};
+    use crate::ssh_manager::host_key_fingerprint;
+    use crate::ssh_test_server::{self, TestServer};
+    use russh::keys::{Algorithm, EcdsaCurve, PrivateKey, PublicKeyBase64};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn random(algorithm: Algorithm) -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), algorithm).unwrap()
+    }
+
+    fn line(marker: &str, key: &PrivateKey) -> String {
+        format!("{marker}node {} {}\n", key.public_key().algorithm(), key.public_key().public_key_base64())
+    }
+
+    /// The host keys accepted in the app: `fingerprint`, or none.
+    fn accepted(fingerprint: Option<&str>) -> Db {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE known_hosts(host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT)").unwrap();
+        if let Some(fp) = fingerprint {
+            conn.execute("INSERT INTO known_hosts VALUES ('node', 22, ?1, 'ssh-ed25519')", [fp]).unwrap();
+        }
+        Arc::new(Mutex::new(Some(conn)))
+    }
+
+    /// Logs in to the node with `known_hosts` as the user's file: `Err` is the
+    /// node's status line.
+    async fn check(db: &Db, known_hosts: &str, ecdsa: &PrivateKey) -> Result<(), String> {
+        let file = std::env::temp_dir().join(format!("submarine-monitor-{}-{:p}", std::process::id(), Arc::as_ptr(db)));
+        std::fs::write(&file, known_hosts).unwrap();
+        let (ours, theirs) = tokio::io::duplex(256 * 1024);
+        let ecdsa = ecdsa.clone();
+        ssh_test_server::serve(TestServer::default(), move |c| c.keys.push(ecdsa), theirs);
+        let target = Target {
+            auth: NodeAuth {
+                host: "node".into(),
+                port: 22,
+                username: "u".into(),
+                password: Some("pw".into()),
+                private_key: None,
+                passphrase: None,
+                proxy_type: "none".into(),
+                proxy_host: None,
+                proxy_port: None,
+                via_agent: false,
+                card: None,
+                jump: None,
+                name: None,
+            },
+            agent: AgentConfig::default(),
+            known_hosts_files: Some(vec![file.to_string_lossy().into_owned()]),
+            host_key_algorithms: None,
+        };
+        let logged_in = log_in(db, &target, Duration::from_secs(10), false, Some(Box::new(ours))).await;
+        let _ = std::fs::remove_file(&file);
+        logged_in.map(|_| ()).map_err(|e| e.message)
+    }
+
+    #[tokio::test]
+    async fn a_host_listed_in_known_hosts_is_monitored() {
+        let (ed25519, ecdsa) = (ssh_test_server::host_key(), random(Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 }));
+        // Either of its keys will do. The usual old file lists only the ECDSA
+        // one, which the server shows when it's asked for that kind first.
+        for listed in [&ed25519, &ecdsa] {
+            let db = accepted(None);
+            assert_eq!(check(&db, &line("", listed), &ecdsa).await, Ok(()), "{}", listed.algorithm());
+            // Only read, never taken over: a line removed from the file is
+            // trust removed.
+            let kept: i64 = db.lock().unwrap().as_ref().unwrap().query_row("SELECT COUNT(*) FROM known_hosts", [], |r| r.get(0)).unwrap();
+            assert_eq!(kept, 0);
+            assert_eq!(check(&db, "", &ecdsa).await, Err(HOST_KEY_NEW.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_accepted_in_the_app_is_trusted_whatever_the_file_lists() {
+        let (ed25519, ecdsa) = (ssh_test_server::host_key(), random(Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 }));
+        let db = accepted(Some(&host_key_fingerprint(ed25519.public_key())));
+        assert_eq!(check(&db, "", &ecdsa).await, Ok(()));
+        assert_eq!(check(&db, &line("", &random(Algorithm::Ed25519)), &ecdsa).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_host_key_that_isnt_trusted_is_turned_down_with_the_reason() {
+        let (ed25519, ecdsa) = (ssh_test_server::host_key(), random(Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 }));
+        let other = random(Algorithm::Ed25519);
+        let none = accepted(None);
+
+        // The app accepted another key for the host.
+        let moved = accepted(Some(&host_key_fingerprint(other.public_key())));
+        assert_eq!(check(&moved, "", &ecdsa).await, Err(HOST_KEY_CHANGED.to_string()));
+        // The file lists another one of that kind.
+        let why = check(&none, &line("", &other), &ecdsa).await.unwrap_err();
+        assert!(why.starts_with(HOST_KEY_CHANGED) && why.contains("lists a different key for this host"), "{why}");
+        // The file lists only a kind the server doesn't have.
+        let why = check(&none, &line("", &random(Algorithm::Ecdsa { curve: EcdsaCurve::NistP384 })), &ecdsa).await.unwrap_err();
+        assert!(why.starts_with(HOST_KEY_NEW) && why.contains("lists only other kinds of key"), "{why}");
+        // A revoked key, though the app accepted it once.
+        let once = accepted(Some(&host_key_fingerprint(ed25519.public_key())));
+        assert_eq!(
+            check(&once, &line("@revoked ", &ed25519), &ecdsa).await,
+            Err("Host key refused: this host key is marked @revoked in your known_hosts.".to_string())
+        );
+    }
+}
+
+/// A running poller goes by the vault, not by what it was started with.
+#[cfg(test)]
+mod plan_tests {
+    use super::{read_plan, vault_saved, wait_for_plan, Db, Plan};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// A vault with the server "web" (id 1), monitored, and "bastion" (id 2),
+    /// both with the saved login "ops" (id 1).
+    fn vault() -> Db {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, key_id INTEGER, auth_type TEXT, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, protocol TEXT, jump_host_id INTEGER, notes TEXT, uuid TEXT);
+             CREATE TABLE credentials(id INTEGER PRIMARY KEY, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER);
+             CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY, name TEXT, private_key TEXT, passphrase TEXT);
+             CREATE TABLE monitor_configs(node_id INTEGER PRIMARY KEY, enabled_metrics TEXT, custom_metrics TEXT, paused INTEGER);
+             INSERT INTO ssh_keys VALUES (1, 'k', 'PEM', NULL);
+             INSERT INTO credentials VALUES (1, 'ops', 'password', 'u', 'old', NULL), (2, 'hop', 'key', 'h', NULL, 1);
+             INSERT INTO servers(id, name, host, port, credential_id, auth_type, uuid) VALUES (1, 'web', 'web.test', 22, 1, 'vault', 'w'), (2, 'bastion', 'bastion.test', 22, 2, 'vault', 'b');
+             INSERT INTO monitor_configs VALUES (1, '[\"cpu\"]', '[]', 0);",
+        )
+        .unwrap();
+        Arc::new(Mutex::new(Some(conn)))
+    }
+
+    fn run(db: &Db, sql: &str) {
+        db.lock().unwrap().as_ref().unwrap().execute_batch(sql).unwrap();
+    }
+
+    fn plan(db: &Db) -> Plan {
+        read_plan(db, 1).expect("the vault is free")
+    }
+
+    #[test]
+    fn whatever_the_route_or_the_login_goes_by_changes_the_route() {
+        let db = vault();
+        let mut before = plan(&db);
+        assert!(matches!(&before, Plan::Poll(n) if n.name == "web" && n.auth.password.as_deref() == Some("old") && n.metrics == ["cpu"]));
+        for (what, sql) in [
+            ("the saved login's password", "UPDATE credentials SET password='new' WHERE id=1"),
+            ("a jump host", "UPDATE servers SET jump_host_id=2 WHERE id=1"),
+            ("the jump host's address", "UPDATE servers SET host='10.0.0.2' WHERE id=2"),
+            ("the jump host's key", "UPDATE ssh_keys SET private_key='PEM2'"),
+            ("no jump host", "UPDATE servers SET jump_host_id=NULL WHERE id=1"),
+            ("a login of its own", "UPDATE servers SET auth_type='custom_pass', username='me', password='pw' WHERE id=1"),
+            ("a proxy", "UPDATE servers SET proxy_type='socks5', proxy_host='p', proxy_port=1080 WHERE id=1"),
+        ] {
+            run(&db, sql);
+            let now = plan(&db);
+            assert!(now.route().is_some() && now.route() != before.route(), "{what}");
+            before = now;
+        }
+        // The network card, kept apart from the server's row.
+        let wifi = crate::netcard::Choice { id: "{GUID}".into(), name: "Wi-Fi".into() };
+        crate::write_server_card(db.lock().unwrap().as_ref().unwrap(), 1, Some(&wifi)).unwrap();
+        assert_ne!(plan(&db).route(), before.route(), "a network card");
+    }
+
+    #[test]
+    fn a_new_name_or_metric_keeps_the_connection() {
+        let db = vault();
+        let before = plan(&db);
+        for sql in ["UPDATE servers SET name='shop' WHERE id=1", "UPDATE monitor_configs SET enabled_metrics='[\"cpu\",\"mem\"]'"] {
+            let last = plan(&db);
+            run(&db, sql);
+            assert_ne!(plan(&db), last, "{sql}");
+            assert_eq!(plan(&db).route(), before.route(), "{sql}");
+        }
+        // Nothing monitoring goes by.
+        let last = plan(&db);
+        run(&db, "UPDATE servers SET notes='x'; UPDATE monitor_configs SET paused=1");
+        assert_eq!(plan(&db), last);
+    }
+
+    #[test]
+    fn a_server_that_cant_be_monitored_any_more_says_why_or_is_left() {
+        let db = vault();
+        run(&db, "UPDATE servers SET protocol='vnc' WHERE id=1");
+        assert_eq!(plan(&db), Plan::Blocked("a VNC server can't be monitored, only an SSH server".into()));
+        run(&db, "UPDATE servers SET protocol=NULL, jump_host_id=9 WHERE id=1");
+        assert_eq!(plan(&db), Plan::Blocked("the jump host this server goes through isn't there any more".into()));
+        // Turned off, or deleted, on another device.
+        run(&db, "DELETE FROM monitor_configs");
+        assert_eq!(plan(&db), Plan::Gone);
+        // Nothing is said about a vault that is busy or closed.
+        {
+            let _busy = db.lock().unwrap();
+            assert_eq!(read_plan(&db, 1), None);
+        }
+        *db.lock().unwrap() = None;
+        assert_eq!(read_plan(&db, 1), None);
+    }
+
+    // On a paused clock: a wait that isn't woken runs into its limit at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_save_wakes_a_poller_that_waits_and_only_for_its_own_server() {
+        let db = vault();
+        let known = plan(&db);
+        let limit = Duration::from_secs(3600);
+        let save = |sql: &'static str| {
+            let db = Arc::clone(&db);
+            async move {
+                tokio::task::yield_now().await;
+                run(&db, sql);
+                vault_saved();
+            }
+        };
+        let wait = || tokio::time::timeout(limit, wait_for_plan(&db, 1, |now| now.route() != known.route()));
+        assert!(tokio::join!(wait(), save("UPDATE servers SET host='elsewhere' WHERE id=2")).0.is_err(), "another server");
+        assert!(tokio::join!(wait(), save("UPDATE credentials SET password='new' WHERE id=1")).0.is_ok(), "its login");
+        // Saved before it waits: seen at once.
+        assert!(wait().await.is_ok());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{monitor_client_config, set_paused, stop_all, wait_while_paused, within, MonitorEntry, MonitorMap, MonitorState};
@@ -2099,8 +2394,6 @@ mod tests {
     fn entry(id: i32, stop: oneshot::Sender<()>) -> Arc<MonitorEntry> {
         Arc::new(MonitorEntry {
             node_id: id,
-            enabled_metrics: Arc::new(Mutex::new(Vec::new())),
-            custom_metrics: Arc::new(Mutex::new(Vec::new())),
             paused: Arc::new(Mutex::new(false)),
             resumed: Notify::new(),
             state: Arc::new(Mutex::new(MonitorState::default())),
@@ -2201,9 +2494,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod jump_host_tests;
-
-#[cfg(test)]
 mod login_tests {
     use super::{
         agent_for_monitor, agent_login_limit, classify_auth, connect_limit, log_in_with_agent, login_uses_agent,
@@ -2229,9 +2519,10 @@ mod login_tests {
             proxy_type: "none".into(),
             proxy_host: None,
             proxy_port: None,
-            jump: None, name: None, known_hosts: Default::default(),
             via_agent: false,
             card: None,
+            jump: None,
+            name: None,
         }
     }
 

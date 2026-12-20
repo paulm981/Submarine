@@ -308,7 +308,6 @@ mod hook_tests {
                 ("initiate_connection", "connect_route(", 1),
                 ("run", "diagnose_connect", 1),
                 ("initiate_connection", "valid_port(port)?", 1),
-                ("resolve_node_auth_row", "valid_port(port)?", 1),
                 ("connect_jump_host", "ConfigTarget::resolve_jump_host(", 1),
             ],
         );

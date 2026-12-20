@@ -9,8 +9,9 @@
 //!     isn't 22; hashed entries (`|1|salt|hash`, Ubuntu's default) count.
 //!   - A key that isn't listed, for a host with another key of the same kind
 //!     listed, gets the "changed" warning, not the plain prompt (OpenSSH
-//!     refuses it). With only other kinds listed it's a new key to the file: a
-//!     server has one of each kind, so the first-time prompt, and a log line.
+//!     refuses it). With only other kinds listed it's a new key to the file:
+//!     the first-time prompt, and a log line. A server is asked for the listed
+//!     kinds first (`key_families`), so that's one that has none of them.
 //!   - A host CERTIFICATE is trusted when an `@cert-authority` line for the
 //!     host names the CA that signed it, it's a host certificate, it's within
 //!     its validity period, its signature checks out, and it's issued for the
@@ -22,7 +23,7 @@
 
 use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::ssh_key::HashAlg;
-use russh::keys::{Certificate, PublicKey};
+use russh::keys::{Certificate, PublicKey, PublicKeyOrCertificate};
 
 /// The largest known_hosts file read.
 // fork (#43): 64 MiB, so a large file's @revoked lines aren't skipped.
@@ -58,15 +59,39 @@ pub(crate) enum Verdict {
 }
 
 impl HostTrust {
-    /// The host keys listed for this host, each with the file that lists it.
-    // fork (#43): the changed-key warning shows them (trust_policy.rs).
-    pub(crate) fn listed_keys(&self) -> &[(PublicKey, String)] {
-        &self.keys
-    }
-
     /// Whether any CA is trusted for this host (then certificates are asked for).
     pub(crate) fn has_cas(&self) -> bool {
         !self.cas.is_empty()
+    }
+
+    /// The kinds of host key listed for this host (`key_type_family`), so a
+    /// connection can ask the server for those first, as OpenSSH does. An old
+    /// file often lists only a server's ECDSA key: asked for Ed25519 first,
+    /// the server shows that one, which the file can't vouch for.
+    pub(crate) fn key_families(&self) -> Vec<String> {
+        let mut families: Vec<String> = self
+            .keys
+            .iter()
+            .filter(|(k, _)| !self.is_revoked(k))
+            .map(|(k, _)| crate::ssh_manager::key_type_family(k.algorithm().as_str()))
+            .collect();
+        families.sort();
+        families.dedup();
+        families
+    }
+
+    /// Judge what a server shows as its host key: a plain key or a certificate.
+    pub(crate) fn check(&self, offered: &PublicKeyOrCertificate) -> Verdict {
+        match offered {
+            PublicKeyOrCertificate::PublicKey { key, .. } => self.check_key(key),
+            PublicKeyOrCertificate::Certificate(cert) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                self.check_certificate(cert, now)
+            }
+        }
     }
 
     /// Judge a plain host key.
@@ -197,7 +222,7 @@ fn read_file(path: &str) -> Option<String> {
         return skipped(&format!("is larger than {} MB", MAX_FILE_BYTES / (1024 * 1024)));
     }
     match std::fs::read(path) {
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(bytes) => Some(crate::ssh_config::text_of(bytes)),
         Err(e) => skipped(&format!("can't be read ({e})")),
     }
 }
@@ -416,6 +441,38 @@ mod tests {
         // A revoked CA.
         let t3 = trust(&format!("{ca_line}@revoked * {}\n", line_key(ca.public_key())), "node1.sublab.test", 22);
         assert!(matches!(t3.check_certificate(&good, NOW), Verdict::Refused(r) if r.contains("@revoked")));
+    }
+
+    /// The kinds a server is asked for first: each listed one once, in the
+    /// spelling the algorithm list uses, without a revoked key's or a CA's.
+    #[test]
+    fn the_listed_kinds_are_the_ones_to_ask_for() {
+        let random = |a: Algorithm| PrivateKey::random(&mut rand::rng(), a).unwrap();
+        let ecdsa = random(Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 });
+        let p384 = random(Algorithm::Ecdsa { curve: EcdsaCurve::NistP384 });
+        let (ed25519, ca) = (key(), key());
+        let line = |k: &PrivateKey| line_key(k.public_key());
+        let text = format!(
+            "h {}\nh {}\nh {}\n@cert-authority h {}\n@revoked h {}\nh {}\nother {}\n",
+            line(&p384), line(&ecdsa), line(&ecdsa), line(&ca), line(&ed25519), line(&ed25519), line(&key()),
+        );
+        assert_eq!(trust(&text, "h", 22).key_families(), ["ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384"]);
+        assert!(trust(&text, "unlisted", 22).key_families().is_empty());
+    }
+
+    /// One odd byte (a comment written with an old Windows code page, say)
+    /// doesn't make the whole file count as missing, nor does the mark some
+    /// editors put in front of the first line.
+    #[tokio::test]
+    async fn a_file_with_an_odd_byte_is_still_read() {
+        let k = key();
+        let path = std::env::temp_dir().join(format!("submarine-known-hosts-odd-{}", std::process::id()));
+        let mut bytes = format!("\u{feff}h {} ", line_key(k.public_key())).into_bytes();
+        bytes.extend_from_slice(b"B\xfcro\n");
+        std::fs::write(&path, bytes).unwrap();
+        let trust = for_host(Some(vec![path.to_string_lossy().into_owned()]), "h", 22).await;
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(trust.expect("read").check_key(k.public_key()), Verdict::Trusted(_)));
     }
 
     #[test]

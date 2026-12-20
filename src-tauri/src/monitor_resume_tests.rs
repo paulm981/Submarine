@@ -30,9 +30,10 @@ fn a_server_whose_jump_host_is_gone_is_skipped_and_said_so() {
         Ok(_) => panic!("db-01's jump host is gone"),
         Err(e) => e,
     };
+    // A link to a server that isn't there: in the original project's words.
     assert_eq!(
         crate::jump_gone::resume_skipped_line("db-01", &why),
-        "db-01's jump host was deleted, so Submarine won't connect it directly without asking. Skipped."
+        "db-01: the jump host this server goes through isn't there any more. Skipped."
     );
     // Deleted here: noted with its name, the link cleared, and still skipped.
     crate::tree_moves::unlink_jump_hosts(&conn, &[5]).unwrap();

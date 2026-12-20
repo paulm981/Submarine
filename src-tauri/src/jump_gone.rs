@@ -129,11 +129,17 @@ pub(crate) fn reason(conn: &Connection, server_id: i64) -> Option<String> {
     }
 }
 
-/// `Err` (starting with CODE) when `server_id` mustn't connect now.
+/// `Err` (starting with CODE) when `server_id` mustn't connect now. A link
+/// that still points at a server that isn't there is left to each way there,
+/// which fails on it in the original project's words ("jump host not found";
+/// the monitor's "isn't there any more", their #494): it never goes direct.
 pub(crate) fn refuse(conn: &Connection, server_id: i64) -> Result<(), String> {
+    let linked = conn
+        .query_row("SELECT jump_host_id IS NOT NULL FROM servers WHERE id = ?1", params![server_id], |r| r.get::<_, bool>(0))
+        .unwrap_or(false);
     match reason(conn, server_id) {
-        Some(why) => Err(format!("{CODE} {why}")),
-        None => Ok(()),
+        Some(why) if !linked => Err(format!("{CODE} {why}")),
+        _ => Ok(()),
     }
 }
 
@@ -241,11 +247,14 @@ mod tests {
         assert!(refuse(&conn, 3).is_ok());
     }
 
+    // A link to a server that isn't there: each way there fails on it in the
+    // original project's words, so `refuse` leaves it to them; Ping says why.
     #[test]
-    fn a_link_to_a_server_that_isnt_there_is_refused_too() {
+    fn a_link_to_a_server_that_isnt_there_is_named_and_left_to_each_way() {
         let conn = vault();
         conn.execute("UPDATE servers SET jump_host_id = 99 WHERE id = 4", []).unwrap();
-        assert_eq!(refuse(&conn, 4).unwrap_err(), "[JUMP_GONE] tool's jump host was deleted, so Submarine won't connect it directly without asking.");
+        assert!(refuse(&conn, 4).is_ok());
+        assert_eq!(reason(&conn, 4).as_deref(), Some("tool's jump host was deleted, so Submarine won't connect it directly without asking."));
         connect_directly(&conn, 4).unwrap();
         let jump: Option<i64> = conn.query_row("SELECT jump_host_id FROM servers WHERE id = 4", [], |r| r.get(0)).unwrap();
         assert_eq!(jump, None, "the dangling link is cleared");
@@ -297,7 +306,6 @@ mod tests {
             include_str!("sync_merge.rs"),
             &[("merge_batch", "jump_gone::links_before(", 1), ("merge_batch", "jump_gone::forget_gone(", 1)],
         );
-        assert_hooks("monitor.rs", include_str!("monitor.rs"), &[("run_poller", "jump_gone::reason(", 1)]);
         assert_hooks("ping.rs", include_str!("ping.rs"), &[("read_server", "jump_gone::reason(", 1)]);
     }
 }

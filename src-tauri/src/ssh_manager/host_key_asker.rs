@@ -86,31 +86,24 @@ fn log_line(h: &ClientHandler, msg: &str, ty: &str) {
     }
 }
 
-/// A key the fork's trust policy vouches for (trust_policy.rs, #43): trusted
-/// without a prompt, and, vouched for by known_hosts with nothing on file
-/// here (`save`), saved as if approved, so Monitoring and the changed-key
-/// warning know it from now on (#43, D4).
-pub(crate) fn trusted_key(h: &ClientHandler, why: &str, save: bool, fp_str: &str, key_type: &str) -> Result<bool, russh::Error> {
-    if save {
-        let saved = match h.db.lock() {
-            Ok(guard) => match guard.as_ref() {
-                Some(conn) => save_approved_host_key(conn, &h.server_host, h.server_port, fp_str, key_type, false).is_ok(),
-                None => false,
-            },
-            Err(_) => false,
-        };
-        log_line(h, why, "success");
-        if saved {
-            log_line(h, "Saved to this app's trusted host keys.", "info");
-        }
-    } else {
-        log_line(h, why, "success");
+/// A plain key known_hosts vouched for (`check_host_key` trusted it), with
+/// nothing on file here, is saved as if approved (trust_policy.rs, #43 D4),
+/// so the changed-key warning knows it from now on, whatever known_hosts says
+/// later. Never a certificate. A terminal's connection only: monitoring
+/// changes nothing on file.
+pub(crate) fn pin_vouched_key(h: &ClientHandler, offered: &PublicKeyOrCertificate) {
+    let Some(key) = plain_host_key(offered) else { return };
+    let fingerprint = host_key_fingerprint(key);
+    let Ok(guard) = h.db.lock() else { return };
+    let Some(conn) = guard.as_ref() else { return };
+    if !matches!(judge_host_key(conn, &h.server_host, h.server_port, &fingerprint), Ok(HostKeyVerdict::New)) {
+        return;
     }
-    // Mark as auto-accepted (no prompt was shown) so the connect
-    // driver knows host-key wasn't the failure mode for any
-    // downstream error.
-    h.fp_outcome.store(1, std::sync::atomic::Ordering::SeqCst);
-    Ok(true)
+    let saved = save_approved_host_key(conn, &h.server_host, h.server_port, &fingerprint, key.algorithm().as_str(), false).is_ok();
+    drop(guard);
+    if saved {
+        log_line(h, "Saved to this app's trusted host keys.", "info");
+    }
 }
 
 /// The same host-key question already on screen for another session: wait
@@ -162,12 +155,6 @@ pub(crate) async fn ask_or_follow(h: &ClientHandler, question: HostKeyQuestion) 
         }));
         h.fp_outcome.store(outcome, std::sync::atomic::Ordering::SeqCst);
         return Err(Ok(outcome == 1));
-    }
-}
-
-impl ClientHandler {
-    pub(crate) fn keys_on_file(&self, fingerprint: &str) -> Result<HostKeyVerdict, String> {
-        keys_on_file(&self.db, &self.server_host, self.server_port, fingerprint)
     }
 }
 
