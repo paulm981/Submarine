@@ -29,6 +29,7 @@ import { rdpGatewayProblem } from "./util/rdpGateway";
 import { SHOW_RECENT_KEY, forgetAllRecent, readPinned, readRecent, readShowRecent, withPin, withRecent, writePinned, writeRecent, type RecentServer } from "./util/recentServers";
 import { setFolderLooksProfile } from "./util/commandFolderLooks";
 import { useIsNarrow } from "./hooks/useViewport";
+import { appLocked, closeAskedWhileLocked } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { FONT_FAMILY_KEY, FONT_SIZE_KEY, FONT_SIZE_REQUEST, readFontFamily, readFontSize, requestedFontSize } from "./util/terminalFont";
 import { UI_FONT_FAMILY_KEY, applyFonts, readUiFontFamily } from "./util/uiFont";
@@ -1334,6 +1335,8 @@ function DesktopApp() {
       const ending = wouldEnd();
       if (!ending) return; // nothing to lose — let the close proceed
       event.preventDefault();
+      // The question below would come up behind the lock screen.
+      if (appLocked()) { closeAskedWhileLocked(n); return; }
       const ok = await confirm({
         title: t("Close Submarine?"),
         message: ending.many

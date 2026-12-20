@@ -188,7 +188,7 @@ pub fn forget_auto(app: &tauri::AppHandle, name: &str) {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -394,6 +394,11 @@ pub async fn quick_unlock(app: tauri::AppHandle, state: tauri::State<'_, DbState
                 if shared {
                     forget(&app, &name);
                 }
+            }
+            // Opened by itself, nobody was asked for anything: a passcode's
+            // lock screen that was up when the app went stays up.
+            if !auto {
+                crate::app_lock::user_verified(&app);
             }
             Ok(())
         }
