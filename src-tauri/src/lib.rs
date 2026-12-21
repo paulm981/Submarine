@@ -16376,37 +16376,33 @@ async fn login_hop(
             let key_label = key_name
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| format!("{}@{}", effective_user.as_str(), host));
-            prompt_ctx
-                .login_step(login_with_own_key(
-                    &mut session,
-                    &effective_user,
-                    &host,
-                    &private_key,
-                    &key_label,
-                    passphrase.map(Zeroizing::new),
-                    None,
-                    (SecretSlot::JumpPassphrase, SecretSlot::JumpPassword),
-                    &prompt_ctx,
-                    Some(&mut handoff),
-                ))
-                .await
-                .unwrap_or(Err(russh::Error::ConnectionTimeout))
+            let key_step = login_with_own_key(
+                &mut session,
+                &effective_user,
+                &host,
+                &private_key,
+                &key_label,
+                passphrase.map(Zeroizing::new),
+                None,
+                (SecretSlot::JumpPassphrase, SecretSlot::JumpPassword),
+                &prompt_ctx,
+                Some(&mut handoff),
+            );
+            prompt_ctx.login_step(key_step).await.unwrap_or(Err(russh::Error::ConnectionTimeout))
         } else {
             ctx.log("Jump host: password authentication...", "info");
-            prompt_ctx
-                .login_step(authenticate_password_prompting(
-                    &mut session,
-                    &effective_user,
-                    &host,
-                    None,
-                    password.map(Zeroizing::new),
-                    SecretSlot::JumpPassword,
-                    &prompt_ctx,
-                    Some(&mut handoff),
-                    false,
-                ))
-                .await
-                .unwrap_or(Err(russh::Error::ConnectionTimeout))
+            let password_step = authenticate_password_prompting(
+                &mut session,
+                &effective_user,
+                &host,
+                None,
+                password.map(Zeroizing::new),
+                SecretSlot::JumpPassword,
+                &prompt_ctx,
+                Some(&mut handoff),
+                false,
+            );
+            prompt_ctx.login_step(password_step).await.unwrap_or(Err(russh::Error::ConnectionTimeout))
         };
 
         // A declined prompt ends the hop — don't fall back to asking again. Nor
