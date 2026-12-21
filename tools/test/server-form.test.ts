@@ -263,7 +263,7 @@ const HOSTS: ImportedHost[] = [
 
 const REPORT: ImportReport = {
   added: 4, already_there: 1, folders_created: 2, logins_created: ["dba"], jump_hosts_created: ["bastion"], jump_linked: 1,
-  multi_hop: ["a", "b", "c", "d", "e", "f"], rdp_added: 1, rdp_skipped: ["vnc-box: VNC"], left_out: [],
+  multi_hop: ["a", "b", "c", "d", "e", "f"], rdp_added: 1, rdp_skipped: ["vnc-box: VNC"], left_out: [], host_keys_trusted: 0,
 };
 
 /** One run of an import, as the backend and the panel saw it. */
@@ -363,7 +363,7 @@ describe("importing Termius's hosts (#351)", () => {
     calls.length = 0;
     const done: unknown[] = [];
     answer = (cmd) => cmd === "import_ssh_key_text" ? (failKey ? new Error("not a key Submarine can use") : { id: 9, name: "work", reused: false, encrypted: false })
-      : cmd === "import_hosts" ? { ...REPORT, left_out: ["c: a SOCKS4 proxy, which Submarine has none of"] }
+      : cmd === "import_hosts" ? { ...REPORT, left_out: ["c: a SOCKS4 proxy, which Submarine has none of"], host_keys_trusted: 1 }
       : cmd === "import_commands" ? 2 : undefined;
     const quiet = () => {};
     await importPicked({ picked: hosts, snippets: [{ name: "up", script: "uptime" }], withKeys, keysByPath: new Map(), setImportBusy: quiet, setImportError: quiet, setImportDone: (t) => done.push(t) });
@@ -377,10 +377,12 @@ describe("importing Termius's hosts (#351)", () => {
       .toEqual([{ name: "work", privateKey: "PRIVATE", passphrase: "pw" }]);
     expect(rows.map((r) => [r.host.host_alias, r.key_id, r.host.password])).toEqual([["a", 9, undefined], ["b", 9, undefined], ["sw", null, undefined]]);
     // The key's text never goes back across with the rows.
-    for (const secret of ["PRIVATE", '"pw"', "identity_passphrase", "host_keys"]) expect(calls.find((c) => c.cmd === "import_hosts")!.args).not.toContain(secret);
+    for (const secret of ["PRIVATE", '"pw"', "identity_passphrase"]) expect(calls.find((c) => c.cmd === "import_hosts")!.args).not.toContain(secret);
+    // The host keys go on, for import_hosts to trust where none is on file.
+    expect(rows[1].host.host_keys).toEqual(["ssh-ed25519 AAAA"]);
     expect(rows[0].host.proxy).toEqual({ kind: "socks5", host: "p", port: 1080 });
     expect(sent.find((c) => c.cmd === "import_commands")!.args).toBe('{"commands":[{"title":"up","content":"uptime"}]}');
-    expect(done).toContain("2 snippets added to the Library");
+    expect(done).toContain("2 snippets added to the Library, 1 host key that Termius trusts now trusted here");
     expect(done).toContain("Left out: c: a SOCKS4 proxy, which Submarine has none of.");
   });
 

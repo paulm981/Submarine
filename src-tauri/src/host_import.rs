@@ -57,6 +57,56 @@ pub(crate) struct ImportReport {
     /// A proxy or port forwards a server came without, with why ("name:
     /// reason"): a kind Submarine has none of, or one that doesn't fit.
     pub left_out: Vec<String>,
+    /// Host keys the source trusts (Termius's), now trusted for a server
+    /// that had none on file.
+    pub host_keys_trusted: usize,
+}
+
+/// At most this many host keys come in with one server (the original
+/// project's limit), each at most this long.
+static MAX_IMPORTED_HOST_KEYS: usize = 64;
+static MAX_HOST_KEY_LINE: usize = 16 * 1024;
+
+/// The host keys the source trusts for a new SSH server ("type base64",
+/// Termius's known hosts, #351). They answer the first-time question, as
+/// ~/.ssh/known_hosts does (trust_policy.rs): only when nothing is on file
+/// for the host and port. A key on file is never replaced or joined, so the
+/// changed-key warning still stands (the original project's #457 rule).
+/// Lines that aren't a plain public key (a certificate, a typo) are left
+/// out, and said so.
+fn add_host_keys(conn: &Connection, host: &str, port: u16, h: &ImportedHost, report: &mut ImportReport) -> rusqlite::Result<()> {
+    let Some(lines) = h.host_keys.as_deref().filter(|l| !l.is_empty()) else {
+        return Ok(());
+    };
+    let name = h.host_alias.trim();
+    if lines.len() > MAX_IMPORTED_HOST_KEYS || lines.iter().any(|l| l.len() > MAX_HOST_KEY_LINE) {
+        report.left_out.push(format!("{name}: the host keys it came with, which don't fit"));
+        return Ok(());
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut unread = 0;
+    for line in lines {
+        let Ok(key) = ssh_key::PublicKey::from_openssh(line.trim()) else {
+            unread += 1;
+            continue;
+        };
+        let entry = (crate::ssh_manager::host_key_fingerprint(&key), key.algorithm().as_str().to_string());
+        if !found.contains(&entry) {
+            found.push(entry);
+        }
+    }
+    if unread > 0 {
+        report.left_out.push(format!("{name}: {unread} host key{} Submarine can't read", if unread == 1 { "" } else { "s" }));
+    }
+    let on_file: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM known_hosts WHERE host = ?1 AND port = ?2)", params![host, port], |r| r.get(0))?;
+    if found.is_empty() || on_file {
+        return Ok(());
+    }
+    for (fingerprint, key_type) in &found {
+        conn.execute("INSERT INTO known_hosts (host, port, fingerprint, key_type) VALUES (?1, ?2, ?3, ?4)", params![host, port, fingerprint, key_type])?;
+    }
+    report.host_keys_trusted += found.len();
+    Ok(())
 }
 
 /// At most this many port forwards come in with one server.
@@ -402,6 +452,9 @@ pub(crate) fn import_rows(conn: &Connection, rows: &[ImportRow]) -> Result<Impor
         let id = insert_server(conn, &mut saved, name, host, port, &h.user, credential_id, row.key_id, folder_id, run, protocol, password)
             .map_err(db)?;
         add_proxy_and_tunnels(conn, id, h, &mut report).map_err(db)?;
+        if protocol.is_none() {
+            add_host_keys(conn, host, port, h, &mut report).map_err(db)?;
+        }
         report.added += 1;
         by_alias.entry(name.to_lowercase()).or_insert(id);
         // `none` is OpenSSH's "no jump host", e.g. to override a wildcard block.
@@ -589,6 +642,7 @@ mod tests {
             "CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER, color TEXT);
              CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT);
              CREATE TABLE credentials(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER);
+             CREATE TABLE known_hosts(host TEXT, port INTEGER, fingerprint TEXT, key_type TEXT);
              CREATE TABLE servers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER, folder_id INTEGER, proxy_type TEXT, proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT, key_id INTEGER, autostart INTEGER, mirrors TEXT, color TEXT, notes TEXT, run_on_connect TEXT, jump_host_id INTEGER, position INTEGER NOT NULL DEFAULT 0, protocol TEXT);
              INSERT INTO ssh_keys(name, private_key) VALUES ('id_jump', 'k1'), ('own', 'k2');",
         )
@@ -602,6 +656,37 @@ mod tests {
 
     fn forward(kind: &str, local: &str, remote: &str) -> ImportedTunnel {
         ImportedTunnel { kind: kind.into(), local: local.into(), remote: remote.into(), name: None }
+    }
+
+    // #351: the host keys Termius trusts answer the first-time question for a
+    // new SSH server, and never join or replace a key already on file.
+    #[test]
+    fn host_keys_come_in_only_where_none_is_on_file() {
+        let conn = vault();
+        static A: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDUtueMG6aRvJ5KvL2MdRTSJvjovFlJSkevE6M2STKJo";
+        static B: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHFHPFJKyc0TAuW8iwfcDFdkKSSF3M0FoEA+TVdiplcC";
+        conn.execute("INSERT INTO known_hosts VALUES ('old.example', 22, 'SHA256:mine', 'ssh-ed25519')", []).unwrap();
+        let with = |alias: &str, host: &str, keys: Vec<String>, protocol: Option<&str>| {
+            row(ImportedHost { host_alias: alias.into(), hostname: host.into(), host_keys: Some(keys), protocol: protocol.map(Into::into), ..Default::default() })
+        };
+        let rows = [
+            with("new", "new.example", vec![A.into(), A.into(), "ssh-ed25519 not-base64".into()], None),
+            with("old", "old.example", vec![B.into()], None),
+            with("switch", "switch.example", vec![B.into()], Some("telnet")),
+            with("many", "many.example", vec![A.into(); MAX_IMPORTED_HOST_KEYS + 1], None),
+        ];
+        let r = import_rows(&conn, &rows).unwrap();
+        assert_eq!(r.host_keys_trusted, 1, "the same key once");
+        let on_file = |host: &str| -> Vec<String> {
+            let mut st = conn.prepare("SELECT fingerprint FROM known_hosts WHERE host = ?1 ORDER BY fingerprint").unwrap();
+            st.query_map([host], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let a = crate::ssh_manager::host_key_fingerprint(&ssh_key::PublicKey::from_openssh(A).unwrap());
+        assert_eq!(on_file("new.example"), vec![a]);
+        assert_eq!(on_file("old.example"), vec!["SHA256:mine".to_string()], "a key on file stays alone");
+        assert!(on_file("switch.example").is_empty() && on_file("many.example").is_empty());
+        assert!(r.left_out.iter().any(|l| l == "new: 1 host key Submarine can't read"), "{:?}", r.left_out);
+        assert!(r.left_out.iter().any(|l| l.starts_with("many: the host keys")), "{:?}", r.left_out);
     }
 
     // #351: a forward's sides are read as starting it reads them.
