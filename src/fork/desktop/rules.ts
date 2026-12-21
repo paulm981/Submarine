@@ -67,12 +67,12 @@ export const sessionFor = (server: any): DesktopSession => ({
  *  question asked first, or null when there's nothing to ask about. One Home
  *  shell on its own doesn't count: the app always has one, and every lock
  *  would ask. */
-export const wouldEnd = (ssh: number, local: number): { what: string; many: boolean } | null => {
+export const wouldEnd = (ssh: number, local: number): { what: string; many: boolean; count: number } | null => {
   if (ssh === 0 && local < 2) return null;
   const parts = [];
   if (ssh > 0) parts.push(`${ssh} SSH session${ssh === 1 ? "" : "s"}`);
   if (local > 0) parts.push(`${local} terminal${local === 1 ? "" : "s"} on this computer`);
-  return { what: parts.join(" and "), many: ssh + local > 1 };
+  return { what: parts.join(" and "), many: ssh + local > 1, count: ssh + local };
 };
 
 /** The server tabs closing the window or locking would end: not one that

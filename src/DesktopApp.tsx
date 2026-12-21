@@ -1336,7 +1336,7 @@ function DesktopApp() {
       if (!ending) return; // nothing to lose — let the close proceed
       event.preventDefault();
       // The question below would come up behind the lock screen.
-      if (appLocked()) { closeAskedWhileLocked(n); return; }
+      if (appLocked()) { closeAskedWhileLocked(ending.count); return; }
       const ok = await confirm({
         title: t("Close Submarine?"),
         message: ending.many
