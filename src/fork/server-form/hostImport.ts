@@ -93,13 +93,12 @@ export const importPicked = async ({ picked, snippets = [], withKeys, withPasswo
     const jumpKey = await loadKey(host.jump_identity_file);
     // A password the source kept goes only when allowed, and not beside a
     // key. The key's text and passphrases stay here: only its id goes on.
-    // Host keys aren't taken yet (#351).
     const dropPassword = !!host.password && (!withPasswords || !!key);
-    const sent = { ...host, key: undefined, identity_passphrase: undefined, host_keys: undefined, password: dropPassword ? undefined : host.password };
+    const sent = { ...host, key: undefined, identity_passphrase: undefined, password: dropPassword ? undefined : host.password };
     rows.push({ host: sent, key_id: key ? key.id : null, jump_key_id: jumpKey ? jumpKey.id : null });
   }
   // Only the snippets ticked: no servers to import.
-  const none: ImportReport = { added: 0, already_there: 0, folders_created: 0, logins_created: [], jump_hosts_created: [], jump_linked: 0, multi_hop: [], rdp_added: 0, rdp_skipped: [], left_out: [] };
+  const none: ImportReport = { added: 0, already_there: 0, folders_created: 0, logins_created: [], jump_hosts_created: [], jump_linked: 0, multi_hop: [], rdp_added: 0, rdp_skipped: [], left_out: [], host_keys_trusted: 0 };
   let report: ImportReport | null = rows.length === 0 ? none : null;
   if (rows.length > 0) {
     try {
@@ -173,6 +172,7 @@ export const importPicked = async ({ picked, snippets = [], withKeys, withPasswo
     (report.jump_linked ? `, ${report.jump_linked} linked to a jump host` : "") +
     (report.rdp_added ? `, ${plural(report.rdp_added, "RDP server")} added` : "") +
     (snippetsAdded ? `, ${plural(snippetsAdded, "snippet")} added to the Library` : "") +
+    (report.host_keys_trusted ? `, ${plural(report.host_keys_trusted, "host key")} that Termius trusts now trusted here` : "") +
     (report.already_there ? `; ${report.already_there} already saved, left as they were` : "") +
     ".";
   setImportDone([summary, ...todo].join("\n\n"));

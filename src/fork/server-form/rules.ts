@@ -97,6 +97,8 @@ export type ImportReport = {
   rdp_skipped: string[];
   // A proxy or port forwards a server came without, and why.
   left_out: string[];
+  // Host keys the source trusts, now trusted for servers that had none.
+  host_keys_trusted: number;
 };
 
 // What `import_ssh_key_file` hands back after putting a key file in the vault
