@@ -467,8 +467,9 @@ mod tests {
     async fn a_real_command_carries_bytes_and_stops_with_the_stream() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let echo = if cfg!(windows) {
-            // cmd starts at once (PowerShell can be slow on a busy machine); `findstr ^` copies each line.
-            "cmd /c \">&2 echo hello from stderr& findstr ^^\""
+            // cmd starts at once (PowerShell can be slow on a busy machine); `set /p`
+            // reads the line without waiting for the input to end, and echoes it back.
+            "cmd /v:on /c \">&2 echo hello from stderr& set /p l=& echo !l!\""
         } else {
             "sh -c 'echo hello from stderr >&2; cat'"
         };
