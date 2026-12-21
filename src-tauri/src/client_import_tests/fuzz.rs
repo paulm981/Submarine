@@ -68,7 +68,7 @@ type Row = (String, String, u16, String, Vec<String>);
 /// What a parse gave, in a form to compare two parses by.
 fn rows(got: &Result<Vec<ImportedHost>, String>) -> Result<Vec<Row>, String> {
     got.as_ref()
-        .map(|hosts| hosts.iter().map(|h| (h.host_alias.clone(), h.hostname.clone(), h.port, h.user.clone(), h.folder.clone())).collect())
+        .map(|hosts| hosts.iter().map(|h| (h.host_alias.clone(), h.hostname.clone(), h.port, h.user.clone(), h.folder.clone().unwrap_or_default())).collect())
         .map_err(Clone::clone)
 }
 
@@ -85,7 +85,7 @@ fn check_mobaxterm(text: &str, got: &Result<Vec<ImportedHost>, String>) {
         // A session's own fields: split at `#` and `%`, trimmed.
         assert!(!h.hostname.is_empty() && h.hostname.trim() == h.hostname && !h.hostname.contains(['%', '#']), "host {:?} in {text:?}", h.hostname);
         assert_ne!(h.port, 0, "{text:?}");
-        assert!(h.folder.iter().all(|f| !f.is_empty() && f.trim() == f && !f.contains('\\')), "folder {:?} in {text:?}", h.folder);
+        assert!(h.folder.iter().flatten().all(|f| !f.is_empty() && f.trim() == f && !f.contains('\\')), "folder {:?} in {text:?}", h.folder);
         assert!(seen.insert((h.folder.clone(), h.host_alias.clone())), "two sessions named {:?} in {:?}: {text:?}", h.host_alias, h.folder);
         if let Some(login) = &h.credential {
             assert!(!login.trim().is_empty() && h.user.is_empty(), "{text:?}");
@@ -124,7 +124,7 @@ fn check_putty(text: &str, got: &Result<Vec<ImportedHost>, String>) {
     let headers = text.lines().filter(|l| l.trim().starts_with('[')).count();
     assert!(hosts.len() <= headers, "more sessions than session keys: {text:?}");
     for (i, h) in hosts.iter().enumerate() {
-        assert_eq!(h.key, i.to_string(), "the picker's keys: {text:?}");
+        assert_eq!(h.row, i.to_string(), "the picker's keys: {text:?}");
         assert!(!h.host_alias.is_empty(), "{text:?}");
         assert!(!h.hostname.is_empty() && h.hostname.trim() == h.hostname, "host {:?} in {text:?}", h.hostname);
         assert_ne!(h.port, 0, "{text:?}");
@@ -163,7 +163,7 @@ fn check_ssh_config(text: &str, hosts: &[ImportedHost]) {
     assert!(hosts.len() <= words, "more hosts than words: {text:?}");
     let mut seen = HashSet::new();
     for (i, h) in hosts.iter().enumerate() {
-        assert_eq!(h.key, i.to_string(), "the picker's keys: {text:?}");
+        assert_eq!(h.row, i.to_string(), "the picker's keys: {text:?}");
         let alias = &h.host_alias;
         assert!(!alias.is_empty() && !alias.contains(['*', '?']) && !alias.starts_with('!'), "a pattern taken for a host: {alias:?} in {text:?}");
         assert!(seen.insert(alias.to_lowercase()), "{alias:?} twice in {text:?}");

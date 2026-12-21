@@ -66,6 +66,21 @@ const shots = {
     await save(page, "settings-tabs", { x: 0, y: 0, width: 980, height: 1000 });
   },
 
+  // Import servers › From Termius: its hosts, with their folders, keys,
+  // forwards and proxy, and the line for its snippets (#351).
+  async "import-termius"() {
+    const page = await open({}, { width: 1400, height: 1000 });
+    await page.getByTitle("Servers", { exact: true }).first().click();
+    await page.getByRole("button", { name: "Add server" }).first().click();
+    await page.getByRole("button", { name: "Import servers" }).click();
+    await page.getByRole("button", { name: "From Termius" }).click();
+    await page.getByText("switch-1").waitFor();
+    await page.getByText("Select all (4)").click();
+    await page.evaluate(() => document.activeElement?.blur());
+    const dialog = page.getByText("From Termius").locator("xpath=ancestor::div[contains(@class,'rounded')][last()]");
+    await save(page, "import-termius", await around(dialog, 8));
+  },
+
   // The AI panel: one command on three servers, a copy, a follow running.
   async "ai-card-group"() {
     const page = await open();

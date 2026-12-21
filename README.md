@@ -2,7 +2,7 @@
   <img src="src/assets/logo.png" alt="Submarine logo" width="120" />
   <h1>Submarine — SSH Client &amp; Session Manager</h1>
   <p><strong>A full-featured SSH and SFTP client and session manager for Windows, macOS and Linux.</strong></p>
-  <p>Organize hundreds of servers, work on many at once, edit remote files, forward ports, and sync folders from one native window. Bring your sessions over from MobaXterm, PuTTY or an OpenSSH config. Built with Rust and Tauri.</p>
+  <p>Organize hundreds of servers, work on many at once, edit remote files, forward ports, and sync folders from one native window. Bring your sessions over from MobaXterm, Termius, PuTTY or an OpenSSH config. Built with Rust and Tauri.</p>
   <p>
     <a href="https://github.com/paulm981/Submarine/releases/latest"><img alt="download the latest release" src="https://img.shields.io/github/v/release/paulm981/Submarine?label=download&color=2ea44f" /></a>
     <a href="https://github.com/paulm981/Submarine/actions/workflows/build.yml"><img alt="build" src="https://img.shields.io/github/actions/workflow/status/paulm981/Submarine/build.yml?branch=main&label=build" /></a>
@@ -13,7 +13,7 @@
   </p>
 </div>
 
-> **This is a fork.** [paulm981/Submarine](https://github.com/paulm981/Submarine) builds on [Submarine](https://github.com/sinaxhpm/submarine) by Sina. It adds what a team needs to run a large, shared set of servers from one SSH client that works the same on Windows, macOS and Linux: AI tools that can work on your servers without ever getting a key, files pushed to or pulled from many servers at once, sessions that survive a dropped connection, and an easy way in for anyone coming from MobaXterm, PuTTY or an OpenSSH config. **Download** the [latest release](https://github.com/paulm981/Submarine/releases/latest) (on Windows, [`Submarine-windows-x64-setup.exe`](https://github.com/paulm981/Submarine/releases/latest/download/Submarine-windows-x64-setup.exe); see [Install](#install)). Releases, updates and issues for this fork live here.
+> **This is a fork.** [paulm981/Submarine](https://github.com/paulm981/Submarine) builds on [Submarine](https://github.com/sinaxhpm/submarine) by Sina. It adds what a team needs to run a large, shared set of servers from one SSH client that works the same on Windows, macOS and Linux: AI tools that can work on your servers without ever getting a key, files pushed to or pulled from many servers at once, sessions that survive a dropped connection, and an easy way in for anyone coming from MobaXterm, Termius, PuTTY or an OpenSSH config. **Download** the [latest release](https://github.com/paulm981/Submarine/releases/latest) (on Windows, [`Submarine-windows-x64-setup.exe`](https://github.com/paulm981/Submarine/releases/latest/download/Submarine-windows-x64-setup.exe); see [Install](#install)). Releases, updates and issues for this fork live here.
 
 ## What this fork adds
 
@@ -93,7 +93,7 @@
 - **Ping** a server from its right-click menu, while it reboots, say: a small panel shows when it stopped answering, when it came back, and when its port takes a connection again.
 
 **Bring your sessions with you**
-- **Session import that keeps your setup**: from MobaXterm, nested folders, saved logins, jump hosts and their keys, and startup commands such as `dzdo su -` come over as they were. Remote Desktop sessions come in as RDP servers, without their saved login. A result screen says what came in. PuTTY and OpenSSH config imports are there too.
+- **Session import that keeps your setup**: from MobaXterm, nested folders, saved logins, jump hosts and their keys, and startup commands such as `dzdo su -` come over as they were. Remote Desktop sessions come in as RDP servers, without their saved login. A result screen says what came in. PuTTY and OpenSSH config imports are there too, and **From Termius** reads the hosts from the Termius app on this computer, with their keys, folders, proxies, port forwards and snippets.
 
 **Root when you need it**
 - **SFTP root mode, Info panel actions and Docker as root** through `sudo` or `dzdo` (Centrify / Delinea): without a password where the server allows it, including servers that only allow `dzdo su -`, and with csh or tcsh logins. A password you type goes only to sudo or dzdo, and a wrong one costs a single failed attempt, so it can't lock your account.
@@ -141,7 +141,7 @@ The original project's README follows.
 - **Native and cross-platform** — Windows, macOS (one app for Apple Silicon and Intel), Linux (`.deb` / `.rpm` / Arch / AppImage) and Android, with iPhone and iPad builds for the App Store, and the same encrypted vault on all of them
 - **Encrypted profiles** — Argon2id + AES-256-GCM on your device; open a profile with **Windows Hello** or an **Android fingerprint** if you turn that on
 - **Optional cloud sync** — records are encrypted before upload; use the hosted server, or [point Submarine at your own](#cloud-sync-optional)
-- **Import from anywhere** — PuTTY `.reg`, MobaXterm `.mxtsessions`, OpenSSH config and Submarine JSON exports
+- **Import from anywhere** — Termius (straight from the app on your computer), PuTTY `.reg`, MobaXterm `.mxtsessions`, FileZilla, OpenSSH config and Submarine JSON exports
 - **Honest about risk** — Telnet, plain FTP and plain VNC are labelled *not encrypted*, and the built-in RDP client is marked *experimental*
 
 ## Screenshots
@@ -270,7 +270,8 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 - **Five server types**: SSH, FTP and FTPS, Telnet, VNC and RDP — one list, one vault
 - **Cards or a list**: each server shows its kind of connection, its login and port, and a dot when its tab is open
 - **Jump hosts and proxies** per server: another saved server as a jump host (reached through its own proxy, if it has one), or a SOCKS5 or HTTP proxy
-- **Import** from PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
+- **Import** from Termius, PuTTY `.reg`, MobaXterm `.mxtsessions`, an OpenSSH config, or a Submarine JSON export; **generate a key** right from the server form
+- **Import from Termius**: Termius has no export, so Submarine reads the hosts from the Termius app on your computer (Windows, macOS, Linux) with their logins, passwords, keys, groups (as folders), proxies and port forwards (saved stopped), plus the host keys Termius already trusts and your snippets (into the Library), using the key Termius keeps in your system's keychain; nothing is written anywhere but your encrypted vault. On a phone, or from the Mac App Store version, paste a CSV in Termius's import-template columns instead
 - **Quick connect** for a host you haven't saved yet — it is added to your root folder (with what you typed, password or key included), so remove it afterwards if you don't want it kept
 - **At startup**: a server's tab can open and connect when you unlock the profile (SSH servers), or open and wait for you to press **Connect** (any kind of server)
 - **Per-server notes** and **per-server commands** (or commands for all servers); a command can be **secret** (hidden until you show it, and run, never pasted) and carry **tags**

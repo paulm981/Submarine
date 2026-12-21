@@ -34,8 +34,7 @@ export type ServerFormNode = {
 export type ImportedHostExtra = {
   // Unique within one parse, as names can repeat: MobaXterm's folder and
   // name, else the row's place in the list. Empty means host_alias is.
-  key?: string;
-  folder?: string[];
+  row?: string;
   // MobaXterm saved login (`[name]` as the user): becomes a shared Login.
   credential?: string | null;
   run_on_connect?: string | null;
@@ -57,9 +56,26 @@ export type ImportedHost = {
   identity_file: string | null;
   proxy_jump: string | null;
   // FileZilla's site list: an FTP site's kind, and the password it kept.
-  protocol?: FtpProtocol;
+  // Termius: a telnet host.
+  protocol?: FtpProtocol | "telnet";
   password?: string;
+  // The original project's Termius fields (#351): folders, a key kept with
+  // the host, a proxy, port forwards, host keys.
+  identity_passphrase?: string;
+  folder?: string[];
+  key?: ImportedKeyText;
+  proxy?: { kind: "socks5" | "http"; host: string; port: number };
+  proxy_left_out?: string;
+  tunnels?: { kind: "L" | "R" | "D"; local: string; remote: string; name?: string }[];
+  host_keys?: string[];
 } & ImportedHostExtra;
+
+/** A key that came with a host as text (Termius keeps its keys in its own
+ *  data). Put in the vault with `import_ssh_key_text`; only its id goes on. */
+export type ImportedKeyText = { name: string; private_key: string; public_key: string; passphrase: string | null };
+
+/** A Termius snippet, for the Library (`import_commands`). */
+export type ImportedSnippet = { name: string; script: string };
 
 // What `parse_client_import` hands back: the hosts, and a line about the
 // sessions it can't import (MobaXterm VNC, serial…).
@@ -79,6 +95,8 @@ export type ImportReport = {
   multi_hop: string[];
   rdp_added: number;
   rdp_skipped: string[];
+  // A proxy or port forwards a server came without, and why.
+  left_out: string[];
 };
 
 // What `import_ssh_key_file` hands back after putting a key file in the vault
@@ -89,9 +107,6 @@ export type ImportedSshKey = {
   reused: boolean;
   encrypted: boolean;
 };
-
-/** An import row's key in the picked set, in place of its host_alias. */
-export const rowKey = (h: ImportedHost) => h.key || h.host_alias;
 
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 

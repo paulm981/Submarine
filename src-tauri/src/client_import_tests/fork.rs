@@ -98,7 +98,7 @@ fn ssh_config_import_reads_settings_as_openssh_does() {
     );
     let names: Vec<&str> = hosts.iter().map(|h| h.host_alias.as_str()).collect();
     assert_eq!(names, vec!["web1", "web2", "db"], "no wildcard host, and web1 once");
-    let keys: Vec<&str> = hosts.iter().map(|h| h.key.as_str()).collect();
+    let keys: Vec<&str> = hosts.iter().map(|h| h.row.as_str()).collect();
     assert_eq!(keys, vec!["0", "1", "2"]);
     let web1 = &hosts[0];
     assert_eq!(web1.hostname, "web.example", "the first HostName wins");
@@ -200,7 +200,7 @@ fn putty_import_takes_ssh_and_telnet_and_counts_the_rest() {
     ]
     .concat();
     let hosts = parse_client_hosts(text.clone()).unwrap();
-    let keys: Vec<&str> = hosts.iter().map(|h| h.key.as_str()).collect();
+    let keys: Vec<&str> = hosts.iter().map(|h| h.row.as_str()).collect();
     assert_eq!(keys, vec!["0", "1", "2"], "each row has a key of its own");
     let got: Vec<(&str, &str, u16, bool)> = hosts.iter().map(|h| (h.host_alias.as_str(), h.hostname.as_str(), h.port, h.telnet)).collect();
     assert_eq!(

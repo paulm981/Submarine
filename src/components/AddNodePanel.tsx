@@ -19,7 +19,7 @@ import { SerialLineFields, SerialPortField } from "./SerialOptionFields";
 import { StartFolderFields } from "./StartFolderFields";
 import { DEFAULT_SERIAL, type SerialSettings } from "../util/serialSettings";
 import { DEFAULT_VNC_OPTIONS, normalizeVncOptions, type VncOptions } from "../util/vncOptions";
-import { IS_ANDROID, IS_IOS, IS_MOBILE, IS_WINDOWS } from "../util/platform";
+import { IS_ANDROID, IS_IOS, IS_MAC, IS_MOBILE, IS_WINDOWS } from "../util/platform";
 import { LookFields } from "./LookPicker";
 import { PROTOCOL_ICON, protocolOf } from "../util/serverLook";
 import { USUAL_PORTS, isFtp, type FtpProtocol, type ServerProtocol } from "../util/serverProtocol";
@@ -70,7 +70,8 @@ function PatternListInput({ value, onChange, placeholder, title }: { value: stri
 // Shape returned by the `parse_ssh_config` backend command. One entry per
 // non-wildcard alias resolved from the user's OpenSSH config. FileZilla's site
 // list (read_filezilla_sites, or pasted) adds FTP sites (`protocol`) and the
-// passwords FileZilla kept.
+// passwords FileZilla kept. Termius (read_termius_hosts, or a pasted CSV) adds
+// folders (its groups), keys kept with the hosts, proxies and telnet hosts.
 type ImportedHost = {
   host_alias: string;
   hostname: string;
@@ -78,13 +79,30 @@ type ImportedHost = {
   user: string;
   identity_file: string | null;
   proxy_jump: string | null;
-  protocol?: FtpProtocol;
+  protocol?: FtpProtocol | "telnet";
   password?: string;
+  // The identity_file key's passphrase, when the list has it.
+  identity_passphrase?: string;
+  // Folder names, outermost first.
+  folder?: string[];
+  key?: { name: string; private_key: string; public_key: string; passphrase: string | null };
+  proxy?: { kind: "socks5" | "http"; host: string; port: number };
+  // A proxy of a kind Submarine has none of (e.g. "socks4").
+  proxy_left_out?: string;
+  // Port forwards (Termius's rules), saved with the server, stopped.
+  tunnels?: { kind: "L" | "R" | "D"; local: string; remote: string; name?: string }[];
+  // Host keys the source trusts for this host and port ("type base64").
+  host_keys?: string[];
 } & Fork.ImportedHostExtra;
+
+// A Termius snippet, for the Library.
+type ImportedSnippet = { name: string; script: string };
 
 // The kind a row says it is, for its badge.
 const importKind = (h: ImportedHost) =>
-  h.protocol === "ftp" ? "FTP" : h.protocol ? "FTPS" : "SSH";
+  h.protocol === "telnet" ? "Telnet" : h.protocol === "ftp" ? "FTP" : h.protocol ? "FTPS" : "SSH";
+
+type ImportSource = "ssh" | "filezilla" | "termius" | "paste";
 
 // What `import_ssh_key_file` hands back after putting a key file in the vault.
 type ImportedSshKey = {
@@ -200,15 +218,24 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   const [importLoading, setImportLoading] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  // Separate from importError: the import worked, there's just something the
+  // user has to follow up on (a key that still needs its passphrase).
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const forkImport = Fork.useImportResult();
   const [importHosts, setImportHosts] = useState<ImportedHost[]>([]);
-  const [importSelected, setImportSelected] = useState<Set<string>>(new Set());
+  // Rows by their place in the list: two hosts may share a name (Termius
+  // keeps a "web" in more than one group).
+  const [importSelected, setImportSelected] = useState<Set<number>>(new Set());
   // Source selector for the import modal. `ssh` = the on-disk OpenSSH
   // config (desktop only); `paste` = a text blob pasted from PuTTY /
   // MobaXterm / a JSON export — parsed by the auto-detecting Rust
   // command so the user doesn't have to say which client it came from.
-  const [importSource, setImportSource] = useState<"ssh" | "filezilla" | "paste">("ssh");
+  const [importSource, setImportSource] = useState<ImportSource>("ssh");
   const [importPasteText, setImportPasteText] = useState("");
+  // Termius's snippets, and whether they go to the Library with the import.
+  const [importSnippets, setImportSnippets] = useState<ImportedSnippet[]>([]);
+  const [importSnippetsOn, setImportSnippetsOn] = useState(true);
+  const snippetsWanted = importSnippetsOn && importSnippets.length > 0;
 
   // Open the picker: fetch fresh from ~/.ssh/config every time so users who
   // edit the file between imports see current contents. We keep the modal
@@ -218,6 +245,29 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // most common source on desktop. If it errors (Android, no config file,
   // permissions), the user just switches to the "Paste" tab and drops in
   // their PuTTY/MobaXterm/JSON export instead.
+  // The read in flight. One that ends after the user moved to another tab or
+  // closed the dialog (Termius's waits for the macOS keychain's question)
+  // mustn't fill the list with its hosts.
+  const importRead = useRef(0);
+  const loadImport = async (read: () => Promise<{ hosts: ImportedHost[]; snippets?: ImportedSnippet[]; error?: string; notice?: string }>) => {
+    const mine = ++importRead.current;
+    setImportLoading(true);
+    setImportSnippets([]);
+    setImportSnippetsOn(true);
+    try {
+      const got = await read();
+      if (mine !== importRead.current) return;
+      setImportHosts(got.hosts);
+      setImportSnippets(got.snippets ?? []);
+      if (got.error) setImportError(got.error);
+      if (got.notice) setImportNotice(got.notice);
+    } catch (e: any) {
+      if (mine === importRead.current) setImportError(typeof e === "string" ? e : (e?.message || String(e)));
+    } finally {
+      if (mine === importRead.current) setImportLoading(false);
+    }
+  };
+
   const openImportModal = async () => {
     setImportOpen(true);
     setImportSource("ssh");
@@ -226,58 +276,59 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     forkImport.setSkipped(null);
     setImportHosts([]);
     setImportSelected(new Set());
-    setImportLoading(true);
-    try {
-      const hosts = await invoke<ImportedHost[]>("parse_ssh_config", { path: null });
-      setImportHosts(hosts);
-    } catch (e: any) {
-      setImportError(typeof e === "string" ? e : (e?.message || String(e)));
-    } finally {
-      setImportLoading(false);
-    }
+    await loadImport(async () => ({ hosts: await invoke<ImportedHost[]>("parse_ssh_config", { path: null }) }));
   };
 
   // Parse whatever's in the textarea. Rust auto-detects the format so we
   // don't need three separate importers here.
   const parsePastedImport = async (text: string = importPasteText) => {
-    setImportLoading(true);
     setImportError(null);
     forkImport.setSkipped(null);
     setImportHosts([]);
     setImportSelected(new Set());
-    try {
-      await Fork.parseClientImport(text, setImportHosts, forkImport.setSkipped);
-    } catch (e: any) {
-      setImportError(typeof e === "string" ? e : (e?.message || String(e)));
-    } finally {
-      setImportLoading(false);
-    }
+    await loadImport(async () => ({ hosts: await Fork.parseClientImport(text, forkImport.setSkipped) }));
   };
 
-  const switchImportSource = async (next: "ssh" | "filezilla" | "paste") => {
+  // Termius's own data on this computer (its key may need the keychain's OK
+  // on macOS, which this waits for).
+  const readTermius = async () => {
+    const read = await invoke<{ hosts: ImportedHost[]; snippets: ImportedSnippet[]; skipped: number; damaged: boolean }>("read_termius_hosts");
+    if (read.hosts.length === 0 && read.snippets.length === 0) return { hosts: [], error: t("No hosts to import from Termius.") };
+    const notice = read.skipped > 0
+      ? tn(read.skipped, "{count} host couldn't be read from Termius and isn't listed.", "{count} hosts couldn't be read from Termius and aren't listed.")
+      : read.damaged
+        ? t("Part of Termius's data couldn't be read, so a host may be missing. Quit Termius and try again.")
+        : undefined;
+    return { hosts: read.hosts, snippets: read.snippets, notice };
+  };
+
+  const switchImportSource = async (next: ImportSource) => {
     if (importBusy || importSource === next) return;
     setImportSource(next);
     setImportError(null);
     forkImport.setSkipped(null);
     setImportHosts([]);
     setImportSelected(new Set());
-    if (next === "ssh" || next === "filezilla") {
-      setImportLoading(true);
-      try {
-        const hosts = next === "ssh"
+    if (next === "termius") {
+      await loadImport(readTermius);
+    } else if (next === "ssh" || next === "filezilla") {
+      await loadImport(async () => ({
+        hosts: next === "ssh"
           ? await invoke<ImportedHost[]>("parse_ssh_config", { path: null })
-          : await invoke<ImportedHost[]>("read_filezilla_sites");
-        setImportHosts(hosts);
-      } catch (e: any) {
-        setImportError(typeof e === "string" ? e : (e?.message || String(e)));
-      } finally {
-        setImportLoading(false);
-      }
+          : await invoke<ImportedHost[]>("read_filezilla_sites"),
+      }));
+    } else {
+      // The paste tab reads nothing until asked: a read still going is dropped.
+      importRead.current++;
+      setImportLoading(false);
+      setImportSnippets([]);
     }
   };
 
   const closeImportModal = () => {
     if (importBusy) return;
+    importRead.current++;
+    setImportLoading(false);
     setImportOpen(false);
     setImportError(null);
     forkImport.setSkipped(null);
@@ -285,31 +336,49 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     setImportHosts([]);
     setImportSelected(new Set());
     setImportPasteText("");
+    setImportSnippets([]);
   };
   const importBackdrop = useBackdropClose(closeImportModal);
+
+  // Termius's snippets go to the Library with the import, unless unticked.
+  const snippetsLine = (
+    <label className="mb-2 px-1 flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+      <input
+        type="checkbox"
+        checked={importSnippetsOn}
+        onChange={(e) => setImportSnippetsOn(e.target.checked)}
+        disabled={importBusy}
+        className="accent-primary shrink-0"
+      />
+      <span>
+        {tn(importSnippets.length, "Also add Termius's {count} snippet to the Library", "Also add Termius's {count} snippets to the Library")}
+      </span>
+    </label>
+  );
 
   const toggleSelectAll = () => {
     if (importSelected.size === importHosts.length) {
       setImportSelected(new Set());
     } else {
-      setImportSelected(new Set(importHosts.map(Fork.rowKey)));
+      setImportSelected(new Set(importHosts.map((_, i) => i)));
     }
   };
 
-  const toggleOne = (alias: string) => {
+  const toggleOne = (row: number) => {
     setImportSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(alias)) next.delete(alias);
-      else next.add(alias);
+      if (next.has(row)) next.delete(row);
+      else next.add(row);
       return next;
     });
   };
 
   const importSelectedHosts = async () => {
-    if (importSelected.size === 0 || importBusy) return;
+    if ((importSelected.size === 0 && !snippetsWanted) || importBusy) return;
     setImportBusy(true);
     setImportError(null);
-    const picked = importHosts.filter((h) => importSelected.has(Fork.rowKey(h)));
+    setImportNotice(null);
+    const picked = importHosts.filter((_, i) => importSelected.has(i));
     // Several hosts routinely point at the same `~/.ssh/id_ed25519`. The Rust
     // side already dedupes by key content, but caching here means one read and
     // one vault write for the whole batch instead of one per host. `null`
@@ -320,13 +389,14 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
     // to everyone it's shared with: ask first. The safe answer (Escape, or
     // the focused button) imports the hosts without them.
     const keyFiles = [
-      ...new Set(picked.flatMap((h) => [h.identity_file, h.jump_identity_file]).filter((p): p is string => !!p)),
+      ...new Set(picked.flatMap((h) => [h.key ? null : h.identity_file, h.jump_identity_file]).filter((p): p is string => !!p)),
+      ...new Set(picked.filter((h) => h.key && h.protocol !== "telnet").map((h) => h.key!.name)),
     ];
     let withKeys = true;
-    // FileZilla's site list keeps passwords: in a shared profile they would go
-    // to everyone it's shared with, so they are asked about too. The safe
-    // answer leaves them out (each server asks when connecting).
-    const withPasswordsAsked = importHosts.some((h) => importSelected.has(h.host_alias) && h.password);
+    // FileZilla's site list and Termius keep passwords: in a shared profile
+    // they would go to everyone it's shared with, so they are asked about
+    // too. The safe answer leaves them out (each server asks when connecting).
+    const withPasswordsAsked = picked.some((h) => h.password);
     const sharedProfile = keyFiles.length > 0 || withPasswordsAsked
       ? await invoke<{ current: string | null }>("share_key_state").then((s) => !!s.current).catch(() => false)
       : false;
@@ -357,7 +427,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
         });
       }
     }
-    await Fork.importPicked({ picked, withKeys, withPasswords, keysByPath, setImportBusy, setImportError, setImportDone: forkImport.setDone, refreshServers, refreshFolders, refreshCredentials, refreshSshKeys, onImported });
+    await Fork.importPicked({ picked, snippets: snippetsWanted ? importSnippets : [], withKeys, withPasswords, keysByPath, setImportBusy, setImportError, setImportDone: forkImport.setDone, refreshServers, refreshFolders, refreshCredentials, refreshSshKeys, onImported });
   };
 
   // Browse to a key on disk and select it on this server in one step. The key
@@ -470,15 +540,17 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 Available on Android now that the modal supports a "Paste
                 PuTTY / MobaXterm / JSON" source that doesn't need a local
                 ~/.ssh/config. The SSH-config tab still errors gracefully
-                there — the user just picks the paste tab. */}
+                there — the user just picks the paste tab. It says
+                "Import servers": the dialog reads Termius, FileZilla and
+                pasted exports too, not only ~/.ssh/config. */}
             {!isEditMode && (isSsh || ftp) && (
               <button
                 onClick={openImportModal}
-                title={t("Import from MobaXterm, PuTTY, ~/.ssh/config or JSON")}
+                title={t("Import servers")}
                 className="h-8 px-2.5 flex items-center gap-1.5 text-[11px] font-bold text-primary bg-primary/10 border border-primary/30 hover:bg-primary/20 rounded-xl transition-all"
               >
                 <Download size={12} />
-                <span className="hidden sm:inline">{t("Import sessions")}</span>
+                <span className="hidden sm:inline">{t("Import servers")}</span>
                 <span className="sm:hidden">{t("Import")}</span>
               </button>
             )}
@@ -1487,18 +1559,21 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </button>
             </div>
 
-            {/* Source selector — two ways to feed hosts in:
-                    ssh    → parse the local OpenSSH config (desktop only)
-                    paste  → drop text from PuTTY, MobaXterm, or a JSON
-                             export; Rust auto-detects the format so the
-                             user doesn't need to say which client it came
-                             from. */}
+            {/* Source selector — the ways to feed hosts in:
+                    ssh       → parse the local OpenSSH config (desktop only)
+                    filezilla → FileZilla's site list on this computer
+                    termius   → Termius's own data on this computer
+                    paste     → drop text from PuTTY, MobaXterm, FileZilla,
+                                a Termius CSV or a JSON export; Rust
+                                auto-detects the format so the user doesn't
+                                need to say which client it came from.
+                Each label stays on one line; the row wraps when it's narrow. */}
             {!forkImport.done && (
-            <div className="px-4 py-2 border-b border-white/5 flex items-center gap-1 shrink-0">
+            <div className="px-4 py-2 border-b border-white/5 flex flex-wrap items-center gap-1 shrink-0">
               <button
                 onClick={() => switchImportSource("ssh")}
                 disabled={importBusy}
-                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold transition-all ${
+                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
                   importSource === "ssh"
                     ? "bg-primary/10 text-primary border border-primary/30"
                     : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
@@ -1510,7 +1585,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <button
                   onClick={() => switchImportSource("filezilla")}
                   disabled={importBusy}
-                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold transition-all ${
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
                     importSource === "filezilla"
                       ? "bg-primary/10 text-primary border border-primary/30"
                       : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
@@ -1519,16 +1594,29 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   {t("From FileZilla")}
                 </button>
               )}
+              {!IS_MOBILE && (
+                <button
+                  onClick={() => switchImportSource("termius")}
+                  disabled={importBusy}
+                  className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
+                    importSource === "termius"
+                      ? "bg-primary/10 text-primary border border-primary/30"
+                      : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {t("From Termius")}
+                </button>
+              )}
               <button
                 onClick={() => switchImportSource("paste")}
                 disabled={importBusy}
-                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold transition-all ${
+                className={`h-7 px-3 rounded-lg text-[11.5px] font-semibold whitespace-nowrap transition-all ${
                   importSource === "paste"
                     ? "bg-primary/10 text-primary border border-primary/30"
                     : "text-zinc-400 border border-white/5 hover:text-white hover:bg-white/[0.04]"
                 }`}
               >
-                {t("Paste PuTTY / MobaXterm / JSON")}
+                {t("Paste an export")}
               </button>
             </div>
             )}
@@ -1553,6 +1641,10 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                       <li>{tx("{filezilla} — File → Export in FileZilla (or its {file}): open it, paste.", {
                         filezilla: <b className="text-zinc-300">FileZilla</b>,
                         file: <code className="text-zinc-300">sitemanager.xml</code>,
+                      })}</li>
+                      <li>{tx("{termius} — a CSV with the columns of Termius's import template ({columns}), as the Termius export tools write it.", {
+                        termius: <b className="text-zinc-300">Termius</b>,
+                        columns: <code className="text-zinc-300">Groups, Label, Hostname/IP, Port, Username, Password</code>,
                       })}</li>
                       <li>{tx("{json} — an array of {shape} or Termius-style {termius}.", {
                         json: <b className="text-zinc-300">JSON</b>,
@@ -1583,7 +1675,19 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
 
               {importLoading && (
                 <div className="p-6 text-center text-[12px] text-zinc-400">
-                  {importSource === "ssh" ? t("Reading ~/.ssh/config…") : importSource === "filezilla" ? t("Reading FileZilla's site list…") : t("Parsing pasted text…")}
+                  {importSource === "ssh"
+                    ? t("Reading ~/.ssh/config…")
+                    : importSource === "filezilla"
+                      ? t("Reading FileZilla's site list…")
+                      : importSource === "termius"
+                        ? t("Reading Termius…")
+                        : t("Parsing pasted text…")}
+                  {/* Another app's keychain item: macOS asks the user first. */}
+                  {importSource === "termius" && IS_MAC && (
+                    <div className="mt-1.5 text-[11px] text-zinc-500">
+                      {t("macOS may ask to let Submarine use Termius's key in your keychain.")}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1598,6 +1702,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   {t("No importable hosts found in ~/.ssh/config.")}
                 </div>
               )}
+
+              {!importLoading && importHosts.length === 0 && importSnippets.length > 0 && snippetsLine}
 
               {!importLoading && importHosts.length > 0 && (
                 <>
@@ -1618,12 +1724,16 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     </span>
                   </div>
 
+                  {importSnippets.length > 0 && snippetsLine}
+
                   <div className="space-y-1.5">
-                    {importHosts.map((h) => {
-                      const isSel = importSelected.has(Fork.rowKey(h));
+                    {importHosts.map((h, row) => {
+                      const isSel = importSelected.has(row);
+                      // Plain-text protocols get the amber badge (FTP, telnet).
+                      const plain = h.protocol === "ftp" || h.protocol === "telnet";
                       return (
                         <label
-                          key={Fork.rowKey(h)}
+                          key={row}
                           className={`flex items-start gap-3 p-2.5 rounded-lg border cursor-pointer transition-all ${
                             isSel
                               ? "bg-primary/10 border-primary/40"
@@ -1633,7 +1743,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                           <input
                             type="checkbox"
                             checked={isSel}
-                            onChange={() => toggleOne(Fork.rowKey(h))}
+                            onChange={() => toggleOne(row)}
                             className="mt-0.5 accent-primary shrink-0"
                           />
                           <div className="flex-1 min-w-0">
@@ -1641,8 +1751,13 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                               <Fork.HostBadges h={h} />
                               <span className="text-[12.5px] font-bold text-white truncate">{h.host_alias}</span>
                               {h.protocol && (
-                                <span className={`shrink-0 px-1 rounded text-[9px] font-bold tracking-wider leading-[14px] border ${h.protocol === "ftp" ? "text-amber-300 bg-amber-500/10 border-amber-500/20" : "text-teal-300 bg-teal-500/10 border-teal-500/20"}`}>
+                                <span className={`shrink-0 px-1 rounded text-[9px] font-bold tracking-wider leading-[14px] border ${plain ? "text-amber-300 bg-amber-500/10 border-amber-500/20" : "text-teal-300 bg-teal-500/10 border-teal-500/20"}`}>
                                   {importKind(h)}
+                                </span>
+                              )}
+                              {h.folder && h.folder.length > 0 && (
+                                <span className="ml-auto shrink min-w-0 truncate text-[10.5px] text-zinc-500" title={h.folder.join(" / ")}>
+                                  {h.folder.join(" / ")}
                                 </span>
                               )}
                             </div>
@@ -1650,6 +1765,19 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                               {h.user ? `${h.user}@` : ""}{h.hostname}:{h.port}
                               {h.password && <span className="ml-2 font-sans text-zinc-500">{t("with password")}</span>}
                             </div>
+                            {(h.identity_file || h.key || h.proxy_jump || h.proxy || h.proxy_left_out || (h.tunnels && h.tunnels.length > 0)) && (
+                              <div className="mt-0.5 text-[10.5px] text-zinc-600 truncate">
+                                {(h.identity_file || h.key) && <span className="mr-2">{t("key: {file}", { file: h.key ? h.key.name : (h.identity_file ?? "") })}</span>}
+                                {h.proxy_jump && <span className="mr-2">{t("jump: {host}", { host: h.proxy_jump })}</span>}
+                                {h.tunnels && h.tunnels.length > 0 && (
+                                  <span className="mr-2">{tn(h.tunnels.length, "{count} forward", "{count} forwards")}</span>
+                                )}
+                                {h.proxy && <span className="mr-2">{t("proxy: {proxy}", { proxy: `${h.proxy.kind.toUpperCase()} ${h.proxy.host}:${h.proxy.port}` })}</span>}
+                                {h.proxy_left_out && (
+                                  <span className="text-amber-300/80">{t("{kind} proxy not imported", { kind: h.proxy_left_out.toUpperCase() })}</span>
+                                )}
+                              </div>
+                            )}
                             <Fork.HostDetails h={h} />
                           </div>
                         </label>
@@ -1660,6 +1788,12 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   {importError && importHosts.length > 0 && (
                     <div className="mt-3 p-2 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400 text-[11px] font-mono">
                       {importError}
+                    </div>
+                  )}
+
+                  {importNotice && (
+                    <div className="mt-3 p-2 bg-amber-500/10 border border-amber-500/20 rounded-lg text-amber-300 text-[11px]">
+                      {importNotice}
                     </div>
                   )}
 
@@ -1681,11 +1815,15 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </button>
               <button
                 onClick={importSelectedHosts}
-                disabled={importBusy || importSelected.size === 0 || importLoading}
+                disabled={importBusy || (importSelected.size === 0 && !snippetsWanted) || importLoading}
                 className="px-3 h-8 rounded-lg text-[12px] font-semibold bg-primary/15 border border-primary/40 text-primary hover:bg-primary/25 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5"
               >
                 <Download size={11} />
-                {importBusy ? t("Importing…") : t("Import {count} selected", { count: importSelected.size })}
+                {importBusy
+                  ? t("Importing…")
+                  : importSelected.size === 0 && snippetsWanted
+                    ? t("Import the snippets")
+                    : t("Import {count} selected", { count: importSelected.size })}
               </button>
               </>)}
             </div>

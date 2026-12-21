@@ -65,6 +65,7 @@ mod folder_copy;
 mod folder_access;
 mod ai;
 mod gateway;
+mod termius;
 // The fork's own modules, each in a file of its own (#136, #163).
 mod local_open; mod host_import; mod rdp_links; mod highlight; mod server_os; mod local_term; mod tree_moves; mod multiexec; mod store_sync;
 mod applog; mod term_output; mod diagnose; mod jump_gone; mod ping; mod hop_policy; mod ai_tabs; mod trust_policy; mod secret_policy; mod jump_pool;
@@ -27673,7 +27674,7 @@ fn parse_client_hosts(text: String) -> Result<Vec<ImportedHost>, String> {
             let proxy_jump = get_str(&["proxy_jump", "proxyJump", "jump"]);
             out.push(ImportedHost {
                 // Names may repeat: the picker keys rows by this.
-                key: i.to_string(),
+                row: i.to_string(),
                 host_alias: alias,
                 hostname,
                 port,
@@ -27694,7 +27695,12 @@ fn parse_client_hosts(text: String) -> Result<Vec<ImportedHost>, String> {
         return parse_putty_reg(trimmed);
     }
 
-    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, or FileZilla's site list.".into())
+    // ── A CSV with a header row (a Termius CSV and the like).
+    if let Some(hosts) = termius::parse_csv(trimmed) {
+        return hosts;
+    }
+
+    Err("Unrecognised format — paste a JSON array, a PuTTY .reg export, a MobaXterm .mxtsessions block, FileZilla's site list, or a CSV such as Termius's.".into())
 }
 
 /// PuTTY registry keys with special characters (space, backslash, non-
@@ -27890,7 +27896,7 @@ mod client_import_tests {
         text.push_str("\r\n");
         text.push_str(&session("web", 109, "0%c.example%22%u%%-1%-1%%%%%0%0%0%%%-1"));
         let hosts = parse_client_hosts(text).unwrap();
-        let rows: Vec<(&str, String, &str)> = hosts.iter().map(|h| (h.host_alias.as_str(), h.folder.join("/"), h.key.as_str())).collect();
+        let rows: Vec<(&str, String, &str)> = hosts.iter().map(|h| (h.host_alias.as_str(), h.folder.as_deref().unwrap_or_default().join("/"), h.row.as_str())).collect();
         assert_eq!(
             rows,
             vec![
@@ -28011,7 +28017,7 @@ mod client_import_tests {
     #[test]
     fn json_arrays_still_import() {
         let hosts = parse_client_hosts("\n  [ {\"name\": \"box\", \"host\": \"j.example\", \"port\": 2200, \"user\": \"u\"}, {\"name\": \"box\", \"host\": \"k.example\"} ]".into()).unwrap();
-        assert_eq!((hosts[0].key.as_str(), hosts[1].key.as_str()), ("0", "1"), "two rows called box keep keys of their own");
+        assert_eq!((hosts[0].row.as_str(), hosts[1].row.as_str()), ("0", "1"), "two rows called box keep keys of their own");
         assert_eq!((hosts[0].host_alias.as_str(), hosts[0].hostname.as_str(), hosts[0].port), ("box", "j.example", 2200));
         let err = parse_client_hosts("[ {\"name\": ".into()).err().expect("broken JSON must be refused");
         assert!(err.starts_with("JSON parse failed"), "{err}");
@@ -29963,7 +29969,7 @@ pub fn run() {
             shell_sync_probe, shell_sync_preview, shell_sync_push,
             add_credential, edit_credential, delete_credential,
             add_ssh_key, edit_ssh_key, delete_ssh_key,
-            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file, import_commands, set_commands_tags, save_commands_file,
+            pick_ssh_key_file, read_ssh_key_file, import_ssh_key_file, import_ssh_key_text, import_commands, set_commands_tags, save_commands_file,
             initiate_connection, verify_fingerprint_response, submit_kbi_response, kbi_save_choice, disconnect_session, set_use_ssh_config, set_use_ssh_agent,
             initiate_rdp, rdp_open_again, rdp_builtin_open, rdp_builtin_input, rdp_builtin_paste, rdp_builtin_paste_key, rdp_builtin_paste_files, rdp_builtin_fetch_files, rdp_builtin_stop_files, rdp_builtin_files_mark,
             rdp_builtin_files_to_clipboard, rdp_builtin_resize, rdp_builtin_shown, rdp_builtin_close, rdp_share_drives,
@@ -30005,6 +30011,7 @@ pub fn run() {
             parse_ssh_config,
             parse_client_import,
             read_filezilla_sites,
+            read_termius_hosts,
             sftp_list_dir, sftp_create_dir, sftp_remove_file, sftp_remove_dir,
             sftp_rename, sftp_set_permissions, sftp_set_owner, sftp_stat,
             sftp_download_file, sftp_download_dir, sftp_upload_file, sftp_upload_dir, sftp_cancel_transfer, sftp_batch_limits, sftp_open_remote_file,
