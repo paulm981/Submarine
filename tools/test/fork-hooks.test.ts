@@ -36,7 +36,7 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
     imports: ["./fork/desktop"],
     uses: [
       "Fork.readForkSettings", "Fork.writeForkSettings", "Fork.useServerLooks", "Fork.useHighlightRules", "Fork.useHeldActions",
-      "Fork.useLiveEditKept", "Fork.useBroadcastWall", "Fork.broadcastSwitch", "Fork.useWouldEnd", "Fork.useOsBadges", "Fork.useCloseSessions", "Fork.useTabKeys", "Fork.useTabStrip",
+      "Fork.useLiveEditKept", "Fork.useBroadcastWall", "Fork.broadcastSwitch", "Fork.useWouldEnd", "Fork.useOsBadges", "Fork.useCloseSessions", "Fork.useTabKeys",
       "Fork.useJumpHostPick", "Fork.useSessionTree", "Fork.aiPaneViewOf", "Fork.saveServerLooks", "Fork.sessionPaneStyle",
       "Fork.tabMenuStyle", "Fork.tabDivider", "Fork.AppVersion", "Fork.HomeTab", "Fork.HomeView", "Fork.NewsDot",
       "Fork.TabAiMarker", "Fork.AllTabsButton", "Fork.AiTitleButtons", "Fork.TabMoveItems", "Fork.TabCloseItems",
@@ -86,6 +86,8 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
     uses: ["Fork.StoreStats", "Fork.useStoreSync", "Fork.StoreSection", "ownStore.read", "ownStore.store", "ownStore.cloudOn"], times: { "ownStore.store": 3, "ownStore.cloudOn": 2 },
   },
   { file: "src/components/ProfileSelectPage.tsx", imports: ["./StoreSync"] },
+  // A window of its own has no local-shell tab here (the original project's #444 isn't the fork's).
+  { file: "src/DetachedApp.tsx", imports: [], uses: ["const LocalSessionView = (_: Record<string, unknown>) => null"] },
   {
     file: "src/components/SessionView.tsx",
     // Everything of the fork's in a server's tab comes through src/fork/session:
@@ -109,15 +111,15 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
     // Everything of the fork's in a terminal comes through src/fork/terminal:
     // `Fork.…`, the state it keeps (`fork.…`) and its part of the xterm
     // (`forkTerm.…`).
-    imports: ["../fork/terminal"],
+    imports: ["../fork/terminal", "../fork/terminal/move"],
     uses: [
-      "Fork.TerminalProps", "Fork.broadcastWrite(terminalId", "Fork.fileMenuAt", "Fork.useTerminal", "Fork.rootOpened", "Fork.isRootHere", "Fork.schemeForServer", "Fork.savedPasswords",
+      "Fork.TerminalProps", "Fork.takeTerminalOutput", "Fork.broadcastWrite(terminalId", "Fork.fileMenuAt", "Fork.useTerminal", "Fork.rootOpened", "Fork.isRootHere", "Fork.schemeForServer", "Fork.savedPasswords",
       "Fork.xtermLook", "Fork.mountTerminal", "Fork.appHotkey", "if (!Fork.mayBeShortcut(ev)) return true", "Fork.pasteClean",
       "Fork.TerminalOverlay", "fork.write", "fork.commands.resize", "fork.commands.close", "fork.resetHighlight",
       "fork.outputChannel", "fork.rootInvoke", "fork.watchForShellReady", "fork.dockEl", "fork.onScreen",
       "forkTerm.startGpu", "forkTerm.openLocal", "forkTerm.output", "forkTerm.write", "forkTerm.applyLook",
       "forkTerm.register", "forkTerm.unmount", "forkTerm.dispose", "forkTerm.undock",
-    ], times: { "Fork.rootOpened": 4, "Fork.isRootHere": 2, "Fork.TerminalOverlay": 2, "fork.write": 2, "fork.commands.resize": 3, "fork.commands.close": 2, "fork.outputChannel": 8, "fork.rootInvoke": 4, "fork.watchForShellReady": 4, "fork.onScreen": 2 },
+    ], times: { "Fork.rootOpened": 4, "Fork.isRootHere": 2, "Fork.TerminalOverlay": 2, "fork.write": 2, "fork.commands.resize": 3, "fork.commands.close": 2, "fork.outputChannel": 9, "fork.rootInvoke": 4, "fork.watchForShellReady": 4, "fork.onScreen": 2 },
   },
   // Report this reply goes to the fork's GitHub, with the fork's words.
   { file: "src/components/ai/ChatPanel.tsx", imports: ["../../fork/feedback"], uses: ["...REPORT_REPLY_CONFIRM"] },

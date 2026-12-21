@@ -2472,7 +2472,7 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
   // the active terminal alone, and the split is back when there's room again.
   const splitOn = Fork.splitShown(splitTerminals, isCompact, activeTab);
   const panes = splitPanes(splitTerminals.map((_, i) => splitRatios[i] ?? 1));
-  const split = Fork.splitActions({ sessionId: session.id, splitOn, splitTerminals, setSplitTerminals, setSplitRatios, activeTab, setActiveTab, setTerminals, nextTerminalNumber, ownLogin: ownLoginDefault });
+  const split = Fork.splitActions({ sessionId: session.id, splitOn, splitTerminals, setSplitTerminals, setSplitRatios, activeTab, setActiveTab, setTerminals, nextTerminalNumber, ownLogin: ownLoginDefault, frontAway: terminals.some(x => x.id === activeTab && !!x.away) });
 
   // Connected State with Nested Tabs
   return (
@@ -2504,7 +2504,8 @@ const SessionViewImpl = ({ session, profile, displayName, onClose, addLog, onSta
           const isSplitPartner = !!(splitTerminals.includes(term.id) && !isFocusedHalf);
           const programTitle = oscTitlesRef.current.get(term.id);
           return (
-          <div key={term.id}
+          <div key={term.id} className={`group relative flex items-center ${termOut === term.id ? 'opacity-40' : ''}`}
+            onPointerDown={(e) => startTermDrag(e, term.id)}
             {...Fork.termTabProps(termReorder, term.id, termOut === term.id, (e) => startTermDrag(e, term.id))}
             onContextMenu={(e) => { e.preventDefault(); setTermMenu({ x: e.clientX, y: e.clientY, termId: term.id }); }}
             onDoubleClick={(e) => { setTermMenu({ x: e.clientX, y: e.clientY, termId: term.id }); setTermRename(term.id); }}

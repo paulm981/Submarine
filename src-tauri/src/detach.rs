@@ -339,6 +339,7 @@ pub fn destroyed(app: &AppHandle, label: &str) {
     if !is_detached(label) {
         return;
     }
+    crate::term_output::window_gone(label); // fork: its terminals' output goes home (#344)
     let lost = {
         let detach = app.state::<Detach>();
         let mut state = detach.state();

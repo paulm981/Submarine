@@ -2668,6 +2668,7 @@ function DesktopApp() {
                 if (!action) return;
                 e.preventDefault();
                 if (action === "closeTab") void closeTab(s.id, true);
+                else void detachTab(s.id, false);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -2815,7 +2816,7 @@ function DesktopApp() {
         </button>
       )}
       <Fork.AllTabsButton
-        show={isUnlocked} open={allTabsOpen} setOpen={setAllTabsOpen} sessions={sessions} label={tabLabel} statuses={sessionStatuses}
+        show={isUnlocked} open={allTabsOpen} setOpen={setAllTabsOpen} sessions={orderedSessions} label={tabLabel} statuses={sessionStatuses}
         waiting={promptSessions} activeView={activeView} onShow={(sid) => { setMergedSessionIds([]); setActiveView(sid); }} onClose={closeSessions}
       />
       </div>

@@ -56,6 +56,32 @@ const repoUrl = (r) => {
 
 // ── JavaScript packages ─────────────────────────────────────────────────────
 
+// The MIT licence, written out for a package that names it but ships no
+// licence file (as @xterm/addon-serialize doesn't).
+const MIT = (authors) =>
+  `MIT License\n\nCopyright (c) ${authors}\n\n` +
+  "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated " +
+  "documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation " +
+  "the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to " +
+  "permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\n" +
+  "The above copyright notice and this permission notice shall be included in all copies or substantial portions of " +
+  "the Software.\n\n" +
+  "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO " +
+  "THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE " +
+  "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, " +
+  "TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE " +
+  "SOFTWARE.";
+
+// A package's own licence files, or the MIT text with its authors when it
+// says MIT and ships none.
+function npmTexts(dir, license, pkg) {
+  const own = licenseFilesIn(dir);
+  if (own.length || license !== "MIT") return own.map(addText).filter(Boolean);
+  const who = (a) => (typeof a === "string" ? a.replace(/\s*<[^>]*>/, "") : a?.name) || "";
+  const authors = who(pkg.author) || `the ${pkg.name} authors`;
+  return [addText(MIT(authors))].filter(Boolean);
+}
+
 function npmPackages() {
   const lock = JSON.parse(readFileSync(join(ROOT, "package-lock.json"), "utf8"));
   const out = [];
@@ -75,7 +101,7 @@ function npmPackages() {
       version: pkg.version || entry.version || "",
       license,
       url: repoUrl(pkg.repository) || pkg.homepage || `https://www.npmjs.com/package/${pkg.name}`,
-      texts: licenseFilesIn(dir).map(addText).filter(Boolean),
+      texts: npmTexts(dir, license, pkg),
     });
   }
   return out;
@@ -155,19 +181,6 @@ function cargoPackages() {
   }
   const standard = (id) =>
     [...(common.get(id)?.values() || [])].sort((a, b) => b.n - a.n)[0]?.text || null;
-  const MIT = (authors) =>
-    `MIT License\n\nCopyright (c) ${authors}\n\n` +
-    "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated " +
-    "documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation " +
-    "the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to " +
-    "permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\n" +
-    "The above copyright notice and this permission notice shall be included in all copies or substantial portions of " +
-    "the Software.\n\n" +
-    "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO " +
-    "THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE " +
-    "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, " +
-    "TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE " +
-    "SOFTWARE.";
   const BSD3 = (authors) =>
     `BSD 3-Clause License\n\nCopyright (c) ${authors}\nAll rights reserved.\n\n` +
     "Redistribution and use in source and binary forms, with or without modification, are permitted provided that the " +

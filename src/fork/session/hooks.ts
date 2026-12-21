@@ -203,7 +203,7 @@ export const termTabProps = (
   out = false,
   /** The original project's drag out of the tab bar (SessionView's startTermDrag). */
   onPointerDown?: (e: ReactPointerEvent) => void,
-): ReturnType<TermDrag["tabProps"]> & { className?: string; style?: CSSProperties } => {
+): Omit<ReturnType<TermDrag["tabProps"]>, "onPointerDown"> & { onPointerDown?: (e: ReactPointerEvent) => void; className?: string; style?: CSSProperties } => {
   const mark = drag.tabMark(id);
   const props = drag.tabProps(id);
   return {

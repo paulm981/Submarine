@@ -57,7 +57,7 @@ export const stripLook = (compactTabs: boolean): { className?: string } => ({
 export const termTabLook = (
   t: SessionTerminal, compactTabs: boolean, isFocusedHalf: boolean, isSplitPartner: boolean, count: number, aiFull = false, programTitle?: string,
 ): { title?: string; className?: string } => ({
-  title: [t.container ? `${t.title} · Container: ${t.container.name}` : t.title, programTitle].filter(Boolean).join("\n"),
+  title: [t.container ? `${t.title} · Container: ${t.container.name}` : t.title, t.away ? "This terminal is in a window of its own." : "", programTitle].filter(Boolean).join("\n"),
   className: `h-10 sm:h-8 ${compactTabs
     ? `${COMPACT_TAB_PAD} ${count > 1 ? 'pr-6' : ''} gap-1.5 text-[10px] ${
         compactTermTabClass(isFocusedHalf, isSplitPartner ? "merged" : "primary")
@@ -69,7 +69,7 @@ export const termTabLook = (
             ? 'bg-primary/[0.04] text-primary/70 border border-primary/10'
             : 'text-zinc-300 bg-white/[0.04] border border-white/10 hover:bg-white/[0.08] hover:border-white/20 hover:text-white'
       }`
-  } flex items-center font-bold uppercase tracking-wider [&_bdi]:normal-case [&_bdi]:tracking-normal transition-all ${t.container ? 'ring-1 ring-sky-400/30' : ''} ${t.ai && aiFull ? 'ring-1 ring-rose-500/60' : ''}`,
+  } flex items-center font-bold uppercase tracking-wider [&_bdi]:normal-case [&_bdi]:tracking-normal transition-all ${t.away ? 'border-dashed opacity-75' : ''} ${t.container ? 'ring-1 ring-sky-400/30' : ''} ${t.ai && aiFull ? 'ring-1 ring-rose-500/60' : ''}`,
 });
 
 /** A terminal tab's close button: never starts a drag (ui/tabDrag), and

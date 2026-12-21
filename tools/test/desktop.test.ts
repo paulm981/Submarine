@@ -232,24 +232,20 @@ describe("the title bar's tabs (the original project's classic tabs, #339)", () 
     expect(tabDivider(["home", "s1"], "s1", "wall")).toBe(false);
   });
 
-  // The original project's #339 added its own tab drag, which merged into
-  // DesktopApp.tsx without a conflict and would have beaten the fork's: a
-  // later onPointerDown wins over the fork's drag spread. Their Ctrl+Tab,
-  // now their shortcuts table's Next tab and Previous tab (#374), is taken,
-  // stepping the fork's way. These fail if a sync changes either.
+  // Server tabs use the original project's drag (#339, then #434): it
+  // reorders live and drags a tab out into a window of its own (#344). The
+  // fork's own tab drag was dropped for it. Their Ctrl+Tab, now their
+  // shortcuts table's Next tab and Previous tab (#374), is taken, stepping
+  // the fork's way. These fail if a sync changes either.
   const SOURCES = import.meta.glob<string>(["/src/DesktopApp.tsx", "/src/fork/desktop/hooks.ts", "/src/fork/**/*.{ts,tsx}", "/src/ui/*.{ts,tsx}"], { query: "?raw", import: "default", eager: true });
   const stripComments = (src: string) =>
     src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "").replace(/\s\/\/ .*$/gm, "");
   const code = stripComments(SOURCES["/src/DesktopApp.tsx"] ?? "");
 
-  it("drags a server tab with the fork's drag only", () => {
-    const lines = code.split("\n");
-    const at = lines.findIndex((l) => l.includes("{...sessionDrag.tabProps(s.id)}"));
-    expect(at, "DesktopApp no longer spreads the fork's tab drag").toBeGreaterThanOrEqual(0);
-    const end = lines.findIndex((l, i) => i > at && l.trim() === ">");
-    const tab = lines.slice(at + 1, end).join("\n");
-    expect(tab).not.toMatch(/onPointerDown=/);
-    expect(code).not.toMatch(/startTabDrag|setTabOrder|tabDragged/);
+  it("drags a server tab with the original project's drag only", () => {
+    expect(code).toContain("onPointerDown={(e) => startTabDrag(e, s.id)}");
+    expect(code).toContain("if (tabDragged.current) return;");
+    expect(code).not.toMatch(/sessionDrag|useTabStrip/);
   });
 
   it("has one Ctrl+Tab: their table's, in the fork's order, behind the early return for plain typing", () => {
