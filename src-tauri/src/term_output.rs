@@ -13,13 +13,211 @@
 
 use tauri::ipc::{Channel, InvokeResponseBody};
 
-/// Hand `buf` to the page as one message; it's left empty.
+/// Hand `buf` to the page as one message; it's left empty. A terminal
+/// that's moving to another window (#344) has it held or sent there instead.
 pub fn send(terminal_id: &str, channel: &Channel<InvokeResponseBody>, buf: &mut Vec<u8>) {
     if buf.is_empty() {
         return;
     }
     crate::applog::count_output(terminal_id, buf.len());
+    // Held while it's sent: a move (`terminal_output_hold`) waits for a send
+    // under way, so its fence comes after it, never before.
+    let moves = moves().read().unwrap_or_else(|p| p.into_inner());
+    if let Some(m) = moves.get(terminal_id).filter(|m| m.from == channel.id()) {
+        m.lock().take_in(terminal_id, std::mem::take(buf));
+        return;
+    }
     let _ = channel.send(InvokeResponseBody::Raw(std::mem::take(buf)));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// A terminal's output, moving to another window (#344, for the original
+// project's #434). The pump keeps the Channel it was opened with; while the
+// terminal moves, what it sends there is held, then goes to the new window's
+// Channel. Nothing changes for a terminal that isn't moving: `send` finds no
+// move for it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// At most this much output is held while a terminal moves. The pump holds
+/// back the rest itself (ssh_manager::Outflow stops at what the page hasn't
+/// drawn), so this is reached only by output that was already on its way.
+static HELD_MAX: usize = 8 << 20;
+/// A move not finished in this long goes back to the window it left.
+static HOLD_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+
+type Out = Channel<InvokeResponseBody>;
+
+/// Where a moving terminal's output goes now.
+enum Way {
+    /// Held, until `attach` or `release`. `back`: the window it's leaving.
+    Held { out: Vec<u8>, skipped: u64, back: Out, generation: u64 },
+    /// To another window's channel.
+    To(Out),
+}
+
+struct Move {
+    /// The Channel the pump sends on (the window it was opened in).
+    from: u32,
+    way: std::sync::Mutex<Way>,
+}
+
+impl Move {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Way> {
+        self.way.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Way {
+    /// One batch from the pump.
+    fn take_in(&mut self, terminal_id: &str, batch: Vec<u8>) {
+        match self {
+            Way::To(to) => {
+                let _ = to.send(InvokeResponseBody::Raw(batch));
+            }
+            Way::Held { out, skipped, .. } => {
+                out.extend_from_slice(&batch);
+                if out.len() > HELD_MAX {
+                    // The newest half stays, from a line's start; what's cut
+                    // counts as drawn, or the pump would wait for it forever.
+                    let mut cut = out.len() - HELD_MAX / 2;
+                    if let Some(nl) = out[cut..].iter().position(|&b| b == b'\n') {
+                        cut += nl + 1;
+                    }
+                    out.drain(..cut);
+                    *skipped += cut as u64;
+                    crate::ssh_manager::page_drew(terminal_id, cut as u64);
+                }
+            }
+        }
+    }
+
+    /// What was held, to `to`: a note for what was cut first.
+    fn hand_over(out: Vec<u8>, skipped: u64, to: &Out) {
+        if skipped > 0 {
+            let note = format!("\x1b[0m\r\n\x1b[2m[{} KB of output skipped while the terminal moved]\x1b[0m\r\n", (skipped >> 10).max(1));
+            let _ = to.send(InvokeResponseBody::Raw(note.into_bytes()));
+        }
+        if !out.is_empty() {
+            let _ = to.send(InvokeResponseBody::Raw(out));
+        }
+    }
+}
+
+fn moves() -> &'static std::sync::RwLock<std::collections::HashMap<String, Move>> {
+    static MOVES: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, Move>>> = std::sync::OnceLock::new();
+    MOVES.get_or_init(Default::default)
+}
+
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Hold a terminal's output: the window showing it (`shown_on`, its output
+/// channel) is giving it up. An empty message on `shown_on` marks the end of
+/// what that window gets: what it was sent before is all before it. Returns
+/// the hold's generation, which a release after `HOLD_FOR` checks.
+fn hold(terminal_id: &str, shown_on: Out) -> Result<u64, String> {
+    let generation = next_generation();
+    let mut moves = moves().write().unwrap_or_else(|p| p.into_inner());
+    match moves.get(terminal_id) {
+        // Moving on again, from the window it moved to.
+        Some(m) => {
+            let mut way = m.lock();
+            match &*way {
+                Way::To(to) if to.id() == shown_on.id() => {}
+                Way::To(_) => return Err("this window isn't the one showing the terminal".into()),
+                Way::Held { .. } => return Err("the terminal is already moving".into()),
+            }
+            *way = Way::Held { out: Vec::new(), skipped: 0, back: shown_on.clone(), generation };
+        }
+        None => {
+            let from = shown_on.id();
+            moves.insert(
+                terminal_id.to_string(),
+                Move { from, way: std::sync::Mutex::new(Way::Held { out: Vec::new(), skipped: 0, back: shown_on.clone(), generation }) },
+            );
+        }
+    }
+    let _ = shown_on.send(InvokeResponseBody::Raw(Vec::new()));
+    Ok(generation)
+}
+
+/// The window the terminal moved to (`to`, its output channel) takes it:
+/// what was held goes there first, then the rest as it comes.
+fn attach(terminal_id: &str, to: Out) -> Result<(), String> {
+    let mut moves = moves().write().unwrap_or_else(|p| p.into_inner());
+    let Some(m) = moves.get(terminal_id) else {
+        return Err("the terminal isn't moving".into());
+    };
+    let home = m.from == to.id();
+    {
+        let mut way = m.lock();
+        let Way::Held { out, skipped, .. } = std::mem::replace(&mut *way, Way::To(to.clone())) else {
+            return Err("the terminal isn't moving".into());
+        };
+        Way::hand_over(out, skipped, &to);
+    }
+    // Back in the window it was opened in: the pump's own channel again.
+    if home {
+        moves.remove(terminal_id);
+    }
+    Ok(())
+}
+
+/// The move didn't happen: the window it was leaving gets it back, with
+/// what was held. With `generation`, only if that hold is the one still on
+/// (an expired hold's timer must not end a later one).
+fn release(terminal_id: &str, generation: Option<u64>) {
+    let mut moves = moves().write().unwrap_or_else(|p| p.into_inner());
+    let Some(m) = moves.get(terminal_id) else { return };
+    let from = m.from;
+    let back = {
+        let mut way = m.lock();
+        let Way::Held { out, skipped, back, generation: g } = &mut *way else { return };
+        if generation.is_some_and(|want| want != *g) {
+            return;
+        }
+        let back = back.clone();
+        Way::hand_over(std::mem::take(out), *skipped, &back);
+        *way = Way::To(back.clone());
+        back
+    };
+    if back.id() == from {
+        moves.remove(terminal_id);
+    }
+}
+
+/// The terminal is closed: nothing of its is moving any more.
+pub(crate) fn forget(terminal_id: &str) {
+    moves().write().unwrap_or_else(|p| p.into_inner()).remove(terminal_id);
+}
+
+/// The window showing a terminal gives it up (#344): its output is held until
+/// another window takes it (`terminal_output_attach`), or comes back here
+/// after `HOLD_FOR`. The empty message this sends on `on_output` marks where
+/// this window's part ends.
+#[tauri::command]
+pub(crate) async fn terminal_output_hold(terminal_id: String, on_output: Out) -> Result<(), String> {
+    let generation = hold(&terminal_id, on_output)?;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(HOLD_FOR).await;
+        release(&terminal_id, Some(generation));
+    });
+    Ok(())
+}
+
+/// A window takes a terminal that's moving to it (#344).
+#[tauri::command]
+pub(crate) async fn terminal_output_attach(terminal_id: String, on_output: Out) -> Result<(), String> {
+    attach(&terminal_id, on_output)
+}
+
+/// A move that didn't happen: the window that gave the terminal up gets it
+/// back (#344).
+#[tauri::command]
+pub(crate) async fn terminal_output_release(terminal_id: String) {
+    release(&terminal_id, None);
 }
 
 /// Paces a terminal's output to the page as an SSH terminal's is (Outflow),
@@ -121,6 +319,141 @@ impl EchoClock {
         let now = tokio::time::Instant::now();
         let last = *self.last.lock().unwrap_or_else(|p| p.into_inner());
         now + flush_wait(window, last.map(|at| now.saturating_duration_since(at)), first)
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A window's output channel, and what it was sent.
+    fn window() -> (Out, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink = got.clone();
+        let channel = Out::new(move |body| {
+            if let InvokeResponseBody::Raw(b) = body {
+                sink.lock().unwrap().push(b);
+            }
+            Ok(())
+        });
+        (channel, got)
+    }
+
+    fn pump(id: &str, channel: &Out, text: &str) {
+        send(id, channel, &mut text.as_bytes().to_vec());
+    }
+
+    fn texts(got: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<String> {
+        got.lock().unwrap().iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect()
+    }
+
+    fn moving(id: &str) -> bool {
+        moves().read().unwrap().contains_key(id)
+    }
+
+    // #344: the old window gets all it was sent, then the fence; the new one
+    // gets what was held, then the rest as it comes.
+    #[test]
+    fn a_held_terminal_goes_on_in_the_window_that_takes_it() {
+        let id = "move-attach";
+        let (old, old_got) = window();
+        let (new, new_got) = window();
+        pump(id, &old, "a");
+        hold(id, old.clone()).unwrap();
+        pump(id, &old, "b");
+        pump(id, &old, "c");
+        assert_eq!(texts(&old_got), ["a", ""], "everything before the fence, nothing after");
+        attach(id, new.clone()).unwrap();
+        pump(id, &old, "d");
+        assert_eq!(texts(&new_got), ["bc", "d"]);
+        assert_eq!(texts(&old_got), ["a", ""]);
+        assert!(attach(id, new).is_err(), "it isn't moving any more");
+    }
+
+    // #344: a move that didn't happen gives the window it all back.
+    #[test]
+    fn a_move_let_go_of_goes_back_where_it_was() {
+        let id = "move-release";
+        let (old, old_got) = window();
+        hold(id, old.clone()).unwrap();
+        pump(id, &old, "b");
+        release(id, None);
+        pump(id, &old, "c");
+        assert_eq!(texts(&old_got), ["", "b", "c"]);
+        assert!(!moving(id), "nothing left over: sends go straight there again");
+    }
+
+    // #344: the timer of a hold that's over ends nothing.
+    #[test]
+    fn an_old_holds_timer_doesnt_end_a_later_one() {
+        let id = "move-generation";
+        let (old, old_got) = window();
+        let (new, new_got) = window();
+        let first = hold(id, old.clone()).unwrap();
+        release(id, Some(first));
+        let second = hold(id, old.clone()).unwrap();
+        pump(id, &old, "x");
+        release(id, Some(first));
+        assert_eq!(texts(&old_got), ["", ""], "still held");
+        attach(id, new).unwrap();
+        release(id, Some(second));
+        assert_eq!(texts(&new_got), ["x"]);
+    }
+
+    // #344: moved out and back: the terminal's own channel again, with
+    // nothing left in the way.
+    #[test]
+    fn a_terminal_moved_back_home_is_sent_to_straight_again() {
+        let id = "move-home";
+        let (old, old_got) = window();
+        let (new, new_got) = window();
+        hold(id, old.clone()).unwrap();
+        attach(id, new.clone()).unwrap();
+        pump(id, &old, "there");
+        assert!(hold(id, old.clone()).is_err(), "only the window showing it can give it up");
+        hold(id, new.clone()).unwrap();
+        pump(id, &old, "moving");
+        attach(id, old.clone()).unwrap();
+        pump(id, &old, "home");
+        assert_eq!(texts(&new_got), ["there", ""]);
+        assert_eq!(texts(&old_got), ["", "moving", "home"]);
+        assert!(!moving(id));
+    }
+
+    // #344: a terminal opened again while it moves (a reconnect) has a
+    // channel of its own, which nothing holds.
+    #[test]
+    fn a_terminal_opened_again_isnt_held() {
+        let id = "move-reopened";
+        let (old, _) = window();
+        let (again, again_got) = window();
+        hold(id, old).unwrap();
+        pump(id, &again, "fresh");
+        assert_eq!(texts(&again_got), ["fresh"]);
+        forget(id);
+        assert!(!moving(id));
+    }
+
+    // #344: held output has a limit: the newest half stays, from a line's
+    // start, with a note for what was cut.
+    #[test]
+    fn held_output_keeps_its_newest_within_the_limit() {
+        let id = "move-cap";
+        let (old, _) = window();
+        let (new, new_got) = window();
+        hold(id, old.clone()).unwrap();
+        let line = format!("{}\n", "x".repeat(1023));
+        for _ in 0..(HELD_MAX / line.len() + 10) {
+            pump(id, &old, &line);
+        }
+        pump(id, &old, "end\n");
+        attach(id, new).unwrap();
+        let got = new_got.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(String::from_utf8_lossy(&got[0]).contains("of output skipped while the terminal moved"));
+        assert!(got[1].len() <= HELD_MAX, "{}", got[1].len());
+        assert!(got[1].starts_with(b"x") && got[1].ends_with(b"end\n"), "whole lines, the newest");
     }
 }
 
