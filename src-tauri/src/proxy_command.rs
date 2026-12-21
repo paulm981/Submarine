@@ -467,8 +467,8 @@ mod tests {
     async fn a_real_command_carries_bytes_and_stops_with_the_stream() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let echo = if cfg!(windows) {
-            // PowerShell copies standard input to standard output.
-            "powershell -NoProfile -Command \"[Console]::Error.WriteLine('hello from stderr'); $i=[Console]::OpenStandardInput(); $o=[Console]::OpenStandardOutput(); $i.CopyTo($o)\""
+            // cmd starts at once (PowerShell can be slow on a busy machine); `findstr ^` copies each line.
+            "cmd /c \">&2 echo hello from stderr& findstr ^^\""
         } else {
             "sh -c 'echo hello from stderr >&2; cat'"
         };
@@ -526,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn an_early_exit_is_explained() {
         let fail = if cfg!(windows) {
-            "powershell -NoProfile -Command \"[Console]::Error.WriteLine('not logged in'); exit 3\""
+            "cmd /c \">&2 echo not logged in& exit /b 3\""
         } else {
             "sh -c 'echo not logged in >&2; exit 3'"
         };
