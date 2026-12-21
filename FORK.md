@@ -64,7 +64,11 @@ It's the original project's Broadcast and Wall, with small hooks that tick, pin 
 - startup commands such as `dzdo su -`;
 - Remote Desktop sessions.
 
-A result screen says what came in. PuTTY and OpenSSH config imports are there too.
+A result screen says what came in. PuTTY and OpenSSH config imports are there too, and FileZilla's site list.
+
+**From Termius.** Termius has no export, so **From Termius** reads the hosts from the Termius app on this computer, with the original project's reader: logins, passwords, keys, groups (as folders), SOCKS5 and HTTP proxies and port forwards (saved stopped), and its snippets into the Library if the box stays ticked. A Termius CSV can be pasted too. It goes through the same one-step import as the rest, so a shared profile asks before keys or passwords go in, and a proxy or forward that doesn't fit is left out and named on the result screen. The host keys Termius trusts aren't taken yet ([#351](https://github.com/paulm981/Submarine/issues/351)).
+
+<img src="docs/screenshots/fork/import-termius.png" alt="Import SSH hosts, open on its From Termius tab: four hosts ticked, web-01 and web-02 in the Production folder with the key deploy-ed25519 (web-02 with one forward), stage in Staging with a password and a SOCKS5 proxy, and switch-1 marked Telnet; a ticked line adds Termius's 2 snippets to the Library, and the button reads Import 4 selected" width="540" />
 
 ### Jump hosts and your SSH config
 

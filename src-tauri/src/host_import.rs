@@ -71,16 +71,9 @@ fn imported_tunnels(id: i64, list: &[ImportedTunnel]) -> Result<String, String> 
     if list.len() > MAX_IMPORTED_TUNNELS {
         return Err(format!("{} port forwards, more than {MAX_IMPORTED_TUNNELS}", list.len()));
     }
-    let side = |v: &str| v.trim().len() <= MAX_TUNNEL_SIDE && !v.chars().any(char::is_control);
     let mut out = Vec::with_capacity(list.len());
     for (i, t) in list.iter().enumerate() {
-        let needs_remote = matches!(t.kind.as_str(), "L" | "R");
-        if !matches!(t.kind.as_str(), "L" | "R" | "D")
-            || t.local.trim().is_empty()
-            || !side(&t.local)
-            || !side(&t.remote)
-            || (needs_remote && t.remote.trim().is_empty())
-        {
+        if !tunnel_fits(t) {
             return Err("a port forward Submarine can't read".into());
         }
         let mut rule = serde_json::json!({
@@ -98,23 +91,48 @@ fn imported_tunnels(id: i64, list: &[ImportedTunnel]) -> Result<String, String> 
     serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
+/// One forward's sides read as starting it would read them (tunnel.rs): the
+/// side that listens a port or an address and port, the other a host and
+/// port. "D" has only the first.
+fn tunnel_fits(t: &ImportedTunnel) -> bool {
+    let (local, remote) = (t.local.trim(), t.remote.trim());
+    let plain = |v: &str| v.len() <= MAX_TUNNEL_SIDE && !v.chars().any(char::is_control);
+    let port = |v: &str| v.parse::<u16>().is_ok_and(|p| p > 0);
+    let host_port = |v: &str| v.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && port(p));
+    let listen = |v: &str| port(v) || v.parse::<std::net::SocketAddr>().is_ok();
+    plain(local)
+        && plain(remote)
+        && match t.kind.as_str() {
+            "D" => listen(local),
+            "L" => listen(local) && host_port(remote),
+            "R" => (port(local) || host_port(local)) && host_port(remote),
+            _ => false,
+        }
+}
+
+/// What the report names a proxy kind by: short, and in one line.
+fn kind_label(kind: &str) -> String {
+    kind.chars().filter(|c| !c.is_control()).take(20).collect::<String>().to_uppercase()
+}
+
 /// A server's proxy and port forwards, once it's in: checked as the server
 /// form's would be (`dial::Proxy::of_row`), and left out with why when they
 /// don't fit.
 fn add_proxy_and_tunnels(conn: &Connection, id: i64, h: &ImportedHost, report: &mut ImportReport) -> rusqlite::Result<()> {
     let name = h.host_alias.trim();
     if let Some(kind) = h.proxy_left_out.as_deref() {
-        report.left_out.push(format!("{name}: a {} proxy, which Submarine has none of", kind.to_uppercase()));
+        report.left_out.push(format!("{name}: a {} proxy, which Submarine has none of", kind_label(kind)));
     }
     if let Some(p) = &h.proxy {
         match crate::dial::Proxy::of_row(Some(&p.kind), Some(&p.host), Some(i64::from(p.port))) {
-            Ok(Some(_)) => {
+            // Saved as it was read, so what's kept is what was checked.
+            Ok(Some(px)) => {
                 conn.execute(
                     "UPDATE servers SET proxy_type = ?1, proxy_host = ?2, proxy_port = ?3 WHERE id = ?4",
-                    params![p.kind, p.host.trim(), p.port, id],
+                    params![px.kind.saved(), px.host, px.port, id],
                 )?;
             }
-            Ok(None) => report.left_out.push(format!("{name}: a {} proxy, which Submarine has none of", p.kind.to_uppercase())),
+            Ok(None) => report.left_out.push(format!("{name}: a {} proxy, which Submarine has none of", kind_label(&p.kind))),
             Err(why) => report.left_out.push(format!("{name}: {why}")),
         }
     }
@@ -586,6 +604,17 @@ mod tests {
         ImportedTunnel { kind: kind.into(), local: local.into(), remote: remote.into(), name: None }
     }
 
+    // #351: a forward's sides are read as starting it reads them.
+    #[test]
+    fn a_forward_fits_only_as_it_would_start() {
+        for (kind, local, remote) in [("L", "8080", "db:5432"), ("L", "0.0.0.0:8080", "db:5432"), ("D", "[::1]:1080", ""), ("R", "9000", "localhost:3000"), ("R", "0.0.0.0:9000", "web:80")] {
+            assert!(tunnel_fits(&forward(kind, local, remote)), "{kind} {local} {remote}");
+        }
+        for (kind, local, remote) in [("L", "abc", "db:5432"), ("L", "8080", "db"), ("L", "8080", ":5432"), ("L", "0", "db:1"), ("D", "70000", ""), ("R", "x", "a:1"), ("X", "1", "a:1"), ("L", "8080", "db\u{7}:5432"), ("L", &"9".repeat(MAX_TUNNEL_SIDE + 1), "db:1")] {
+            assert!(!tunnel_fits(&forward(kind, local, remote)), "{kind} {local} {remote}");
+        }
+    }
+
     // #351: a Termius host's proxy and port forwards come in with it, checked
     // as the server form's are; what doesn't fit is left out and said so.
     #[test]
@@ -598,7 +627,8 @@ mod tests {
             row(ImportedHost {
                 host_alias: "web".into(),
                 hostname: "web.example".into(),
-                proxy: Some(proxy("socks5", "gate.example")),
+                // Saved as it was read: trimmed.
+                proxy: Some(proxy(" socks5 ", " gate.example")),
                 tunnels: Some(vec![named, forward("D", "1081", "")]),
                 ..Default::default()
             }),

@@ -356,7 +356,7 @@ describe("importing Termius's hosts (#351)", () => {
   const k = { name: "work", private_key: "PRIVATE", public_key: "", passphrase: "pw" };
   const hosts = [
     host("a", { key: k, folder: ["Prod"], proxy: { kind: "socks5", host: "p", port: 1080 } }),
-    host("b", { key: k, password: "unused" }),
+    host("b", { key: k, password: "unused", identity_passphrase: "x", host_keys: ["ssh-ed25519 AAAA"] }),
     host("sw", { key: k, protocol: "telnet", port: 23 }),
   ];
   const go = async (withKeys: boolean, failKey = false) => {
@@ -377,7 +377,7 @@ describe("importing Termius's hosts (#351)", () => {
       .toEqual([{ name: "work", privateKey: "PRIVATE", passphrase: "pw" }]);
     expect(rows.map((r) => [r.host.host_alias, r.key_id, r.host.password])).toEqual([["a", 9, undefined], ["b", 9, undefined], ["sw", null, undefined]]);
     // The key's text never goes back across with the rows.
-    expect(calls.find((c) => c.cmd === "import_hosts")!.args).not.toContain("PRIVATE");
+    for (const secret of ["PRIVATE", '"pw"', "identity_passphrase", "host_keys"]) expect(calls.find((c) => c.cmd === "import_hosts")!.args).not.toContain(secret);
     expect(rows[0].host.proxy).toEqual({ kind: "socks5", host: "p", port: 1080 });
     expect(sent.find((c) => c.cmd === "import_commands")!.args).toBe('{"commands":[{"title":"up","content":"uptime"}]}');
     expect(done).toContain("2 snippets added to the Library");
@@ -388,6 +388,16 @@ describe("importing Termius's hosts (#351)", () => {
     const { rows, sent } = await go(false);
     expect(sent.some((c) => c.cmd === "import_ssh_key_text")).toBe(false);
     expect(rows.map((r) => [r.key_id, r.host.password])).toEqual([[null, undefined], [null, "unused"], [null, undefined]]);
+  });
+
+  it("only the snippets: no servers are sent, and the summary says what was added", async () => {
+    calls.length = 0;
+    answer = (cmd) => cmd === "import_commands" ? 2 : undefined;
+    const done: unknown[] = [];
+    const quiet = () => {};
+    await importPicked({ picked: [], snippets: [{ name: "up", script: "uptime" }], withKeys: true, keysByPath: new Map(), setImportBusy: quiet, setImportError: quiet, setImportDone: (t) => done.push(t) });
+    expect(calls.map((c) => c.cmd)).toEqual(["import_commands"]);
+    expect(done).toEqual(["2 snippets added to the Library."]);
   });
 
   it("a key it can't use: the hosts come in without it, and the summary says so", async () => {

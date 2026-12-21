@@ -298,6 +298,20 @@ mockIPC((cmd, args = {}) => {
     case "get_jump_login_limit": return 4;
     case "share_key_state": return { current: null, pending: null, grant_unread: false, grant_refused: false, identity_unlocked: false };
 
+    // The import dialog: no ~/.ssh/config here, and Termius's hosts.
+    case "parse_ssh_config": throw "No ~/.ssh/config on this computer.";
+    case "read_termius_hosts": return {
+      hosts: [
+        { host_alias: "web-01", hostname: "10.0.4.11", port: 22, user: "deploy", identity_file: null, proxy_jump: null, row: "0", folder: ["Production"], key: { name: "deploy-ed25519", private_key: "", public_key: "", passphrase: null } },
+        { host_alias: "web-02", hostname: "10.0.4.12", port: 22, user: "deploy", identity_file: null, proxy_jump: null, row: "1", folder: ["Production"], key: { name: "deploy-ed25519", private_key: "", public_key: "", passphrase: null }, tunnels: [{ kind: "L", local: "5432", remote: "db.internal:5432" }] },
+        { host_alias: "stage", hostname: "stage.example.com", port: 2222, user: "admin", identity_file: null, proxy_jump: null, row: "2", folder: ["Staging"], password: "x", proxy: { kind: "socks5", host: "proxy.example.com", port: 1080 } },
+        { host_alias: "switch-1", hostname: "192.168.1.2", port: 23, user: "", identity_file: null, proxy_jump: null, row: "3", protocol: "telnet" },
+      ],
+      snippets: [{ name: "Disk use", script: "df -h" }, { name: "Restart nginx", script: "sudo systemctl restart nginx" }],
+      skipped: 0,
+      damaged: false,
+    };
+
     // AI tools.
     case "ai_state": return aiState;
     case "ai_settings": return aiSettings;

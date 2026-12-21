@@ -402,6 +402,8 @@ fn public_key_of(private_key: &str, encrypted: bool) -> Option<String> {
 
 /// The longest name a key that came as text is kept under.
 static MAX_KEY_NAME_CHARS: usize = 200;
+/// The longest passphrase that comes with a key.
+static MAX_PASSPHRASE_BYTES: usize = 1024;
 
 /// A key that came as text with an imported host (Termius keeps its keys in
 /// its own data, not in files, #351): checked as a key file is, then into
@@ -416,17 +418,23 @@ pub(crate) async fn import_ssh_key_text(
     passphrase: Option<String>,
 ) -> Result<crate::ImportedSshKey, String> {
     let private_key = Zeroizing::new(private_key);
-    let passphrase = passphrase.map(Zeroizing::new).filter(|p| !p.is_empty());
+    // One longer than any passphrase is left out, not cut to fit.
+    let passphrase = passphrase.map(Zeroizing::new).filter(|p| !p.is_empty() && p.len() <= MAX_PASSPHRASE_BYTES);
     if private_key.len() as u64 > crate::SSH_KEY_MAX_BYTES {
         return Err("[SSH] KEY_TOO_LARGE: that isn't a private key.".into());
     }
-    crate::validate_ssh_private_key(&private_key)?;
-    let encrypted = crate::private_key_is_encrypted(&private_key);
-    let public_key = public_key_of(&private_key, encrypted).unwrap_or_default();
     let name: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_KEY_NAME_CHARS).collect();
     let requested = if name.is_empty() { "Imported key".to_string() } else { name };
+    // Reading the key, and trying the passphrase on it, is work for a
+    // blocking thread, as the vault is.
     tokio::task::spawn_blocking(move || {
         use tauri::Manager as _;
+        crate::validate_ssh_private_key(&private_key)?;
+        let encrypted = crate::private_key_is_encrypted(&private_key);
+        let public_key = public_key_of(&private_key, encrypted).unwrap_or_default();
+        // Kept only if it opens the key: a key that isn't encrypted has no
+        // use for one, and a wrong one would hide that it still needs one.
+        let passphrase = passphrase.filter(|p| encrypted && crate::decode_private_key(&private_key, Some(p.as_str())).is_ok());
         let state = app.state::<DbState>();
         let (key, changed) = {
             let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
@@ -471,17 +479,20 @@ fn store_key_text(
         return Ok((crate::ImportedSshKey { id, name, reused: true, encrypted }, changed));
     }
     // Two rows of one name can't be told apart in the key list.
-    let mut name = requested.to_string();
-    for suffix in 2..100 {
-        let taken = conn
-            .query_row("SELECT 1 FROM ssh_keys WHERE name = ?1", rusqlite::params![name], |_| Ok(()))
+    let taken = |name: &str| {
+        conn.query_row("SELECT 1 FROM ssh_keys WHERE name = ?1", rusqlite::params![name], |_| Ok(()))
             .optional()
-            .map_err(|e| format!("[DATABASE] KEY_LOOKUP_FAILED: {e}"))?
-            .is_some();
-        if !taken {
-            break;
+            .map(|row| row.is_some())
+            .map_err(|e| format!("[DATABASE] KEY_LOOKUP_FAILED: {e}"))
+    };
+    let mut name = requested.to_string();
+    let mut suffix = 2;
+    while taken(&name)? {
+        if suffix >= 100 {
+            return Err(format!("[SSH] KEY_NAME_TAKEN: there are already 99 keys called \"{requested}\"."));
         }
         name = format!("{requested} ({suffix})");
+        suffix += 1;
     }
     conn.execute(
         "INSERT INTO ssh_keys (name, public_key, private_key, passphrase) VALUES (?1, ?2, ?3, ?4)",

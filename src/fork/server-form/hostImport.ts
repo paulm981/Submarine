@@ -88,18 +88,25 @@ export const importPicked = async ({ picked, snippets = [], withKeys, withPasswo
   };
   const rows: ImportRow[] = [];
   for (const host of picked) {
-    const key = host.key && host.protocol !== "telnet" ? await loadKeyText(host.key) : await loadKey(host.identity_file);
+    const telnet = host.protocol === "telnet" || host.telnet;
+    const key = host.key ? (telnet ? null : await loadKeyText(host.key)) : await loadKey(host.identity_file);
     const jumpKey = await loadKey(host.jump_identity_file);
     // A password the source kept goes only when allowed, and not beside a
-    // key. The key's text stays here: only its id goes on.
+    // key. The key's text and passphrases stay here: only its id goes on.
+    // Host keys aren't taken yet (#351).
     const dropPassword = !!host.password && (!withPasswords || !!key);
-    rows.push({ host: { ...host, key: undefined, password: dropPassword ? undefined : host.password }, key_id: key ? key.id : null, jump_key_id: jumpKey ? jumpKey.id : null });
+    const sent = { ...host, key: undefined, identity_passphrase: undefined, host_keys: undefined, password: dropPassword ? undefined : host.password };
+    rows.push({ host: sent, key_id: key ? key.id : null, jump_key_id: jumpKey ? jumpKey.id : null });
   }
-  let report: ImportReport | null = null;
-  try {
-    report = await invoke<ImportReport>("import_hosts", { rows });
-  } catch (e) {
-    setImportError(errText(e));
+  // Only the snippets ticked: no servers to import.
+  const none: ImportReport = { added: 0, already_there: 0, folders_created: 0, logins_created: [], jump_hosts_created: [], jump_linked: 0, multi_hop: [], rdp_added: 0, rdp_skipped: [], left_out: [] };
+  let report: ImportReport | null = rows.length === 0 ? none : null;
+  if (rows.length > 0) {
+    try {
+      report = await invoke<ImportReport>("import_hosts", { rows });
+    } catch (e) {
+      setImportError(errText(e));
+    }
   }
   // Termius's snippets, to the Library (one already there isn't added again).
   let snippetsAdded = 0;
@@ -160,7 +167,7 @@ export const importPicked = async ({ picked, snippets = [], withKeys, withPasswo
   if (needPassphrase > 0) {
     todo.push(`${plural(needPassphrase, "key")} need a passphrase — add it under Settings › SSH keys, or leave it empty to be asked when connecting.`);
   }
-  const summary =
+  const summary = rows.length === 0 ? `${plural(snippetsAdded, "snippet")} added to the Library.` :
     `${plural(report.added, "server")} imported` +
     (report.folders_created ? `, ${plural(report.folders_created, "folder")} created` : "") +
     (report.jump_linked ? `, ${report.jump_linked} linked to a jump host` : "") +
