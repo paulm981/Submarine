@@ -682,14 +682,12 @@ async fn sftp_stream_file(sftp: &SftpSession, local: &Path, tmp: &str, attrs: Fi
         if let Some((uid, gid)) = settle.owner {
             let _ = handle.set_metadata(FileAttributes { uid: Some(uid), gid: Some(gid), ..FileAttributes::empty() }).await;
         }
-        if let Some(m) = settle.mode {
-            if let Err(e) = handle.set_metadata(FileAttributes { permissions: Some(m), ..FileAttributes::empty() }).await {
-                if settle.mode_required {
-                    return Err(format!("couldn't give it the permissions {:o}: {}", m, sftp_reason(&e)));
-                }
-            }
-        }
+        let on_handle = match settle.mode {
+            Some(m) => handle.set_metadata(FileAttributes { permissions: Some(m), ..FileAttributes::empty() }).await.map_err(|e| sftp_reason(&e)),
+            None => Ok(()),
+        };
         handle.shutdown().await.map_err(|e| format!("the upload broke off: {}", e))?;
+        settle_after_close(sftp, tmp, settle, on_handle).await?;
         Ok(())
     }.await;
     if let Err(e) = write_result {
