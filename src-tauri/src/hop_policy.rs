@@ -662,6 +662,14 @@ mod tests {
                 ("hop_channel", "hop_policy::hop_channel_within(", 1),
                 ("login_hop", "hop_policy::JUMP_LOGIN_DEADLINE", 2),
                 ("login_hop", "hop_policy::JUMP_ASKS_UNASKED", 1),
+                // Each login step ends when the tab closes or the jump host goes
+                // quiet for a step's time, within the whole login's deadline (#370).
+                ("login_hop", ".login_step(resolve_login_user(", 1),
+                ("login_hop", "let key_step = login_with_own_key(", 1),
+                ("login_hop", "prompt_ctx.login_step(key_step).await", 1),
+                ("login_hop", "let password_step = authenticate_password_prompting(", 1),
+                ("login_hop", "prompt_ctx.login_step(password_step).await", 1),
+                ("login_hop", ".login_step(run_keyboard_interactive(", 1),
                 // A jump host login SSH terminal tabs share (#237): a hop
                 // shares another tab's login or makes it for the pool, with
                 // the shared window; the route keeps its leases.
