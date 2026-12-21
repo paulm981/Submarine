@@ -85,11 +85,9 @@ impl TerminalOpenings {
         self.last
     }
 
-    /// The page closed `terminal_id`: an open still under way is let go,
-    /// and a move of its output to another window (#344) is over.
+    /// The page closed `terminal_id`: an open still under way is let go.
     pub fn close(&mut self, terminal_id: &str) {
         self.opening.remove(terminal_id);
-        crate::term_output::forget(terminal_id);
     }
 
     /// The open numbered `n` ended (opened or failed). True when the
