@@ -829,7 +829,7 @@ pub async fn run_pty_pump(
     early: Vec<u8>,
 ) {
     let page = page_start(&terminal_id);
-    let shell_ended = pty_pump(channel, log, rx, resize_rx, Arc::clone(&page), early, |buf| crate::term_output::send(&terminal_id, &on_output, buf)).await;
+    let shell_ended = pty_pump(channel, log, rx, resize_rx, Arc::clone(&page), early, crate::term_output::Sink::open(&terminal_id, on_output).into_flush()).await;
     page_end(&terminal_id, &page);
     let _ = app.emit(&format!("terminal-closed-{}", terminal_id), serde_json::json!({ "shell_ended": shell_ended }));
 }

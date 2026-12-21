@@ -30005,6 +30005,7 @@ pub fn run() {
             docker::ssh_docker_compose_view,
             docker::ssh_docker_prune,
             docker::open_container_terminal,
+            term_output::terminal_output_hold, term_output::terminal_output_attach, term_output::terminal_output_release,
             select_local_folder, local_list_dir,
             local_home_dir, local_desktop_dir, local_is_dir, local_create_dir, local_remove, local_rename,
             android_quick_dirs, android_default_local_dir,

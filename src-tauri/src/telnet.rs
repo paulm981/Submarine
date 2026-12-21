@@ -504,7 +504,7 @@ pub async fn run_pump(
     let mut limiter = crate::term_filter::CsiLimiter::default();
     let mut buf = vec![0u8; 16 * 1024];
     let mut flow = Outflow::default();
-    let mut flush = |b: &mut Vec<u8>| crate::term_output::send(&terminal_id, &on_output, b);
+    let mut flush = crate::term_output::Sink::open(&terminal_id, on_output).into_flush();
     // Whether the server (or the route) ended it, rather than the tab.
     let server_ended = loop {
         let was_empty = out.is_empty();
