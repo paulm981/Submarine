@@ -2,6 +2,8 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
+import AppLock from "./components/AppLock";
+import { startAppLock } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
 import { initI18n } from "./i18n";
 import "./App.css";
@@ -49,6 +51,10 @@ window.addEventListener("keydown", (e) => {
   const reloadCombo = (e.ctrlKey || e.metaKey) && !e.altKey && e.keyCode === 82;
   if (e.key === "F5" || reloadCombo) e.preventDefault();
 }, true);
+
+// After the reload keys above, which stay off on the lock screen too, and
+// before any listener of the app's, which it keeps the keys from.
+startAppLock();
 
 // The webview's own right-click menu has a Reload too, so it stays shut, in
 // the capture phase as above. Only the default is cancelled: the app's own
@@ -121,8 +127,12 @@ window.addEventListener("orientationchange", syncVvHeight);
 // shows English first (src/i18n). It renders even if that fails.
 void initI18n().finally(() => {
   ReactDOM.createRoot(root).render(
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>,
+    <>
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+      {/* Beside the app, so an error in there doesn't take it away. */}
+      <AppLock />
+    </>,
   );
 });

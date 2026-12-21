@@ -25,9 +25,9 @@ describe("wouldEnd", () => {
   });
 
   it("names what closing ends, and whether it's one or many", () => {
-    expect(wouldEnd(1, 0)).toEqual({ what: "1 SSH session", many: false });
-    expect(wouldEnd(0, 2)).toEqual({ what: "2 terminals on this computer", many: true });
-    expect(wouldEnd(3, 1)).toEqual({ what: "3 SSH sessions and 1 terminal on this computer", many: true });
+    expect(wouldEnd(1, 0)).toEqual({ what: "1 SSH session", many: false, count: 1 });
+    expect(wouldEnd(0, 2)).toEqual({ what: "2 terminals on this computer", many: true, count: 2 });
+    expect(wouldEnd(3, 1)).toEqual({ what: "3 SSH sessions and 1 terminal on this computer", many: true, count: 4 });
   });
 });
 

@@ -420,6 +420,7 @@ The assistant's and the agents' screens are in English for now.
 
 - Each profile is its own vault with its own master password; several can live on one device
 - **Quick unlock** (off by default): open a profile with **Windows Hello** (needs a TPM) or an **Android fingerprint**. The password itself is never kept: the vault key is sealed to a key in the TPM or the Android Keystore. Not offered on Linux, macOS, iPhone or iPad, never synced or exported.
+- **Passcode** (off by default): a lock screen once Submarine was minimized for as long as you choose (on a phone, in the background), or had no key, mouse or touch for that long. Each has a switch and a time of its own, from 1 minute to 7 days. Your sessions stay connected behind it, and the profile's password works too; after 5 wrong tries only the password does. Set per profile and per device, never synced or exported. A Wayland desktop doesn't tell apps when they are minimized, so only the second one works there
 - **Portable mode** on Windows: all data in a `submarine-data` folder next to the exe
 - **A copy in a folder** (on a computer): every save also writes the profile's encrypted file into a folder you choose. Put it in OneDrive, Google Drive or Dropbox, and Import opens it on your other computers with the profile's password. It is a copy, not sync
 - **Send feedback** from the app (Settings → Help & feedback, or Feedback on the profile list): only what you type is sent, and a name and an email if you give them — no logs, no list of servers, no system details
@@ -441,7 +442,7 @@ Download from the **[latest release](https://github.com/paulm981/Submarine/relea
 | macOS (Apple silicon) | `Submarine-macos-arm64.dmg` or `.app.zip`, in the releases the Mac build has been added to (see [Builds on GitHub](#builds-on-github)), or [build it on your Mac](#builds-on-github) |
 | Debian / Ubuntu / Mint | `Submarine-linux-amd64.deb` — `sudo apt install ./Submarine-linux-amd64.deb` |
 | Fedora / RHEL / openSUSE | `Submarine-linux-x86_64.rpm` — `sudo dnf install ./Submarine-linux-x86_64.rpm` |
-| Arch / Manjaro / EndeavourOS | `Submarine-linux-x86_64.pkg.tar.zst` — `sudo pacman -U Submarine-linux-x86_64.pkg.tar.zst` |
+| Arch / Manjaro / EndeavourOS | `Submarine-linux-x86_64.pkg.tar.zst` — `sudo pacman -U Submarine-linux-x86_64.pkg.tar.zst`. In releases after v0.6.0-fork.3 the package inside is named `submarine-ssh`: say yes when pacman asks to remove `submarine` |
 | Any Linux | `Submarine-linux-x86_64.AppImage` — `chmod +x` and double-click |
 
 The Windows `.exe` installs for the current user and needs no administrator rights; `/S` installs silently and `/D=<folder>` (last on the line) picks the folder.
