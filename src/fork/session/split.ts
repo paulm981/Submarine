@@ -13,7 +13,7 @@ import type { SessionTerminal } from "./rules";
 
 export const splitActions = ({
   sessionId, splitOn, splitTerminals, setSplitTerminals, setSplitRatios, activeTab, setActiveTab,
-  setTerminals, nextTerminalNumber, ownLogin,
+  setTerminals, nextTerminalNumber, ownLogin, frontAway = false,
 }: {
   sessionId: string;
   /** The split is on screen (splitShown). */
@@ -28,6 +28,8 @@ export const splitActions = ({
   nextTerminalNumber: (terminals: SessionTerminal[]) => string;
   /** New terminals of this server log in on their own. */
   ownLogin: boolean;
+  /** The tab in front is in a window of its own (#344): what's added shows alone. */
+  frontAway?: boolean;
 }) => {
   // Show `id` beside what's on screen: added to the split in front, or a new
   // split of the tab in front and `id`.
@@ -36,7 +38,7 @@ export const splitActions = ({
       if (splitTerminals.includes(id)) return;
       setSplitTerminals(prev => [...prev, id]);
       setSplitRatios(prev => [...prev, 1]);
-    } else if (id !== activeTab) {
+    } else if (id !== activeTab && !frontAway) {
       setSplitTerminals([activeTab, id]);
       setSplitRatios([1, 1]);
     }

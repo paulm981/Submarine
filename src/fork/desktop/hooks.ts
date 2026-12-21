@@ -110,15 +110,6 @@ export const useHeldActions = (addLog: AddLog, refreshServers: () => Promise<voi
   return { keepServerSsh, keepAiPolicy };
 };
 
-/** The title bar's tab strip: dragging a server tab to a new place reorders
- *  `sessions` itself, so Ctrl+Tab and All tabs follow it. (Keeping the tab on
- *  screen in view is the original project's, since #326.) */
-export const useTabStrip = <S extends { id: string }>(setSessions: SetList<S>) => {
-  const sessionDrag = useTabDrag("sessions", (dragId, overId, after) =>
-    setSessions(prev => reorderById(prev, dragId, overId, after)));
-  return { sessionDrag };
-};
-
 /** Live Edit copies with changes that were never uploaded, kept when their
  *  session ended or the profile was locked (keep_unsent_edits in lib.rs):
  *  the log says where, and a prompt offers the folder.
@@ -180,10 +171,15 @@ export const useOsBadges = (o: {
  *  for Connect (their #394) doesn't count, so it never brings the question. */
 export const useWouldEnd = (
   sessions: MutableRefObject<{ id: string }[]>, statuses: Record<string, string>, homeShells: MutableRefObject<number>,
+  /** Tabs in windows of their own (#344, util/detach): they close with this one. */
+  away?: MutableRefObject<Record<string, { status: string }>>,
 ) => {
   const statusesRef = useRef(statuses);
   statusesRef.current = statuses;
-  return useCallback(() => wouldEnd(endingTabs(sessions.current, statusesRef.current), homeShells.current), [sessions, homeShells]);
+  return useCallback(() => {
+    const awayOpen = Object.values(away?.current ?? {}).filter((tab) => tab.status !== "idle").length;
+    return wouldEnd(endingTabs(sessions.current, statusesRef.current) + awayOpen, homeShells.current);
+  }, [sessions, homeShells, away]);
 };
 
 /** Closing tabs: one connected session asks first, unless that's turned off

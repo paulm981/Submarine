@@ -1,10 +1,11 @@
-import React from "react";
+import { lazy, Suspense } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import ErrorBoundary from "./components/ErrorBoundary";
 import AppLock from "./components/AppLock";
 import { startAppLock } from "./util/appLock";
 import { IS_IOS, IS_MOBILE } from "./util/platform";
+import { isDetachedWindow } from "./util/detach";
 import { initI18n } from "./i18n";
 import "./App.css";
 import "./fork/dialogFocus.css"; // the focused button in a dialog stands out (#273)
@@ -123,14 +124,26 @@ if (window.visualViewport) {
 window.addEventListener("resize", syncVvHeight);
 window.addEventListener("orientationchange", syncVvHeight);
 
+// A window a tab moved into (util/detach) shows that tab alone. Its page is a
+// chunk of its own, so the main window starts without it. It has its own
+// error screen too: this one's "Try to continue" closes the open profile,
+// which is the main window's.
+const DetachedApp = lazy(() => import("./DetachedApp"));
+
 // The device's language is loaded before the first screen, so the app never
 // shows English first (src/i18n). It renders even if that fails.
 void initI18n().finally(() => {
   ReactDOM.createRoot(root).render(
     <>
-      <ErrorBoundary>
-        <App />
-      </ErrorBoundary>
+      {isDetachedWindow() ? (
+        <Suspense fallback={null}>
+          <DetachedApp />
+        </Suspense>
+      ) : (
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
+      )}
       {/* Beside the app, so an error in there doesn't take it away. */}
       <AppLock />
     </>,

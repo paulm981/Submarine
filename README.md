@@ -292,6 +292,9 @@ Most SSH clients feel like they were built a decade ago and never updated. Subma
 ### Terminal
 
 - **Tabs as in a browser**: the **+** after the last tab (or Ctrl+Shift+T, ⌘T on a Mac) opens a server, Ctrl+Tab moves between tabs, drag a tab to move it, middle-click to close it
+- **A tab in a window of its own**: drag a server tab or one of its terminals out of the strip, or pick **Open in new window** (Ctrl+Shift+N, ⌘⇧N on a Mac). The terminal goes on where it was, with what scrolled by while it moved. **Back to the main window**, the same keys, or a drag onto the main window puts it back in its place; closing its window asks first, then disconnects it
+
+  <img src="docs/screenshots/fork/tab-window.png" width="330" alt="A server tab's right-click menu, with Open in new window highlighted between Disconnect and Pin active terminal to Wall" />
 - Several shells per session (a new one takes the lowest free number); **rename** tabs
 - **Split** — the button next to + opens another shell on the same server beside the one you're in (watch a log in one, work in the other); right-click it to put an open tab beside this one or to stack them top and bottom
 - **Fast output never freezes the app** — a busy `tail -f` or a `cat` of a huge file is sent as raw bytes and paced by what the window has drawn; when a stream stays faster than the screen can show, the oldest unseen part is skipped with a note in the terminal, and Ctrl+C still answers at once. Escape sequences with absurd counts (`ESC[999999999S`, which a binary file can contain by chance and which xterm.js would loop on for hours) are ignored

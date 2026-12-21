@@ -1,6 +1,6 @@
 import type { Dispatch, SetStateAction } from "react";
 import { createPortal } from "react-dom";
-import { Bot, Columns, Container, Rows, Sparkles, SplitSquareHorizontal, TerminalSquare } from "lucide-react";
+import { AppWindow, Bot, Columns, Container, Rows, Sparkles, SplitSquareHorizontal, TerminalSquare } from "lucide-react";
 import { KeptMark, KeptTermItems } from "../../components/KeptSessions";
 import { reorderById } from "../../ui/tabDrag";
 import { COMPACT_TAB_NAME, NewsDot } from "../../ui/tabStyle";
@@ -47,7 +47,9 @@ export const JumpGoneChoices = ({ jumpGone, box }: { jumpGone: JumpGone; box?: s
  *  tab) has its own icon, and `aiFullTitle`, in red, while Full access is on. */
 export const TermTabLabel = ({ t, compactTabs, aiFullTitle }: { t: SessionTerminal; compactTabs: boolean; aiFullTitle?: string }) => (
   <>
-    {t.container
+    {t.away
+      ? <AppWindow size={compactTabs ? 12 : 14} className="shrink-0" />
+      : t.container
       ? <Container size={compactTabs ? 12 : 14} className="text-sky-300 shrink-0" />
       : t.ai
         ? <Sparkles size={compactTabs ? 12 : 14} className={aiFullTitle ? "text-rose-300 shrink-0" : "shrink-0"} />
@@ -98,7 +100,7 @@ export const SplitBesideItems = ({ terminals, activeTab, splitOn, splitTerminals
 }) => (
   <>
     {terminals
-      .filter(t => t.id !== activeTab && !(splitOn && splitTerminals.includes(t.id)))
+      .filter(t => t.id !== activeTab && !t.away && !(splitOn && splitTerminals.includes(t.id)))
       .map(t => (
         <button
           key={t.id}

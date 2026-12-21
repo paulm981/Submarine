@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { CSSProperties, Dispatch, MutableRefObject, SetStateAction } from "react";
+import type { CSSProperties, Dispatch, MutableRefObject, PointerEvent as ReactPointerEvent, SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { skipIfKept } from "../../components/KeptSessions";
 import { withCdHere } from "../terminal/here";
@@ -196,9 +196,22 @@ export type TermDrag = ReturnType<typeof useTermDrag>;
 /** A terminal tab's own box: draggable (ui/tabDrag), dimmed while dragged,
  *  with a line on the side a dragged tab would land; its text can't be
  *  selected, so a drag doesn't select it. */
-export const termTabProps = (drag: TermDrag, id: string): ReturnType<TermDrag["tabProps"]> & { className?: string; style?: CSSProperties } => {
+export const termTabProps = (
+  drag: TermDrag,
+  id: string,
+  /** Dragged out of the tab bar, to a window of its own (#344). */
+  out = false,
+  /** The original project's drag out of the tab bar (SessionView's startTermDrag). */
+  onPointerDown?: (e: ReactPointerEvent) => void,
+): Omit<ReturnType<TermDrag["tabProps"]>, "onPointerDown"> & { onPointerDown?: (e: ReactPointerEvent) => void; className?: string; style?: CSSProperties } => {
   const mark = drag.tabMark(id);
-  return { className: `group relative flex items-center select-none ${mark.dim ? 'opacity-50' : ''}`, ...drag.tabProps(id), style: mark.style };
+  const props = drag.tabProps(id);
+  return {
+    className: `group relative flex items-center select-none ${out ? 'opacity-40' : mark.dim ? 'opacity-50' : ''}`,
+    ...props,
+    onPointerDown: (e: ReactPointerEvent) => { props.onPointerDown(e); onPointerDown?.(e); },
+    style: out ? undefined : mark.style,
+  };
 };
 
 /** Share with AI (#32): this tab, with one AI tab; the menu picks which

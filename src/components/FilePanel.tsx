@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useImperativeHandle, forwardRef } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Folder, File, ArrowUp, RefreshCw, Trash2, Edit3, Shield,
@@ -27,6 +28,7 @@ import { minWidthOf, roomForNames, useWidths, writeWidth, type FileColumn } from
 import { expandHome } from "../util/startFolders";
 import { t, tk, tn, tx, useLanguage, useT } from "../i18n";
 import { copyText as copyToClipboard } from "../util/clipboard";
+import { markBusy } from "../util/detach";
 
 // Batch overwrite state shared across items in a single download/upload run.
 // Once the user picks "Overwrite all", "Skip all" or Cancel the kind is sticky
@@ -1041,8 +1043,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
   // ---- OS-level drag-drop into this pane --------------------------------------
   // Tauri 2 routes OS file drops through `tauri://drag-drop`; HTML5 drop events
-  // fire too but their `File.path` is empty inside Tauri. We listen globally and
-  // dispatch only when the cursor landed inside our root: anywhere in the
+  // fire too but their `File.path` is empty inside Tauri. We listen to this
+  // window's drops (a tab moved to a window of its own has its panes there)
+  // and dispatch only when the cursor landed inside our root: anywhere in the
   // pane, the selection bar over the list's end included.
   //
   // Only the remote pane takes OS drops (they're uploads). The local pane is
@@ -1053,7 +1056,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   useEffect(() => {
     if (!sessionId || provider.id !== "remote") return;
     // Unlistened through the promise: the panel can close before it settles.
-    const sub = listen<{ paths: string[]; position: { x: number; y: number } }>(
+    const sub = getCurrentWebviewWindow().listen<{ paths: string[]; position: { x: number; y: number } }>(
       "tauri://drag-drop",
       async (event) => {
         const { paths, position } = event.payload || ({} as any);
@@ -1069,28 +1072,34 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         const batch: OverwriteBatch = { kind: "ask" };
         let count = 0;
         let cancelled = false;
-        for (const p of paths) {
-          if (cancelled) break;
-          const name = (IS_WINDOWS ? p.split(/[\\/]/) : p.split("/")).pop() || "file";
-          notify(t("Uploading {name}...", { name }), "info");
-          try {
-            // A folder goes as in uploadItems: it is given the folder it goes
-            // into. As a file, Unix opens it, and the remote file is created
-            // or emptied before the first read fails.
-            const isDir = await invoke<boolean>("local_is_dir", { path: p }).catch(() => false);
-            const cmd = isDir ? "sftp_upload_dir" : "sftp_upload_file";
-            const remote = isDir ? dir : dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
-            const res = await transferWithOverwriteCheck(
-              (ow) => invoke(cmd, { sessionId, localPath: p, remotePath: remote, overwrite: ow }),
-              name, "upload", paths.length, batch, overwritePrompt
-            );
-            if (res === "done") { count++; notify(t("Uploaded {name}", { name }), "success"); }
-            if (res === "cancelled") { cancelled = true; }
-          } catch (err: any) {
-            // Stopped from its card: the rest of the batch stops with it.
-            if (String(err) === "cancelled") { cancelled = true; break; }
-            notify(t("Upload failed: {error}", { error: String(err) }), "error");
+        // The rest starts from this window: the tab can't move meanwhile.
+        const done = markBusy(sessionId, t("Wait for the file transfers to finish."));
+        try {
+          for (const p of paths) {
+            if (cancelled) break;
+            const name = (IS_WINDOWS ? p.split(/[\\/]/) : p.split("/")).pop() || "file";
+            notify(t("Uploading {name}...", { name }), "info");
+            try {
+              // A folder goes as in uploadItems: it is given the folder it goes
+              // into. As a file, Unix opens it, and the remote file is created
+              // or emptied before the first read fails.
+              const isDir = await invoke<boolean>("local_is_dir", { path: p }).catch(() => false);
+              const cmd = isDir ? "sftp_upload_dir" : "sftp_upload_file";
+              const remote = isDir ? dir : dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+              const res = await transferWithOverwriteCheck(
+                (ow) => invoke(cmd, { sessionId, localPath: p, remotePath: remote, overwrite: ow }),
+                name, "upload", paths.length, batch, overwritePrompt
+              );
+              if (res === "done") { count++; notify(t("Uploaded {name}", { name }), "success"); }
+              if (res === "cancelled") { cancelled = true; }
+            } catch (err: any) {
+              // Stopped from its card: the rest of the batch stops with it.
+              if (String(err) === "cancelled") { cancelled = true; break; }
+              notify(t("Upload failed: {error}", { error: String(err) }), "error");
+            }
           }
+        } finally {
+          done();
         }
         if (cancelled) notify(count > 0 ? t("Upload stopped after {count} of {total} items", { count, total: paths.length }) : t("Upload batch cancelled"), "info");
         // Only if the pane is still there: the user may have moved on.
@@ -1316,6 +1325,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     const key = newArchiveJobId();
     jobCallsRef.current.set(key, key);
     setJobs((cur) => [...cur, { id: key, label, cancelling: false }]);
+    // Its row and Cancel are this window's.
+    const done = sessionId ? markBusy(sessionId, t("Wait for the archive job to finish.")) : () => {};
     let calls = 0;
     const nextId = () => {
       if (jobCallsRef.current.get(key) === null) throw JOB_CANCELLED;
@@ -1326,6 +1337,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     try {
       await work(nextId);
     } finally {
+      done();
       jobCallsRef.current.delete(key);
       setJobs((cur) => cur.filter((job) => job.id !== key));
     }
@@ -1507,6 +1519,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     let count = 0;
     let cancelled = false;
     const limits = await invoke<BatchLimits>("sftp_batch_limits", { sessionId }).catch(() => ONE_BY_ONE);
+    // The rest of the batch starts from this window: the tab can't move to
+    // another one meanwhile (util/detach).
+    const done = markBusy(sessionId, t("Wait for the file transfers to finish."));
     await moveInTurn(items, limits.at_once, aloneInBatch(items, limits.alone_down), () => cancelled, async (e) => {
       try {
         // A folder is given the folder it goes into (the backend adds its
@@ -1524,7 +1539,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         if (String(err) === "cancelled") { cancelled = true; return; }
         notify(t("Download failed for {name}: {error}", { name: visibleName(e.name), error: String(err) }), "error");
       }
-    });
+    }).finally(done);
     if (count > 0) onTransferred?.();
     if (cancelled) {
       notify(count > 0 ? t("Download stopped after {count} of {total} items", { count, total: items.length }) : t("Download batch cancelled"), "info");
@@ -1558,6 +1573,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     let count = 0;
     let cancelled = false;
     const limits = await invoke<BatchLimits>("sftp_batch_limits", { sessionId }).catch(() => ONE_BY_ONE);
+    // The rest of the batch starts from this window: the tab can't move to
+    // another one meanwhile (util/detach).
+    const done = markBusy(sessionId, t("Wait for the file transfers to finish."));
     await moveInTurn(items, limits.at_once, aloneInBatch(items, limits.alone_up), () => cancelled, async (e) => {
       try {
         // For files we pass the remote target as a full file path; for dirs
@@ -1576,7 +1594,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         if (String(err) === "cancelled") { cancelled = true; return; }
         notify(t("Upload failed for {name}: {error}", { name: visibleName(e.name), error: String(err) }), "error");
       }
-    });
+    }).finally(done);
     if (count > 0) onTransferred?.();
     if (cancelled) {
       notify(count > 0 ? t("Upload stopped after {count} of {total} items", { count, total: items.length }) : t("Upload batch cancelled"), "info");

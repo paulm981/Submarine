@@ -199,14 +199,14 @@ export const AiTitleButtons = ({ show, isMobile, v, open, onToggle }: {
 const menuItem = "w-full text-left px-3 py-1.5 hover:bg-white/10 text-zinc-200 disabled:opacity-40 disabled:hover:bg-transparent";
 
 /** In a tab's right-click menu: moving the tab without dragging it
- *  (keyboard, touchpad). */
-export const TabMoveItems = <S extends { id: string }>({ sessions, targetId, setSessions, onDone }: {
-  sessions: S[]; targetId: string; setSessions: (f: (prev: S[]) => S[]) => void; onDone: () => void;
+ *  (keyboard, touchpad). `tabs`: the strip's order, which `setOrder` sets
+ *  (the original project's tab order, DesktopApp's tabOrder). */
+export const TabMoveItems = ({ tabs, targetId, setOrder, onDone }: {
+  tabs: string[]; targetId: string; setOrder: (order: string[]) => void; onDone: () => void;
 }) => {
-  const tabs = sessions.map(s => s.id);
   const at = tabs.indexOf(targetId);
   const moveTo = (to: number) => {
-    setSessions(prev => reorderById(prev, targetId, tabs[to], to > at));
+    setOrder(reorderById(tabs.map(id => ({ id })), targetId, tabs[to], to > at).map(tab => tab.id));
     onDone();
   };
   return (

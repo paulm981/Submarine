@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef, Suspense } from "react";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Plus, X, RefreshCw, Terminal, Key, Trash2,
@@ -71,6 +72,12 @@ import { tk, tn, tx, useT } from "./i18n";
 import { joinSentences } from "./util/sentences";
 import { heldAsShown, heldChanged, isMove, movedOnTheWay, shareGoneFrom, type ShareGone } from "./util/held";
 import { sameServerFields } from "./util/serverRow";
+import { useWindowNote } from "./components/WindowNote";
+import {
+  AI_PAGE_ASKED, CAN_DETACH, FONT_SIZE_ASKED, MAIN_WINDOW, TAB_DRAGGING, TAB_ENDED, TAB_LOG, TAB_RENAMED, TAB_RETURNED, TAB_STATE, TERM_NEW_ASKED, WINDOW_LOST,
+  freezeSession, isSessionPackage, moveToNewWindow, relayWindowEvents, sessionBlocked, setArrivals, thawSession,
+  type Returned, type SessionPackage, type TabDragging, type TabState,
+} from "./util/detach";
 
 // The unlocked app is a chunk of its own (workspace.ts); these stand in for its
 // components and render them directly once it is loaded.
@@ -99,6 +106,9 @@ const EMPTY_CRED = { id: null, name: "", auth_type: "password", username: "", pa
 const EMPTY_KEY = { id: null, name: "", public_key: "", private_key: "", passphrase: "" };
 // How long a slide-over takes to slide out (their duration-500).
 const SLIDE_OUT_MS = 500;
+// A tab dragged lower than this (80 px under the 40 px title bar) leaves for
+// a window of its own when let go (util/detach).
+const TAB_OUT_Y = 120;
 // The status words a Wall tile shows while its session isn't connected (the
 // values of sessionStatuses; tk so the translation list finds them).
 const SESSION_STATUS: Record<string, string> = {
@@ -298,7 +308,6 @@ function DesktopApp() {
     return `${Math.max(wallRows ? 120 : 220, h)}px`;
   })();
   const aiPaneView = Fork.aiPaneViewOf(activeView, sessions, sessionStatuses, sessionActiveTerm, tabLabel);
-  const { sessionDrag } = Fork.useTabStrip(setSessions);
   // Mobile-only session picker toggle. Horizontally-scrolling tabs eat
   // the whole title row on a 400 px phone; replacing them with a compact
   // dropdown gives the tab strip predictable width and matches iOS/
@@ -328,6 +337,30 @@ function DesktopApp() {
       return next;
     });
   }, []);
+  // Tabs moved into windows of their own (util/detach), by window label: the
+  // tab as it was here, and how it is there now, as its window tells. It
+  // comes back here when its window closes.
+  // The ref is always the latest: the windows' events read it, and may come
+  // before a render.
+  type DetachedTab = { label: string; session: Session; status: string; prompt: boolean };
+  const [detached, setDetached] = useState<Record<string, DetachedTab>>({});
+  const detachedRef = useRef(detached);
+  const updateDetached = (change: (prev: Record<string, DetachedTab>) => Record<string, DetachedTab>) => {
+    const next = change(detachedRef.current);
+    if (next === detachedRef.current) return;
+    detachedRef.current = next;
+    setDetached(next);
+  };
+  const detachedTabOf = (sid: string) => Object.values(detachedRef.current).find((d) => d.session.id === sid);
+  // Windows lost before their tab had left here (detachTab sees to them).
+  const lostWindows = useRef(new Set<string>());
+  // Locks so far: a tab that finishes moving after one doesn't stay open.
+  const lockCount = useRef(0);
+  // The window whose tab is dragged over this one by its chip: letting go
+  // puts the tab back here.
+  const [dropHint, setDropHint] = useState<string | null>(null);
+  // Why a tab couldn't move, at the top of the window.
+  const [windowNote, showWindowNote] = useWindowNote();
   // Each saved server's open tab, as its dot shows it on the server's card.
   const serverTabs = useMemo(() => {
     const open: Record<number, string> = {};
@@ -335,11 +368,38 @@ function DesktopApp() {
       if (s.serverId == null) continue;
       open[s.serverId] = promptSessions.has(s.id) ? "waiting" : (sessionStatuses[s.id] ?? "connecting");
     }
+    for (const d of Object.values(detached)) {
+      if (d.session.serverId == null) continue;
+      open[d.session.serverId] = d.prompt ? "waiting" : d.status;
+    }
     return open;
-  }, [sessions, sessionStatuses, promptSessions]);
-  // fork: the tabs' order is `sessions` itself, which the fork's tab drag
-  // reorders (Fork.useTabStrip), so the lists follow it with no second order.
-  const orderedSessions = sessions;
+  }, [sessions, sessionStatuses, promptSessions, detached]);
+  // The tabs' order on the strip, by session id: dragging a tab changes it,
+  // and a new tab goes at the end. The sessions keep their own order, so
+  // their views are never moved around in the page.
+  const [tabOrder, setTabOrder] = useState<string[]>([]);
+  const orderedSessions = useMemo(() => {
+    const byId = new Map(sessions.map((s) => [s.id, s]));
+    const out: Session[] = [];
+    for (const id of tabOrder) {
+      const s = byId.get(id);
+      if (s) { out.push(s); byId.delete(id); }
+    }
+    for (const s of sessions) if (byId.has(s.id)) out.push(s);
+    return out;
+  }, [sessions, tabOrder]);
+  // A closed tab leaves the order: opened again, it goes at the end, and the
+  // next profile, whose tabs are numbered the same way, doesn't get its places.
+  // A tab in a window of its own stays: it is away, not closed, and it takes
+  // its place again when it is handed back. The lock empties both, so no place
+  // is carried into the next profile.
+  useEffect(() => {
+    const open = new Set(sessions.map((s) => s.id));
+    for (const d of Object.values(detached)) open.add(d.session.id);
+    setTabOrder((prev) => (prev.every((id) => open.has(id)) ? prev : prev.filter((id) => open.has(id))));
+  }, [sessions, detached]);
+  // The tab being dragged along the strip, once it has moved.
+  const [draggingTab, setDraggingTab] = useState<string | null>(null);
   // The + after the tabs: its menu opens under it.
   const [openServerAnchor, setOpenServerAnchor] = useState<HTMLElement | null>(null);
 
@@ -1133,11 +1193,15 @@ function DesktopApp() {
   // The statuses as the last run below saw them: a tab counts once per
   // connect, not on every render while it stays connected.
   const statusesSeen = useRef<Record<string, string>>({});
+  // Tabs handed back connected from a window of their own (util/detach): the
+  // same connection, not a new one.
+  const handedBack = useRef<Set<string>>(new Set());
   useEffect(() => {
     const before = statusesSeen.current;
     statusesSeen.current = sessionStatuses;
     for (const [id, status] of Object.entries(sessionStatuses)) {
       if (status !== "connected" || before[id] === "connected") continue;
+      if (handedBack.current.delete(id)) continue;
       const uuid = sessions.find((s) => s.id === id)?.serverUuid ?? quickUuids.current[id];
       if (uuid) noteRecent(uuid);
     }
@@ -1319,7 +1383,7 @@ function DesktopApp() {
   const sessionsRef = useRef(sessions);
   useEffect(() => { sessionsRef.current = sessions; }, [sessions]);
   const homeShellsRef = useRef(0); // Home's terminals (Fork.HomeView)
-  const wouldEnd = Fork.useWouldEnd(sessionsRef, sessionStatuses, homeShellsRef); // a tab waiting for Connect ends nothing
+  const wouldEnd = Fork.useWouldEnd(sessionsRef, sessionStatuses, homeShellsRef, detachedRef); // a tab waiting for Connect ends nothing
 
   // Intercept BOTH the in-app X button (which calls appWindow.close()) AND
   // OS-level closes (Alt+F4, taskbar context-menu close, system shutdown).
@@ -1439,7 +1503,13 @@ function DesktopApp() {
     // limit: one tab stuck on a server that stopped answering must not
     // keep the profile open, with its key in memory, while the screen
     // still waits for the lock.
-    const disconnects = sessions.map((s) =>
+    // The windows tabs moved into close first, without going back here: a
+    // tab moving meanwhile stays here, or closes with its window
+    // (lockCount).
+    lockCount.current += 1;
+    await invoke("detach_close").catch(() => {});
+    const away = Object.values(detachedRef.current).map((d) => d.session);
+    const disconnects = [...sessions, ...away].map((s) =>
       invoke("disconnect_session", { sessionId: s.id })
         .catch((e) => console.error("disconnect on logout failed:", e)));
     await Promise.race([
@@ -1462,6 +1532,9 @@ function DesktopApp() {
     setIsUnlocked(false);
     setActiveProfile(null);
     setSessions([]);
+    updateDetached(() => ({}));
+    lostWindows.current.clear();
+    setDropHint(null);
     setTabNames({});
     setOscTitles({});
     forgetScriptRuns();
@@ -1493,6 +1566,15 @@ function DesktopApp() {
    *  chat with several servers asks for its servers. */
   const openServer = async (server: any, stay = false) => {
     const sessionId = `session-${server.id}`;
+    // Its tab is in a window of its own: that window comes to the front (a
+    // second tab here would have the same session).
+    const away = detachedTabOf(sessionId);
+    if (away) {
+      if (await invoke<boolean>("detach_focus", { label: away.label }).catch(() => false)) return false;
+      // The window is gone without a word: the tab opens here anew.
+      updateDetached((prev) => { const { [away.label]: _, ...rest } = prev; return rest; });
+      await invoke("disconnect_session", { sessionId }).catch(() => {});
+    }
     const existing = sessions.find(s => s.id === sessionId);
     const status = sessionStatuses[sessionId] ?? "connecting";
     // Someone moved this server, or the jump host it goes through, and this
@@ -1528,10 +1610,10 @@ function DesktopApp() {
   };
   Fork.useOsBadges({ profile: activeProfile, sessions, statuses: sessionStatuses, servers, detectOs: appSettings.detectOs, refreshServers });
   const { closeSessions, closeTabs } = Fork.useCloseSessions({
-    sessions, statuses: sessionStatuses, confirmClose: appSettings.confirmCloseSession, setAppSettings, clearTabName, setSessions,
+    sessions: orderedSessions, statuses: sessionStatuses, confirmClose: appSettings.confirmCloseSession, setAppSettings, clearTabName, setSessions,
     setSessionStatuses, setMergedSessionIds, broadcast, unpinSessionFromWall, setActiveView, forgetScriptRun,
   });
-  const [allTabsOpen, setAllTabsOpen, titleTabs] = Fork.useTabKeys({ isUnlocked, sessions });
+  const [allTabsOpen, setAllTabsOpen, titleTabs] = Fork.useTabKeys({ isUnlocked, sessions: orderedSessions });
   Fork.useBroadcastWall({ broadcast, frontTerminals: sessionActiveTerm, wallItems, setWallItems, activeView, setActiveView });
   const hideApiAi = Fork.useHideApiAssistant();
   Fork.useHideAiRailView(hideApiAi, activeView, setActiveView);
@@ -1936,10 +2018,215 @@ function DesktopApp() {
   const closeTabRef = useRef(closeTab);
   closeTabRef.current = closeTab;
 
+  // A tab whose window was lost (a crash, a reload) opens here again, in
+  // front, and connects anew: what its window showed is gone with it. Its
+  // view here goes first, so the tab starts over.
+  const reopenLost = async (sess: Session) => {
+    const locks = lockCount.current;
+    flushSync(() => setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev.filter((s) => s.id !== sess.id) : prev)));
+    await invoke("disconnect_session", { sessionId: sess.id }).catch(() => {});
+    // The profile was locked meanwhile: the tab went with it.
+    if (lockCount.current !== locks) return;
+    setSessions((prev) => (prev.some((s) => s.id === sess.id) ? prev : [...prev, sess]));
+    setMergedSessionIds([]);
+    setActiveView(sess.id);
+    showWindowNote(t("A tab's window closed unexpectedly. The tab is back here."));
+  };
+
+  // A server tab moves into a window of its own (util/detach), still
+  // connected: from its menu, its key (Settings → Keyboard shortcuts), or
+  // dragged off the strip (`atPointer`: the window opens under the pointer).
+  // It leaves the strip, keeping its name and place there for its return.
+  const detaching = useRef(new Set<string>());
+  const detachTab = async (sid: string, atPointer: boolean) => {
+    if (!CAN_DETACH || detaching.current.has(sid)) return;
+    const sess = sessions.find((s) => s.id === sid);
+    if (!sess) return;
+    const why = sessionBlocked(sid);
+    if (why) {
+      showWindowNote(why);
+      return;
+    }
+    detaching.current.add(sid);
+    const locks = lockCount.current;
+    const name = tabNames[sid];
+    try {
+      const label = await moveToNewWindow(
+        name ?? sess.serverName,
+        atPointer,
+        async (): Promise<SessionPackage> => ({
+          kind: "session",
+          session: sess,
+          name,
+          title: oscTitles[sid],
+          profile: activeProfile,
+          accent: accentOf(servers.find((x: any) => x.id === sess.serverId)?.color),
+          ...(await freezeSession(sid)),
+        }),
+        () => thawSession(sid),
+      );
+      // The profile was locked meanwhile: the tab goes with it.
+      if (lockCount.current !== locks) {
+        void invoke("detach_close", { labels: [label] }).catch(() => {});
+        void invoke("disconnect_session", { sessionId: sid }).catch(() => {});
+        return;
+      }
+      const lost = lostWindows.current.delete(label);
+      if (!lost) {
+        updateDetached((prev) => ({
+          ...prev,
+          [label]: { label, session: sess, status: sessionStatuses[sid] ?? "connecting", prompt: promptSessions.has(sid) },
+        }));
+      }
+      // The strip as it stands now, so the tab finds its place again when it
+      // is handed back: until a tab has been dragged there is no order to
+      // keep, and the tab would land at the end.
+      setTabOrder((prev) => (prev.includes(sid) ? prev : orderedSessions.map((s) => s.id)));
+      setSessions((prev) => prev.filter((s) => s.id !== sid));
+      setSessionStatuses((prev) => { const { [sid]: _, ...rest } = prev; return rest; });
+      broadcast.removeSession(sid);
+      setMergedSessionIds((prev) => {
+        const next = prev.filter((id) => id !== sid);
+        return next.length < 2 ? [] : next;
+      });
+      unpinSessionFromWall(sid);
+      handlePromptChange(sid, false);
+      setActiveView((prev) => (prev === sid ? "nodes" : prev));
+      // Its window was lost before the tab had left here.
+      if (lost) void reopenLost(sess);
+    } catch (e) {
+      showWindowNote(joinSentences(t("The tab couldn't move to a new window."), errText(e)));
+    } finally {
+      detaching.current.delete(sid);
+    }
+  };
+  const detachTabRef = useRef(detachTab);
+  detachTabRef.current = detachTab;
+
+  // What the tabs' own windows tell this one (util/detach).
+  useEffect(() => {
+    if (!CAN_DETACH) return;
+    const drop = (label: string) => {
+      updateDetached((prev) => {
+        if (!prev[label]) return prev;
+        const { [label]: _, ...rest } = prev;
+        return rest;
+      });
+      setDropHint((h) => (h === label ? null : h));
+    };
+    // A tab handed back: it opens here again where it was, as it was there.
+    const takeBack = async ({ key, from, to }: Returned) => {
+      const pkg = await invoke<unknown>("detach_take_back", { key }).catch(() => null);
+      const rec = detachedRef.current[from];
+      if (!rec || rec.session.id !== to.sessionId) {
+        // Nothing here waits for it (the profile was locked meanwhile).
+        if (pkg) void invoke("disconnect_session", { sessionId: to.sessionId }).catch(() => {});
+        return;
+      }
+      drop(from);
+      if (!isSessionPackage(pkg) || pkg.session.id !== rec.session.id) {
+        void reopenLost(rec.session);
+        return;
+      }
+      const sid = rec.session.id;
+      setArrivals(pkg, sid);
+      handleSessionTitle(sid, typeof pkg.title === "string" ? pkg.title : "");
+      if (rec.status === "connected") handedBack.current.add(sid);
+      setSessionStatuses((prev) => ({ ...prev, [sid]: rec.status }));
+      setSessions((prev) => (prev.some((s) => s.id === sid) ? prev : [...prev, rec.session]));
+      setMergedSessionIds([]);
+      setActiveView(sid);
+      void invoke("detach_focus", { label: MAIN_WINDOW }).catch(() => {});
+    };
+    // A server tab here comes to the front (one of its terminals is back,
+    // or asked for another).
+    const toFront = (sid: string) => {
+      if (!sessionsRef.current.some((s) => s.id === sid)) return;
+      setMergedSessionIds((m) => (m.length === 0 || m.includes(sid) ? m : []));
+      setActiveView(sid);
+    };
+    const offs = [
+      listen<TabState>(TAB_STATE, (e) => {
+        const { sessionId, status, prompt } = (e.payload ?? {}) as Partial<TabState>;
+        if (typeof sessionId !== "string" || typeof status !== "string") return;
+        const waiting = prompt === true;
+        updateDetached((prev) => {
+          const rec = Object.values(prev).find((d) => d.session.id === sessionId);
+          if (!rec || (rec.status === status && rec.prompt === waiting)) return prev;
+          return { ...prev, [rec.label]: { ...rec, status, prompt: waiting } };
+        });
+      }),
+      listen<{ msg?: unknown; type?: unknown }>(TAB_LOG, (e) => {
+        const { msg, type } = e.payload ?? {};
+        if (typeof msg === "string") addLog(msg, typeof type === "string" ? type : "info");
+      }),
+      // Its tab closed there, or its window did with it disconnected.
+      listen<{ sessionId?: unknown; label?: unknown }>(TAB_ENDED, (e) => {
+        const { sessionId, label } = e.payload ?? {};
+        if (typeof label !== "string") return;
+        const rec = detachedRef.current[label];
+        if (!rec || rec.session.id !== sessionId) return;
+        drop(label);
+        clearTabName(rec.session.id);
+        clearOscTitle(rec.session.id);
+      }),
+      // The text size and the AI page are this window's.
+      listen<unknown>(FONT_SIZE_ASKED, (e) => {
+        window.dispatchEvent(new CustomEvent(FONT_SIZE_REQUEST, { detail: e.payload }));
+      }),
+      listen<unknown>(AI_PAGE_ASKED, (e) => {
+        window.dispatchEvent(new CustomEvent(AI_OPEN_EVENT, { detail: e.payload ?? {} }));
+      }),
+      // A server tab's window, or a terminal's whose tab is here.
+      listen<TabDragging>(TAB_DRAGGING, (e) => {
+        const { label, over, to } = (e.payload ?? {}) as Partial<TabDragging>;
+        if (typeof label !== "string" || to !== MAIN_WINDOW) return;
+        setDropHint((h) => (over === true ? label : h === label ? null : h));
+      }),
+      listen<Returned>(TAB_RETURNED, (e) => {
+        const { key, from, to } = (e.payload ?? {}) as Partial<Returned>;
+        if (typeof key !== "string" || typeof from !== "string" || typeof to?.sessionId !== "string") return;
+        setDropHint((h) => (h === from ? null : h));
+        // A terminal going back to its tab: that tab's view takes it, and
+        // the tab comes to the front when it is here.
+        if (to.terminalId !== undefined) {
+          toFront(to.sessionId);
+          return;
+        }
+        void takeBack({ key, from, to });
+      }),
+      // A new terminal asked for in a terminal's window opens in its tab
+      // (its view does that): the tab comes to the front when it is here.
+      listen<{ sessionId?: unknown }>(TERM_NEW_ASKED, (e) => {
+        if (typeof e.payload?.sessionId === "string") toFront(e.payload.sessionId);
+      }),
+      listen<string>(WINDOW_LOST, (e) => {
+        const label = e.payload;
+        if (typeof label !== "string") return;
+        setDropHint((h) => (h === label ? null : h));
+        const rec = detachedRef.current[label];
+        if (!rec) {
+          lostWindows.current.add(label);
+          return;
+        }
+        drop(label);
+        void reopenLost(rec.session);
+      }),
+    ];
+    // What changes in one window that the others show too.
+    const unrelay = relayWindowEvents([AI_LEVEL_EVENT, AI_CHATS_DELETED_EVENT, "submarine-held-changed"]);
+    return () => {
+      unrelay();
+      for (const off of offs) void off.then((f) => f()).catch(() => {});
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // The shortcuts that work anywhere in the window (util/shortcuts; Settings →
-  // Keyboard shortcuts): open a server (the + after the last tab), and the
-  // next or the previous tab (Ctrl+Tab and Ctrl+Shift+Tab by default; a
-  // terminal gets Ctrl+Tab as a plain Tab, so the shell loses nothing). In the
+  // Keyboard shortcuts): open a server (the + after the last tab), the open
+  // tab into a window of its own, and the next or the previous tab (Ctrl+Tab
+  // and Ctrl+Shift+Tab by default; a terminal gets Ctrl+Tab as a plain Tab,
+  // so the shell loses nothing). In the
   // capture phase, before a terminal turns the keys into input. Left alone:
   // keys in a remote desktop, which are the remote's own (switching its
   // windows, say), keys while a dialog or a form is open, and the keys
@@ -1976,6 +2263,14 @@ function DesktopApp() {
         void closeTabRef.current(id, true);
         return;
       }
+      if (action === "detachTab") {
+        const id = activeViewRef.current;
+        if (!orderedSessionsRef.current.some((s) => s.id === id)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) void detachTabRef.current(id, false);
+        return;
+      }
       const list = Fork.tabStepList(orderedSessionsRef.current); // fork: Home, Broadcast's tab, then the servers
       if (list.length === 0) return;
       e.preventDefault();
@@ -1988,6 +2283,82 @@ function DesktopApp() {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
+  }, []);
+
+  // Dragging a tab along the strip: it moves past a neighbour once the
+  // pointer crosses that neighbour's middle. Dragged well below the bar or
+  // out of the window, it moves into a window of its own when let go
+  // (detachTab). A drag doesn't select the tab.
+  const tabDrag = useRef<{ id: string; x: number; y: number; moved: boolean; out: boolean } | null>(null);
+  const tabDragged = useRef(false);
+  const [tabOut, setTabOut] = useState(false);
+  const startTabDrag = (e: { button: number; clientX: number; clientY: number; target: EventTarget }, id: string) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("[data-tab-close]")) return;
+    tabDrag.current = { id, x: e.clientX, y: e.clientY, moved: false, out: false };
+  };
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      const d = tabDrag.current;
+      if (!d) return;
+      // The button went up where this page didn't hear it: the drag is over.
+      if ((e.buttons & 1) === 0) {
+        finish(false);
+        return;
+      }
+      if (!d.moved) {
+        if (Math.abs(e.clientX - d.x) < 6 && (!CAN_DETACH || Math.abs(e.clientY - d.y) < 6)) return;
+        d.moved = true;
+        setDraggingTab(d.id);
+        // The rest of the drag comes here, out of the window too.
+        try { tabStripEl.current?.setPointerCapture(e.pointerId); } catch { /* the pointer is up already */ }
+      }
+      const out = CAN_DETACH && (e.clientY > TAB_OUT_Y || e.clientY < 0 || e.clientX < 0 || e.clientX > window.innerWidth);
+      if (out !== d.out) {
+        d.out = out;
+        setTabOut(out);
+      }
+      if (out) return;
+      const strip = tabStripEl.current;
+      if (!strip) return;
+      const tabs = [...strip.querySelectorAll<HTMLElement>("[data-tab-id]")];
+      const now = tabs.map((el) => el.dataset.tabId as string);
+      const others = tabs.filter((el) => el.dataset.tabId !== d.id);
+      const at = others.filter((el) => { const r = el.getBoundingClientRect(); return r.left + r.width / 2 < e.clientX; }).length;
+      const next = others.map((el) => el.dataset.tabId as string);
+      next.splice(at, 0, d.id);
+      if (next.join("\n") === now.join("\n")) return;
+      // A tab in a window of its own is on no strip: it keeps the place it
+      // had, counted from the front, or a drag here while it is away would
+      // send it to the end when it is handed back.
+      setTabOrder((prev) => {
+        const out = [...next];
+        for (const id of prev.filter((i) => !out.includes(i))) {
+          out.splice(Math.min(prev.indexOf(id), out.length), 0, id);
+        }
+        return out;
+      });
+    };
+    // `dropped`: let go (not cancelled); off the bar, the tab moves out.
+    const finish = (dropped: boolean) => {
+      const d = tabDrag.current;
+      tabDrag.current = null;
+      if (!d?.moved) return;
+      setDraggingTab(null);
+      setTabOut(false);
+      // The click that ends a drag doesn't select the tab.
+      tabDragged.current = true;
+      setTimeout(() => { tabDragged.current = false; }, 0);
+      if (dropped && d.out) void detachTabRef.current(d.id, true);
+    };
+    const end = (e: PointerEvent) => finish(e.type === "pointerup");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
   }, []);
 
   // Render helper, NOT a component — it is invoked as `{TitleBar()}` below,
@@ -2244,7 +2615,6 @@ function DesktopApp() {
           const isBroadcastTarget = broadcast.enabled && broadcast.targetSessionIds.has(s.id);
           const isMergedTab = mergedSessionIds.includes(s.id);
           const compact = appSettings.compactTabs; // narrower tabs, long names cut short
-          const drag = sessionDrag.tabMark(s.id);
           // The program's title after the name (#391). The name comes first
           // and stays whole, so a title can't pass for another server.
           const programTitle = oscTitles[s.id];
@@ -2258,10 +2628,11 @@ function DesktopApp() {
           return (
             <div
               key={s.id}
-              {...sessionDrag.tabProps(s.id)}
-              style={drag.style}
               data-tab-id={s.id}
+              onPointerDown={(e) => startTabDrag(e, s.id)}
               onClick={(e) => {
+                // The click that ends a drag along the strip selects nothing.
+                if (tabDragged.current) return;
                 // Ctrl/⌘-click toggles this tab in the split beside the
                 // currently-active session view — a quick keyboard-free
                 // way to tile two servers together without going through
@@ -2297,6 +2668,7 @@ function DesktopApp() {
                 if (!action) return;
                 e.preventDefault();
                 if (action === "closeTab") void closeTab(s.id, true);
+                else void detachTab(s.id, false);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -2320,7 +2692,7 @@ function DesktopApp() {
                   : isMergedTab
                     ? 'text-primary/90 bg-primary/[0.06] hover:bg-primary/10'
                     : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
-              } ${drag.dim ? 'opacity-60' : ''}`}
+              } ${draggingTab === s.id ? 'opacity-60' : ''}`}
             >
               {active && (
                 <span
@@ -2444,7 +2816,7 @@ function DesktopApp() {
         </button>
       )}
       <Fork.AllTabsButton
-        show={isUnlocked} open={allTabsOpen} setOpen={setAllTabsOpen} sessions={sessions} label={tabLabel} statuses={sessionStatuses}
+        show={isUnlocked} open={allTabsOpen} setOpen={setAllTabsOpen} sessions={orderedSessions} label={tabLabel} statuses={sessionStatuses}
         waiting={promptSessions} activeView={activeView} onShow={(sid) => { setMergedSessionIds([]); setActiveView(sid); }} onClose={closeSessions}
       />
       </div>
@@ -2702,7 +3074,7 @@ function DesktopApp() {
                 }}
               >{t("Edit server")}</button>
             )}
-            <Fork.TabMoveItems sessions={sessions} targetId={targetId} setSessions={setSessions} onDone={() => setTabMenu(null)} /><Fork.BulkTabItems targetId={targetId} sessions={sessions} statuses={sessionStatuses} onDone={() => setTabMenu(null)} />
+            <Fork.TabMoveItems tabs={orderedSessions.map(s => s.id)} targetId={targetId} setOrder={setTabOrder} onDone={() => setTabMenu(null)} /><Fork.BulkTabItems targetId={targetId} sessions={sessions} statuses={sessionStatuses} onDone={() => setTabMenu(null)} />
             {/* A tab that hasn't connected yet (opened at startup, or an RDP
                 tab on a phone) connects; there's nothing to disconnect. */}
             <button
@@ -2720,6 +3092,16 @@ function DesktopApp() {
                   setTabMenu(null);
                 }}
               >{t("Disconnect")}</button>
+            )}
+            {/* The tab in a window of its own, still connected. */}
+            {CAN_DETACH && (
+              <button
+                className="w-full text-left px-3 py-1.5 hover:bg-primary/15 hover:text-primary text-zinc-200 flex items-center gap-2"
+                onClick={() => {
+                  setTabMenu(null);
+                  void detachTab(targetId, false);
+                }}
+              >{t("Open in new window")}</button>
             )}
 
             {/* Pin/Unpin the session's currently-active terminal to
@@ -2842,7 +3224,7 @@ function DesktopApp() {
                 setTabMenu(null);
               }}
             >{t("Close tab")}</button>
-            <Fork.TabCloseItems tabs={sessions.map(s => s.id)} targetId={targetId} statuses={sessionStatuses} onPick={(which) => { setTabMenu(null); void closeTabs(which, targetId); }} />
+            <Fork.TabCloseItems tabs={orderedSessions.map(s => s.id)} targetId={targetId} statuses={sessionStatuses} onPick={(which) => { setTabMenu(null); void closeTabs(which, targetId); }} />
           </div>
         </>
         );
@@ -4170,13 +4552,20 @@ function DesktopApp() {
               setSessions(prev => prev.some(s => s.serverId === savedId && (s.serverName !== name || (s.startDir || "") !== startDir))
                 ? prev.map(s => (s.serverId === savedId ? { ...s, serverName: name, startDir } : s))
                 : prev);
+              // And a tab in a window of its own, there.
+              for (const d of Object.values(detachedRef.current)) {
+                if (d.session.serverId !== savedId || d.session.serverName === name) continue;
+                updateDetached(prev => (prev[d.label] ? { ...prev, [d.label]: { ...prev[d.label], session: { ...prev[d.label].session, serverName: name } } } : prev));
+                void emitTo(d.label, TAB_RENAMED, { label: d.label, serverName: name }).catch(() => {});
+              }
             }
             // If we just edited a node whose session is live, re-apply its saved
             // forwarding rules now so a changed/added tunnel comes up without a
             // manual reconnect. The backend cleared the stale tunnel cache when
             // the rules changed, so this re-seeds from the freshly-saved DB rules
             // (idempotent + a no-op when nothing forwarding-related changed).
-            if (newNode.id && sessionStatuses[`session-${savedId}`] === "connected") {
+            // A tab in a window of its own counts too.
+            if (newNode.id && (sessionStatuses[`session-${savedId}`] ?? detachedTabOf(`session-${savedId}`)?.status) === "connected") {
               invoke("restart_session_tunnels", { sessionId: `session-${savedId}`, serverId: savedId }).catch(() => {});
             }
             addLog(newNode.id ? t("Node updated successfully.") : t("Node added successfully."), "success");
@@ -4488,6 +4877,16 @@ function DesktopApp() {
         </div>
       </div>
       )} /></ErrorBoundary>
+      {windowNote}
+      {/* A tab on its way into a window of its own, or back from one. */}
+      {dropHint && <div aria-hidden className="fixed inset-0 z-[89] pointer-events-none ring-2 ring-inset ring-primary/50" />}
+      {(dropHint || (tabOut && draggingTab)) && (
+        <div role="status" className="fixed top-12 left-1/2 -translate-x-1/2 z-[90] pointer-events-none">
+          <span className="block px-3 py-1.5 rounded-md text-[12px] border bg-shade-121a24 border-primary/30 text-zinc-100 shadow-xl">
+            {dropHint ? t("Release to put the tab back") : t("Release to open in a new window")}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

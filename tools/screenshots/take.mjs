@@ -88,6 +88,23 @@ const shots = {
     await save(page, "ai-card-group");
   },
 
+  // A server tab's menu, with Open in new window (#344).
+  async "tab-window"() {
+    const page = await open();
+    const web1 = page.getByRole("button", { name: "web1" }).first();
+    const at = await web1.boundingBox();
+    await web1.click({ button: "right", position: { x: 12, y: at.height - 2 } }); // below its name
+    const item = page.getByRole("button", { name: "Open in new window" });
+    await item.hover();
+    const menu = item.locator("xpath=..");
+    const tab = at;
+    const box = await menu.boundingBox();
+    // The menu's box is wider than its words; the picture stops after them.
+    const x = Math.max(0, Math.min(tab.x, box.x) - 16);
+    const y = Math.max(0, tab.y - 40);
+    await save(page, "tab-window", { x, y, width: box.x + 300 - x, height: box.y + box.height + 16 - y });
+  },
+
   // Push files to servers, at its summary.
   async "bulk-push"() {
     const page = await open();

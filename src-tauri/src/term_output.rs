@@ -38,8 +38,10 @@ pub fn send(terminal_id: &str, channel: &Channel<InvokeResponseBody>, buf: &mut 
 /// back the rest itself (ssh_manager::Outflow stops at what the page hasn't
 /// drawn), so this is reached only by output that was already on its way.
 static HELD_MAX: usize = 8 << 20;
-/// A move not finished in this long goes back to the window it left.
-static HOLD_FOR: std::time::Duration = std::time::Duration::from_secs(15);
+/// A move not finished in this long goes back to the window it left: a
+/// little before the original project's hold of the terminal's end
+/// (ssh_manager::HOLD_EXPIRY) lets that go, so the end comes after.
+static HOLD_FOR: std::time::Duration = std::time::Duration::from_secs(14);
 /// A terminal's id is the page's own; longer than this isn't one.
 static ID_MAX: usize = 128;
 
@@ -65,6 +67,9 @@ enum Way {
 struct Route {
     home: Out,
     way: std::sync::Mutex<Way>,
+    /// The pump ended while the terminal was moving: the route stays, with
+    /// what was held, until the move ends. Set and read under `way`'s lock.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl Route {
@@ -92,7 +97,7 @@ impl Sink {
     /// A pump for `terminal_id` starts, sending on `home`. A terminal opened
     /// again (a reconnect) starts afresh, in the window that opened it.
     pub fn open(terminal_id: &str, home: Out) -> Sink {
-        let route = std::sync::Arc::new(Route { home, way: std::sync::Mutex::new(Way::Shown(Shown::Home)) });
+        let route = std::sync::Arc::new(Route { home, way: std::sync::Mutex::new(Way::Shown(Shown::Home)), ended: Default::default() });
         routes().write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(terminal_id.to_string(), std::sync::Arc::clone(&route));
         Sink { terminal_id: terminal_id.to_string(), route }
     }
@@ -132,10 +137,30 @@ impl Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        let mut routes = routes().write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if routes.get(&self.terminal_id).is_some_and(|r| std::sync::Arc::ptr_eq(r, &self.route)) {
-            routes.remove(&self.terminal_id);
+        {
+            let way = self.route.lock();
+            if matches!(*way, Way::Held { .. }) {
+                // Its last output is held: the move's end hands it on.
+                self.route.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
         }
+        forget(&self.terminal_id, &self.route);
+    }
+}
+
+/// Take `route` out of the map, unless a reconnect has put another there.
+fn forget(terminal_id: &str, route: &std::sync::Arc<Route>) {
+    let mut routes = routes().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if routes.get(terminal_id).is_some_and(|r| std::sync::Arc::ptr_eq(r, route)) {
+        routes.remove(terminal_id);
+    }
+}
+
+/// A move ended: if the pump had ended meanwhile, its route goes now.
+fn forget_if_ended(terminal_id: &str, route: &std::sync::Arc<Route>) {
+    if route.ended.load(std::sync::atomic::Ordering::Relaxed) {
+        forget(terminal_id, route);
     }
 }
 
@@ -145,12 +170,14 @@ fn routes() -> &'static std::sync::RwLock<std::collections::HashMap<String, std:
     ROUTES.get_or_init(Default::default)
 }
 
-fn route(terminal_id: &str) -> Result<std::sync::Arc<Route>, String> {
+/// A terminal's route; `None` when it isn't running (its shell ended, or
+/// its connection dropped), which leaves nothing to move.
+fn route(terminal_id: &str) -> Result<Option<std::sync::Arc<Route>>, String> {
     if terminal_id.len() > ID_MAX {
         return Err("not a terminal".into());
     }
     let routes = routes().read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    routes.get(terminal_id).cloned().ok_or_else(|| "the terminal isn't open".into())
+    Ok(routes.get(terminal_id).cloned())
 }
 
 fn next_generation() -> u64 {
@@ -171,9 +198,10 @@ fn hand_over(out: Vec<u8>, skipped: u64, to: &Out) {
 
 /// Hold a terminal's output: `window`, which shows it, is giving it up. An
 /// empty message on its channel marks the end of what that window gets.
-/// Returns the hold's generation, which a release after `HOLD_FOR` checks.
-fn hold(terminal_id: &str, window: &str) -> Result<u64, String> {
-    let route = route(terminal_id)?;
+/// Returns the hold's generation, which a release after `HOLD_FOR` checks,
+/// or `None` when the terminal isn't running: nothing to hold, no line sent.
+fn hold(terminal_id: &str, window: &str) -> Result<Option<u64>, String> {
+    let Some(route) = route(terminal_id)? else { return Ok(None) };
     let mut way = route.lock();
     match &*way {
         Way::Held { .. } => return Err("the terminal is already moving".into()),
@@ -191,63 +219,110 @@ fn hold(terminal_id: &str, window: &str) -> Result<u64, String> {
         }
     };
     *way = Way::Held { out: Vec::new(), skipped: 0, back, generation };
-    Ok(generation)
+    Ok(Some(generation))
 }
 
 /// `window` takes a terminal that's moving to it, with a channel of its own
-/// (`to`): what was held goes there first, then the rest as it comes.
+/// (`to`): what was held goes there first, then the rest as it comes. A
+/// terminal that isn't held any more (its hold ran out before the window
+/// was ready) is taken over all the same: the window it left has let go of
+/// its view. One that isn't running has nothing to take.
 fn attach(terminal_id: &str, window: &str, to: Out) -> Result<(), String> {
-    let route = route(terminal_id)?;
-    let mut way = route.lock();
-    let Way::Held { out, skipped, .. } = &mut *way else {
-        return Err("the terminal isn't moving".into());
-    };
-    hand_over(std::mem::take(out), *skipped, &to);
-    *way = Way::Shown(Shown::Away { to, window: window.to_string() });
+    let Some(route) = route(terminal_id)? else { return Ok(()) };
+    {
+        let mut way = route.lock();
+        if let Way::Held { out, skipped, .. } = &mut *way {
+            hand_over(std::mem::take(out), *skipped, &to);
+        }
+        *way = Way::Shown(Shown::Away { to, window: window.to_string() });
+    }
+    forget_if_ended(terminal_id, &route);
     Ok(())
 }
 
 /// The move didn't happen: the window it was leaving gets it back, with
 /// what was held. With `generation`, only if that hold is the one still on
 /// (an expired hold's timer must not end a later one).
-fn release(terminal_id: &str, generation: Option<u64>) {
-    let Ok(route) = route(terminal_id) else { return };
-    let mut way = route.lock();
-    let Way::Held { generation: g, .. } = &*way else { return };
-    if generation.is_some_and(|want| want != *g) {
-        return;
+fn release(terminal_id: &str, generation: Option<u64>) -> bool {
+    let Ok(Some(route)) = route(terminal_id) else { return false };
+    {
+        let mut way = route.lock();
+        let Way::Held { generation: g, .. } = &*way else { return false };
+        if generation.is_some_and(|want| want != *g) {
+            return false;
+        }
+        let Way::Held { out, skipped, back, .. } = std::mem::replace(&mut *way, Way::Shown(Shown::Home)) else { return false };
+        hand_over(out, skipped, route.channel(&back));
+        *way = Way::Shown(back);
     }
-    let Way::Held { out, skipped, back, .. } = std::mem::replace(&mut *way, Way::Shown(Shown::Home)) else { return };
-    hand_over(out, skipped, route.channel(&back));
-    *way = Way::Shown(back);
+    forget_if_ended(terminal_id, &route);
+    true
 }
+
+/// A window is gone (closed, or lost): a terminal it showed, or was to get
+/// back, goes to the window it was opened in again.
+#[cfg(desktop)]
+pub(crate) fn window_gone(window: &str) {
+    let routes: Vec<_> = routes().read().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect();
+    for route in routes {
+        let mut way = route.lock();
+        let shown = match &mut *way {
+            Way::Shown(shown) | Way::Held { back: shown, .. } => shown,
+        };
+        if matches!(shown, Shown::Away { window: w, .. } if w == window) {
+            *shown = Shown::Home;
+        }
+    }
+}
+
 
 /// The window showing a terminal gives it up (#344): its output is held until
 /// another window takes it (`terminal_output_attach`), or comes back here
 /// after `HOLD_FOR`. An empty message on this window's channel for the
 /// terminal marks where its part ends.
+///
+/// The terminal's end (`terminal-closed`) waits too, in the original
+/// project's hold (ssh_manager::hold_terminal), and goes after the output.
+///
+/// Answers whether the line was sent. A terminal that isn't running has no
+/// output to hold, so the page doesn't wait for one.
 #[tauri::command]
-pub(crate) async fn terminal_output_hold(webview: tauri::Webview, terminal_id: String) -> Result<(), String> {
-    let generation = hold(&terminal_id, webview.label())?;
+pub(crate) async fn terminal_output_hold(app: tauri::AppHandle, webview: tauri::Webview, terminal_id: String) -> Result<bool, String> {
+    // Their hold first: a pump that ends from here on can't send its end
+    // ahead of the output held below.
+    crate::ssh_manager::hold_terminal(&app, &terminal_id);
+    let generation = match hold(&terminal_id, webview.label()) {
+        Ok(Some(generation)) => generation,
+        Ok(None) => return Ok(false),
+        Err(e) => {
+            crate::ssh_manager::release_terminal(&app, &terminal_id);
+            return Err(e);
+        }
+    };
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(HOLD_FOR).await;
-        release(&terminal_id, Some(generation));
+        if release(&terminal_id, Some(generation)) {
+            crate::ssh_manager::release_terminal(&app, &terminal_id);
+        }
     });
-    Ok(())
+    Ok(true)
 }
 
 /// A window takes a terminal that's moving to it (#344), with a channel of
 /// its own for the terminal's output from here on.
 #[tauri::command]
-pub(crate) async fn terminal_output_attach(webview: tauri::Webview, terminal_id: String, on_output: Out) -> Result<(), String> {
-    attach(&terminal_id, webview.label(), on_output)
+pub(crate) async fn terminal_output_attach(app: tauri::AppHandle, webview: tauri::Webview, terminal_id: String, on_output: Out) -> Result<(), String> {
+    let taken = attach(&terminal_id, webview.label(), on_output);
+    crate::ssh_manager::release_terminal(&app, &terminal_id);
+    taken
 }
 
 /// A move that didn't happen: the window that gave the terminal up gets it
 /// back (#344).
 #[tauri::command]
-pub(crate) async fn terminal_output_release(terminal_id: String) {
+pub(crate) async fn terminal_output_release(app: tauri::AppHandle, terminal_id: String) {
     release(&terminal_id, None);
+    crate::ssh_manager::release_terminal(&app, &terminal_id);
 }
 
 /// Paces a terminal's output to the page as an SSH terminal's is (Outflow),
@@ -396,7 +471,12 @@ mod move_tests {
         pump(&sink, "d");
         assert_eq!(texts(&new_got), ["bc", "d"]);
         assert_eq!(texts(&home_got), ["a", ""]);
-        assert!(attach("move-attach", "detached-1", new).is_err(), "it isn't moving any more");
+        // A window that comes after the hold ran out takes it over all the same.
+        let (late, late_got) = window();
+        attach("move-attach", "detached-2", late).unwrap();
+        pump(&sink, "e");
+        assert_eq!(texts(&late_got), ["e"]);
+        assert_eq!(texts(&new_got), ["bc", "d"]);
     }
 
     // #344: a move that didn't happen gives the window it all back.
@@ -418,13 +498,13 @@ mod move_tests {
         let (new, new_got) = window();
         let sink = Sink::open("move-generation", home);
         let first = hold("move-generation", "main").unwrap();
-        release("move-generation", Some(first));
+        release("move-generation", first);
         let second = hold("move-generation", "main").unwrap();
         pump(&sink, "x");
-        release("move-generation", Some(first));
+        release("move-generation", first);
         assert_eq!(texts(&home_got), ["", ""], "still held");
         attach("move-generation", "detached-1", new).unwrap();
-        release("move-generation", Some(second));
+        release("move-generation", second);
         assert_eq!(texts(&new_got), ["x"]);
     }
 
@@ -450,6 +530,32 @@ mod move_tests {
         assert_eq!(texts(&back_got), ["moving", "home"]);
     }
 
+    // #344: a window that's gone gives its terminals back to the window
+    // they were opened in, also one that was on its way back to it.
+    #[test]
+    #[cfg(desktop)]
+    fn a_window_gone_gives_its_terminals_back() {
+        let (home, home_got) = window();
+        let (away, _) = window();
+        let sink = Sink::open("move-gone", home);
+        hold("move-gone", "main").unwrap();
+        attach("move-gone", "detached-7", away).unwrap();
+        window_gone("detached-7");
+        pump(&sink, "after");
+        hold("move-gone", "main").unwrap();
+        release("move-gone", None);
+        assert_eq!(texts(&home_got), ["", "after", ""]);
+
+        let (away, _) = window();
+        hold("move-gone", "main").unwrap();
+        attach("move-gone", "detached-8", away).unwrap();
+        hold("move-gone", "detached-8").unwrap();
+        pump(&sink, "held");
+        window_gone("detached-8");
+        release("move-gone", None);
+        assert_eq!(texts(&home_got), ["", "after", "", "", "held"]);
+    }
+
     // #344: a terminal opened again (a reconnect) starts afresh; the pump
     // that ended doesn't take the new one's route with it.
     #[test]
@@ -465,8 +571,36 @@ mod move_tests {
         pump(&sink, "fresh");
         assert_eq!(texts(&again_got), ["", "fresh"]);
         drop(sink);
-        assert!(hold("move-reopened", "main").is_err(), "closed: nothing to move");
+        assert_eq!(hold("move-reopened", "main"), Ok(None), "closed: nothing to hold");
+        let (late, late_got) = window();
+        assert_eq!(attach("move-reopened", "detached-1", late), Ok(()), "nor to take");
+        assert!(texts(&late_got).is_empty());
         assert!(hold(&"x".repeat(ID_MAX + 1), "main").is_err());
+    }
+
+    // #344: a pump that ends while its terminal moves (the shell exited, the
+    // connection dropped) leaves what it sent last for the window that takes
+    // it; then the route goes. The same when the move is let go of.
+    #[test]
+    fn output_held_when_the_pump_ends_still_arrives() {
+        let (home, _) = window();
+        let (new, new_got) = window();
+        let sink = Sink::open("move-ended", home);
+        hold("move-ended", "main").unwrap();
+        pump(&sink, "last words");
+        drop(sink);
+        attach("move-ended", "detached-1", new).unwrap();
+        assert_eq!(texts(&new_got), ["last words"]);
+        assert_eq!(hold("move-ended", "detached-1"), Ok(None), "gone once it's handed on");
+
+        let (home, home_got) = window();
+        let sink = Sink::open("move-ended", home);
+        hold("move-ended", "main").unwrap();
+        pump(&sink, "bye");
+        drop(sink);
+        assert!(release("move-ended", None));
+        assert_eq!(texts(&home_got), ["", "bye"]);
+        assert_eq!(hold("move-ended", "main"), Ok(None));
     }
 
     // #344: held output has a limit: the newest half stays, from a line's
@@ -559,6 +693,16 @@ mod tests {
                 ("pty_pump", "flush_timer.as_mut().reset(echo.deadline(FLUSH_WINDOW, out_buf.len()));", 1),
                 ("run_pty_pump", "crate::term_output::Sink::open(&terminal_id, on_output).into_flush()", 1),
             ],
+        );
+        crate::fork_hooks::assert_hooks(
+            "detach.rs",
+            include_str!("detach.rs"),
+            &[("destroyed", "crate::term_output::window_gone(label);", 1)],
+        );
+        crate::fork_hooks::assert_hooks(
+            "lib.rs",
+            include_str!("lib.rs"),
+            &[("", "term_output::terminal_output_hold, term_output::terminal_output_attach, term_output::terminal_output_release,", 1)],
         );
         crate::fork_hooks::assert_hooks(
             "telnet.rs",

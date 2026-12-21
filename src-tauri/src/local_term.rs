@@ -555,7 +555,7 @@ mod pty {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
 
     struct Term {
         master: Box<dyn MasterPty + Send>,
@@ -644,7 +644,7 @@ mod pty {
         )?;
         let (app, id) = (app.clone(), id.to_string());
         tauri::async_runtime::spawn(crate::term_output::pace(id.clone(), on_output, batches, move || {
-            let _ = app.emit(&format!("terminal-closed-{id}"), serde_json::json!({}));
+            crate::ssh_manager::emit_terminal_closed(&app, &id, serde_json::json!({}));
         }));
         Ok(())
     }

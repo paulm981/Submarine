@@ -22,13 +22,17 @@ const OVERRIDES: { file: string; spread: string; upstream: string[] }[] = [
   {
     file: "src/components/SessionView.tsx",
     spread: "Fork.termTabProps",
-    upstream: ['<div key={term.id} className="group relative flex items-center"'],
+    upstream: [
+      "<div key={term.id} className={`group relative flex items-center ${termOut === term.id ? 'opacity-40' : ''}`}",
+      "onPointerDown={(e) => startTermDrag(e, term.id)}",
+    ],
   },
   {
     file: "src/components/SessionView.tsx",
     spread: "Fork.termTabLook",
     upstream: [
       "title={[",
+      'term.away ? t("This terminal is in a window of its own.") : "",',
       'term.container ? t("Container: {name}", { name: term.container.name }) : "",',
       'programTitle ?? "",',
       '].filter(Boolean).join("\\n") || undefined}',
@@ -38,7 +42,7 @@ const OVERRIDES: { file: string; spread: string; upstream: string[] }[] = [
       ": isSplitPartner",
       "? 'bg-primary/[0.04] text-primary/70 border border-primary/10'",
       ": 'text-zinc-300 bg-white/[0.04] border border-white/10 hover:bg-white/[0.08] hover:border-white/20 hover:text-white'",
-      "} ${term.container ? 'ring-1 ring-sky-400/30' : ''} ${term.ai && aiFull ? 'ring-1 ring-rose-500/60' : ''}`}",
+      "} ${term.away ? 'border-dashed opacity-75' : ''} ${term.container ? 'ring-1 ring-sky-400/30' : ''} ${term.ai && aiFull ? 'ring-1 ring-rose-500/60' : ''}`}",
     ],
   },
   {

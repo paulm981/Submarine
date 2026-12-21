@@ -23,6 +23,7 @@ export type ShortcutAction =
   | "openServer"
   | "nextTab"
   | "previousTab"
+  | "detachTab"
   | "closeTab"
   | "newTerminal"
   | "closeTerminal"
@@ -34,8 +35,11 @@ export type ShortcutAction =
   | "selectAll"
   | "copyPath";
 
-/** Shortcuts that work anywhere in the window (DesktopApp). */
-export const APP_SHORTCUTS: readonly ShortcutAction[] = ["openServer", "nextTab", "previousTab", "closeTab"];
+/** Shortcuts that work anywhere in the window (DesktopApp). A tab gets a
+ *  window of its own on a computer only (util/detach). */
+export const APP_SHORTCUTS: readonly ShortcutAction[] = IS_MOBILE
+  ? ["openServer", "nextTab", "previousTab", "closeTab"]
+  : ["openServer", "nextTab", "previousTab", "closeTab", "detachTab"];
 /** Shortcuts that work in the terminal that has the keyboard (TerminalView). */
 export const TERMINAL_SHORTCUTS: readonly ShortcutAction[] = [
   "newTerminal", "closeTerminal", "find", "history", "clear", "copy", "paste", "selectAll",
@@ -55,6 +59,7 @@ export const isClick = (c: Combo): boolean => c.key === MIDDLE;
 type ClickPlace = "tab" | "terminal" | "files";
 const CLICK_PLACES: Partial<Record<ShortcutAction, ClickPlace>> = {
   closeTab: "tab",
+  detachTab: "tab",
   newTerminal: "terminal",
   closeTerminal: "terminal",
   find: "terminal",
@@ -87,6 +92,9 @@ const DEFAULTS: Record<ShortcutAction, string[]> = {
   openServer: [APPLE_KEYS ? "Meta+T" : "Ctrl+Shift+T"],
   nextTab: ["Ctrl+Tab"],
   previousTab: ["Ctrl+Shift+Tab"],
+  // As Windows Terminal's new window. In a tab's own window, the same keys
+  // take it back.
+  detachTab: ctrlShift("N"),
   // A middle click on a tab, as in a browser; it asks first while connected.
   closeTab: [MIDDLE],
   newTerminal: ctrlShift("Plus"),
@@ -449,6 +457,13 @@ const subscribe = (l: () => void) => {
   listeners.add(l);
   return () => { listeners.delete(l); };
 };
+
+// Changed in another window of the app (a tab's own, or the main one).
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === SHORTCUTS_KEY || e.key === null) notify();
+  });
+}
 
 /** The table, kept up to date in a component. */
 export function useShortcuts(): ShortcutTable {
