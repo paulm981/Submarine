@@ -151,18 +151,13 @@ export const HostBadges = ({ h }: { h: ImportedHost }) => (
   </>
 );
 
-/** Under an import row's address: its folder, then its login, key, jump host
- *  and on-connect commands. */
+/** Under an import row's key and jump host (the original project's line):
+ *  its saved login and on-connect commands (MobaXterm's). */
 export const HostDetails = ({ h }: { h: ImportedHost }) => (
   <>
-    {h.folder && h.folder.length > 0 && (
-      <div className="text-[10.5px] text-zinc-500 truncate">{h.folder.join(" › ")}</div>
-    )}
-    {(h.credential || h.identity_file || h.proxy_jump || h.run_on_connect) && (
+    {(h.credential || h.run_on_connect) && (
       <div className="mt-0.5 text-[10.5px] text-zinc-600 truncate">
         {h.credential && <span className="mr-2">login: {h.credential}</span>}
-        {h.identity_file && <span className="mr-2">key: {h.identity_file}</span>}
-        {h.proxy_jump && <span className="mr-2">jump: {h.proxy_jump}</span>}
         {h.run_on_connect && <span>runs: {h.run_on_connect}</span>}
       </div>
     )}

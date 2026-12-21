@@ -20,7 +20,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import { invoke } from "@tauri-apps/api/core";
 import { chooseImportFile, importPicked, parseClientImport } from "../../src/fork/server-form/hostImport";
-import { type ImportedHost, type ImportedSshKey, type ImportReport, type ImportRow, folderParentId, plural, protocolSwitch, rowKey } from "../../src/fork/server-form/rules";
+import { type ImportedHost, type ImportedSshKey, type ImportReport, type ImportRow, folderParentId, plural, protocolSwitch } from "../../src/fork/server-form/rules";
 import { deleteFolderMessage } from "../../src/fork/grid/rules";
 import { jumpHostNote } from "../../src/util/jumpHostNote";
 
@@ -134,14 +134,14 @@ describe("a new folder from the form", () => {
 
 // AddNodePanel's importSelectedHosts before the move, from its picked hosts on.
 const beforeImport = async ({ importHosts, importSelected, importBusy, shared, answerConfirm, setImportBusy, setImportError, setImportDone, refreshServers, refreshFolders, refreshCredentials, refreshSshKeys, onImported }: {
-  importHosts: ImportedHost[]; importSelected: Set<string>; importBusy: boolean; shared: boolean; answerConfirm: boolean;
+  importHosts: ImportedHost[]; importSelected: Set<number>; importBusy: boolean; shared: boolean; answerConfirm: boolean;
   setImportBusy: (b: boolean) => void; setImportError: (e: string | null) => void; setImportDone: (d: string | null) => void;
   refreshServers?: () => unknown; refreshFolders?: () => unknown; refreshCredentials?: () => unknown; refreshSshKeys?: () => unknown; onImported?: () => void;
 }) => {
   if (importSelected.size === 0 || importBusy) return;
   setImportBusy(true);
   setImportError(null);
-  const picked = importHosts.filter((h) => importSelected.has(rowKey(h)));
+  const picked = importHosts.filter((_, i) => importSelected.has(i));
   const keysByPath = new Map<string, ImportedSshKey | null>();
   const keyFailures = new Map<string, string>();
   const keyFiles = [
@@ -235,7 +235,7 @@ const afterImport = async ({ importHosts, importSelected, importBusy, shared, an
   if (importSelected.size === 0 || importBusy) return;
   rest.setImportBusy(true);
   rest.setImportError(null);
-  const picked = importHosts.filter((h) => importSelected.has(rowKey(h)));
+  const picked = importHosts.filter((_, i) => importSelected.has(i));
   const keysByPath = new Map<string, ImportedSshKey | null>();
   const keyFiles = [
     ...new Set(picked.flatMap((h) => [h.identity_file, h.jump_identity_file]).filter((p): p is string => !!p)),
@@ -253,8 +253,8 @@ const host = (alias: string, more: Partial<ImportedHost> = {}): ImportedHost => 
 });
 
 const HOSTS: ImportedHost[] = [
-  host("web", { identity_file: "~/.ssh/id_ed25519", key: "Prod/web", folder: ["Prod"] }),
-  host("web", { identity_file: "~/.ssh/id_ed25519", key: "Test/web", folder: ["Test"], jump_identity_file: "~/.ssh/jump.ppk", proxy_jump: "bastion" }),
+  host("web", { identity_file: "~/.ssh/id_ed25519", row: "Prod/web", folder: ["Prod"] }),
+  host("web", { identity_file: "~/.ssh/id_ed25519", row: "Test/web", folder: ["Test"], jump_identity_file: "~/.ssh/jump.ppk", proxy_jump: "bastion" }),
   host("db", { identity_file: "~/.ssh/locked", credential: "dba", run_on_connect: "sudo -i" }),
   host("desk", { rdp: true, port: 3389 }),
   host("sw1", { telnet: true, port: 23 }),
@@ -263,11 +263,11 @@ const HOSTS: ImportedHost[] = [
 
 const REPORT: ImportReport = {
   added: 4, already_there: 1, folders_created: 2, logins_created: ["dba"], jump_hosts_created: ["bastion"], jump_linked: 1,
-  multi_hop: ["a", "b", "c", "d", "e", "f"], rdp_added: 1, rdp_skipped: ["vnc-box: VNC"],
+  multi_hop: ["a", "b", "c", "d", "e", "f"], rdp_added: 1, rdp_skipped: ["vnc-box: VNC"], left_out: [],
 };
 
 /** One run of an import, as the backend and the panel saw it. */
-const run = async (impl: typeof beforeImport, scenario: { shared: boolean; answerConfirm: boolean; importFails?: boolean; selected: string[] }) => {
+const run = async (impl: typeof beforeImport, scenario: { shared: boolean; answerConfirm: boolean; importFails?: boolean; selected: number[] }) => {
   calls.length = 0;
   const seen: unknown[][] = [];
   answer = (cmd, args) => {
@@ -294,13 +294,13 @@ describe("importing sessions", () => {
   beforeEach(() => { calls.length = 0; });
 
   const scenarios = [
-    { shared: false, answerConfirm: false, selected: HOSTS.map(rowKey) },
-    { shared: true, answerConfirm: true, selected: HOSTS.map(rowKey) },
-    { shared: true, answerConfirm: false, selected: HOSTS.map(rowKey) },
-    { shared: false, answerConfirm: false, selected: ["Test/web", "desk"] },
-    { shared: false, answerConfirm: false, importFails: true, selected: ["Prod/web", "db"] },
-    { shared: false, answerConfirm: false, selected: ["sw1"] },
-    { shared: false, answerConfirm: false, selected: [] },
+    { shared: false, answerConfirm: false, selected: HOSTS.map((_, i) => i) },
+    { shared: true, answerConfirm: true, selected: HOSTS.map((_, i) => i) },
+    { shared: true, answerConfirm: false, selected: HOSTS.map((_, i) => i) },
+    { shared: false, answerConfirm: false, selected: [1, 3] },
+    { shared: false, answerConfirm: false, importFails: true, selected: [0, 2] },
+    { shared: false, answerConfirm: false, selected: [4] },
+    { shared: false, answerConfirm: false, selected: [] as number[] },
   ];
 
   for (const s of scenarios) {
@@ -315,7 +315,7 @@ describe("importing sessions", () => {
   it("sends each picked host with its key ids, in the order shown", async () => {
     const { calls: sent, seen } = await run(afterImport, scenarios[0]);
     const rows = (JSON.parse(sent.find((c) => c.cmd === "import_hosts")!.args) as { rows: ImportRow[] }).rows;
-    expect(rows.map((r) => [rowKey(r.host), r.key_id, r.jump_key_id])).toEqual([
+    expect(rows.map((r) => [r.host.row || r.host.host_alias, r.key_id, r.jump_key_id])).toEqual([
       ["Prod/web", 17, null], ["Test/web", 17, null], ["db", 13, null], ["desk", null, null], ["sw1", null, null], ["left-out", null, null],
     ]);
     // The same key file is read once.
@@ -352,12 +352,59 @@ describe("importing FileZilla's sites", () => {
   });
 });
 
+describe("importing Termius's hosts (#351)", () => {
+  const k = { name: "work", private_key: "PRIVATE", public_key: "", passphrase: "pw" };
+  const hosts = [
+    host("a", { key: k, folder: ["Prod"], proxy: { kind: "socks5", host: "p", port: 1080 } }),
+    host("b", { key: k, password: "unused" }),
+    host("sw", { key: k, protocol: "telnet", port: 23 }),
+  ];
+  const go = async (withKeys: boolean, failKey = false) => {
+    calls.length = 0;
+    const done: unknown[] = [];
+    answer = (cmd) => cmd === "import_ssh_key_text" ? (failKey ? new Error("not a key Submarine can use") : { id: 9, name: "work", reused: false, encrypted: false })
+      : cmd === "import_hosts" ? { ...REPORT, left_out: ["c: a SOCKS4 proxy, which Submarine has none of"] }
+      : cmd === "import_commands" ? 2 : undefined;
+    const quiet = () => {};
+    await importPicked({ picked: hosts, snippets: [{ name: "up", script: "uptime" }], withKeys, keysByPath: new Map(), setImportBusy: quiet, setImportError: quiet, setImportDone: (t) => done.push(t) });
+    const rows = (JSON.parse(calls.find((c) => c.cmd === "import_hosts")!.args) as { rows: ImportRow[] }).rows;
+    return { rows, done: String(done[0]), sent: [...calls] };
+  };
+
+  it("puts a key kept with the hosts in the vault once, and sends on only its id", async () => {
+    const { rows, sent, done } = await go(true);
+    expect(sent.filter((c) => c.cmd === "import_ssh_key_text").map((c) => JSON.parse(c.args)))
+      .toEqual([{ name: "work", privateKey: "PRIVATE", passphrase: "pw" }]);
+    expect(rows.map((r) => [r.host.host_alias, r.key_id, r.host.password])).toEqual([["a", 9, undefined], ["b", 9, undefined], ["sw", null, undefined]]);
+    // The key's text never goes back across with the rows.
+    expect(calls.find((c) => c.cmd === "import_hosts")!.args).not.toContain("PRIVATE");
+    expect(rows[0].host.proxy).toEqual({ kind: "socks5", host: "p", port: 1080 });
+    expect(sent.find((c) => c.cmd === "import_commands")!.args).toBe('{"commands":[{"title":"up","content":"uptime"}]}');
+    expect(done).toContain("2 snippets added to the Library");
+    expect(done).toContain("Left out: c: a SOCKS4 proxy, which Submarine has none of.");
+  });
+
+  it("without keys, reads none, and a password the host kept goes instead", async () => {
+    const { rows, sent } = await go(false);
+    expect(sent.some((c) => c.cmd === "import_ssh_key_text")).toBe(false);
+    expect(rows.map((r) => [r.key_id, r.host.password])).toEqual([[null, undefined], [null, "unused"], [null, undefined]]);
+  });
+
+  it("a key it can't use: the hosts come in without it, and the summary says so", async () => {
+    const { rows, sent, done } = await go(true, true);
+    expect(sent.filter((c) => c.cmd === "import_ssh_key_text")).toHaveLength(1);
+    expect(rows.map((r) => r.key_id)).toEqual([null, null, null]);
+    expect(done).toContain("Couldn't load the key work: not a key Submarine can use.");
+  });
+});
+
 describe("parsing an export", () => {
-  it("sets the hosts, then the line about what it can't import", async () => {
+  it("sets the line about what it can't import, and hands back the hosts", async () => {
     answer = () => ({ hosts: [host("a")], skipped: "1 VNC session can't be imported." });
     const order: unknown[] = [];
-    await parseClientImport("text", (h) => order.push(["hosts", h]), (s) => order.push(["skipped", s]));
-    expect(order).toEqual([["hosts", [host("a")]], ["skipped", "1 VNC session can't be imported."]]);
+    const hosts = await parseClientImport("text", (s) => order.push(["skipped", s]));
+    expect(order).toEqual([["skipped", "1 VNC session can't be imported."]]);
+    expect(hosts).toEqual([host("a")]);
     expect(calls.at(-1)).toEqual({ cmd: "parse_client_import", args: '{"text":"text"}' });
   });
 

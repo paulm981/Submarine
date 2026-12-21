@@ -10,6 +10,7 @@
 //! `use session_import::*`.
 
 use crate::*;
+use rusqlite::OptionalExtension as _;
 
 /// The hosts in an OpenSSH client config, one per alias that names a single
 /// host (not `*`, `?` or `!`), each with what OpenSSH would use for it:
@@ -133,7 +134,7 @@ pub(crate) fn parse_ssh_config_text(contents: &str) -> Vec<ImportedHost> {
     }
     resolve_proxy_jump_aliases(&mut out);
     for (i, h) in out.iter_mut().enumerate() {
-        h.key = i.to_string();
+        h.row = i.to_string();
     }
     out
 }
@@ -293,14 +294,14 @@ pub(crate) struct ImportedHost {
     /// Resolved `ProxyJump`: `[user@]host[:port]`, comma-separated hops.
     /// The import links a single hop to a saved server (host_import.rs).
     pub(crate) proxy_jump: Option<String>,
-    /// Unique within one parse; the picker keys its rows by it (MobaXterm's
-    /// folder and name, else the row's place in the list). Empty means
-    /// `host_alias`.
+    /// Unique within one parse (MobaXterm's folder and name, else the row's
+    /// place in the list). Empty means `host_alias`.
     #[serde(default)]
-    pub(crate) key: String,
-    /// Folder path, outermost first (MobaXterm's session folders).
-    #[serde(default)]
-    pub(crate) folder: Vec<String>,
+    pub(crate) row: String,
+    /// Folder path, outermost first (MobaXterm's session folders, Termius's
+    /// groups). None or empty: at the top.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) folder: Option<Vec<String>>,
     /// A MobaXterm saved login (`[name]` as the user name): the host signs in
     /// with that Login rather than a user of its own.
     #[serde(default)]
@@ -330,6 +331,173 @@ pub(crate) struct ImportedHost {
     /// server, after the page asks when the profile is shared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) password: Option<String>,
+    /// The passphrase of `identity_file`, when the source has it (a Termius
+    /// CSV from the export tools).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) identity_passphrase: Option<String>,
+    /// A key that came as text (Termius keeps its keys in its own data). The
+    /// page puts it in the vault once (`import_ssh_key_text`) and sends back
+    /// only its id, so it's never read from the page.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<ImportedKey>,
+    /// A SOCKS5 or HTTP proxy the server goes through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) proxy: Option<ImportedProxy>,
+    /// A proxy the source has that Submarine can't use: what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) proxy_left_out: Option<String>,
+    /// Port forwards, saved stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tunnels: Option<Vec<ImportedTunnel>>,
+    /// Host keys the source trusts for this host and port, as "type base64".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_keys: Option<Vec<String>>,
+}
+
+/// A port forward, as a server's `tunnels` keep one (tunnel::TunnelSpec):
+/// "L", "R" or "D", the side that listens, and where it goes.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone)]
+pub(crate) struct ImportedTunnel {
+    pub(crate) kind: String,
+    pub(crate) local: String,
+    pub(crate) remote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+}
+
+/// A private key that came with an imported host (see `ImportedHost::key`).
+/// Wiped from memory once sent.
+#[derive(serde::Serialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop, Clone)]
+pub(crate) struct ImportedKey {
+    /// The key's name in the source, its name in the vault.
+    pub(crate) name: String,
+    pub(crate) private_key: String,
+    pub(crate) public_key: String,
+    pub(crate) passphrase: Option<String>,
+}
+
+/// A SOCKS5 or HTTP proxy, as a server's proxy setting has them.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone)]
+pub(crate) struct ImportedProxy {
+    /// "socks5" or "http".
+    pub(crate) kind: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+/// The public half of a private key, from the key alone: an OpenSSH key
+/// carries it in cleartext even when encrypted, and an unencrypted PEM /
+/// PKCS#8 key yields it once decoded (the original project's, #457).
+fn public_key_of(private_key: &str, encrypted: bool) -> Option<String> {
+    let normalized = Zeroizing::new(private_key.replace("\r\n", "\n"));
+    let readable = ssh_key::PrivateKey::from_openssh(normalized.trim()).ok().or_else(|| {
+        if encrypted {
+            None
+        } else {
+            russh::keys::decode_secret_key(&normalized, None).ok()
+        }
+    });
+    readable.and_then(|p| p.public_key().to_openssh().ok())
+}
+
+/// The longest name a key that came as text is kept under.
+static MAX_KEY_NAME_CHARS: usize = 200;
+
+/// A key that came as text with an imported host (Termius keeps its keys in
+/// its own data, not in files, #351): checked as a key file is, then into
+/// the vault, or found there already. A key found without a passphrase gets
+/// the one given; one it has is kept. The page asks first when the profile
+/// is shared, as for a key file.
+#[tauri::command]
+pub(crate) async fn import_ssh_key_text(
+    app: tauri::AppHandle,
+    name: String,
+    private_key: String,
+    passphrase: Option<String>,
+) -> Result<crate::ImportedSshKey, String> {
+    let private_key = Zeroizing::new(private_key);
+    let passphrase = passphrase.map(Zeroizing::new).filter(|p| !p.is_empty());
+    if private_key.len() as u64 > crate::SSH_KEY_MAX_BYTES {
+        return Err("[SSH] KEY_TOO_LARGE: that isn't a private key.".into());
+    }
+    crate::validate_ssh_private_key(&private_key)?;
+    let encrypted = crate::private_key_is_encrypted(&private_key);
+    let public_key = public_key_of(&private_key, encrypted).unwrap_or_default();
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_KEY_NAME_CHARS).collect();
+    let requested = if name.is_empty() { "Imported key".to_string() } else { name };
+    tokio::task::spawn_blocking(move || {
+        use tauri::Manager as _;
+        let state = app.state::<DbState>();
+        let (key, changed) = {
+            let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+            let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+            store_key_text(conn, &requested, &public_key, &private_key, passphrase.as_deref().map(String::as_str), encrypted)?
+        };
+        if changed {
+            crate::save_vault_internal(&state)?;
+        }
+        Ok(key)
+    })
+    .await
+    .map_err(|e| format!("[SSH] KEY_IMPORT: {e}"))?
+}
+
+/// Puts a private key in the vault, or finds it there by its own text. The
+/// key, and whether the vault changed.
+fn store_key_text(
+    conn: &rusqlite::Connection,
+    requested: &str,
+    public_key: &str,
+    private_key: &str,
+    passphrase: Option<&str>,
+    encrypted: bool,
+) -> Result<(crate::ImportedSshKey, bool), String> {
+    let found = conn
+        .query_row(
+            "SELECT id, name, COALESCE(passphrase, '') != '' FROM ssh_keys WHERE private_key = ?1 LIMIT 1",
+            rusqlite::params![private_key],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+        )
+        .optional()
+        .map_err(|e| format!("[DATABASE] KEY_LOOKUP_FAILED: {e}"))?;
+    if let Some((id, name, had)) = found {
+        let mut changed = false;
+        if let (false, Some(p)) = (had, passphrase) {
+            conn.execute("UPDATE ssh_keys SET passphrase = ?1 WHERE id = ?2", rusqlite::params![p, id])
+                .map_err(|e| format!("[DATABASE] KEY_UPDATE_FAILED: {e}"))?;
+            changed = true;
+        }
+        let encrypted = encrypted && !had && !changed;
+        return Ok((crate::ImportedSshKey { id, name, reused: true, encrypted }, changed));
+    }
+    // Two rows of one name can't be told apart in the key list.
+    let mut name = requested.to_string();
+    for suffix in 2..100 {
+        let taken = conn
+            .query_row("SELECT 1 FROM ssh_keys WHERE name = ?1", rusqlite::params![name], |_| Ok(()))
+            .optional()
+            .map_err(|e| format!("[DATABASE] KEY_LOOKUP_FAILED: {e}"))?
+            .is_some();
+        if !taken {
+            break;
+        }
+        name = format!("{requested} ({suffix})");
+    }
+    conn.execute(
+        "INSERT INTO ssh_keys (name, public_key, private_key, passphrase) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![name, public_key, private_key, passphrase],
+    )
+    .map_err(|e| format!("[DATABASE] KEY_INSERT_FAILED: {e}"))?;
+    let key = crate::ImportedSshKey { id: conn.last_insert_rowid(), name, reused: false, encrypted: encrypted && passphrase.is_none() };
+    Ok((key, true))
+}
+
+/// The hosts of the Termius app on this computer (the original project's
+/// termius/, as it is). Reading its key can show the keychain's question on
+/// macOS, so it's off the async workers.
+#[tauri::command]
+pub(crate) async fn read_termius_hosts() -> Result<crate::termius::TermiusHosts, String> {
+    tokio::task::spawn_blocking(crate::termius::read_installed).await.map_err(|e| e.to_string())?
 }
 
 pub(crate) fn is_putty_reg(trimmed: &str) -> bool {
@@ -345,7 +513,7 @@ pub(crate) fn parse_putty_reg(text: &str) -> Result<Vec<ImportedHost>, String> {
     // Names may repeat (two exports pasted together): the picker keys rows
     // by this.
     for (i, h) in out.iter_mut().enumerate() {
-        h.key = i.to_string();
+        h.row = i.to_string();
     }
     if out.is_empty() {
         return Err(match putty_skipped(&skipped) {
@@ -559,14 +727,14 @@ pub(crate) fn parse_mobaxterm_sessions_in(text: &str, profile_dir: Option<&str>,
             }
         }
         out.push(ImportedHost {
-            key: format!("{}\\{}", folder_key, alias),
+            row: format!("{}\\{}", folder_key, alias),
             host_alias: alias,
             hostname: hostname.to_string(),
             port,
             user: user.to_string(),
             identity_file: (!rdp).then(|| path(14)).flatten(),
             proxy_jump,
-            folder: folder.clone(),
+            folder: (!folder.is_empty()).then(|| folder.clone()),
             credential,
             run_on_connect: (!rdp).then(|| Some(field(7)).filter(|c| !c.is_empty()).map(mobaxterm_unescape)).flatten(),
             jump_identity_file,
@@ -854,5 +1022,37 @@ mod hook_tests {
                 ("run", "read_filezilla_sites", 1),
             ],
         );
+    }
+}
+
+#[cfg(test)]
+mod key_text_tests {
+    use super::store_key_text;
+
+    fn vault() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE ssh_keys(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT);").unwrap();
+        conn
+    }
+
+    // #351: a key that came as text goes into the vault once; importing it
+    // again attaches the same row and gives it a passphrase it lacked.
+    #[test]
+    fn a_key_as_text_is_kept_once() {
+        let conn = vault();
+        let (first, changed) = store_key_text(&conn, "work", "ssh-ed25519 AAAA", "PRIVATE-1", None, true).unwrap();
+        assert!(changed && !first.reused && first.encrypted, "no passphrase yet: it won't connect until one is given");
+        let (again, changed) = store_key_text(&conn, "work", "ssh-ed25519 AAAA", "PRIVATE-1", Some("pw"), true).unwrap();
+        assert!(changed && again.reused && !again.encrypted);
+        assert_eq!(again.id, first.id);
+        let (kept, changed) = store_key_text(&conn, "work", "", "PRIVATE-1", Some("other"), true).unwrap();
+        assert!(!changed && kept.reused && !kept.encrypted, "a passphrase it has is kept");
+        let pass: String = conn.query_row("SELECT passphrase FROM ssh_keys WHERE id = ?1", [first.id], |r| r.get(0)).unwrap();
+        assert_eq!(pass, "pw");
+        // Another key of the same name gets a name of its own.
+        let (other, _) = store_key_text(&conn, "work", "", "PRIVATE-2", None, false).unwrap();
+        assert_eq!((other.name.as_str(), other.reused, other.encrypted), ("work (2)", false, false));
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM ssh_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2);
     }
 }

@@ -20,7 +20,7 @@
 //! - a server already saved with the same name, host, port and folder is
 //!   left alone, so importing the same file twice adds nothing.
 
-use crate::ImportedHost;
+use crate::{ImportedHost, ImportedTunnel};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
@@ -54,6 +54,80 @@ pub(crate) struct ImportReport {
     pub rdp_added: usize,
     /// Remote Desktop sessions left out, with why ("name: reason").
     pub rdp_skipped: Vec<String>,
+    /// A proxy or port forwards a server came without, with why ("name:
+    /// reason"): a kind Submarine has none of, or one that doesn't fit.
+    pub left_out: Vec<String>,
+}
+
+/// At most this many port forwards come in with one server.
+static MAX_IMPORTED_TUNNELS: usize = 64;
+/// And at most this long, each side of one.
+static MAX_TUNNEL_SIDE: usize = 300;
+
+/// An imported server's port forwards as its `tunnels` column keeps them,
+/// stopped (#351). They come from another app's data through the page, so
+/// one that doesn't fit leaves them all out, with why: never repaired.
+fn imported_tunnels(id: i64, list: &[ImportedTunnel]) -> Result<String, String> {
+    if list.len() > MAX_IMPORTED_TUNNELS {
+        return Err(format!("{} port forwards, more than {MAX_IMPORTED_TUNNELS}", list.len()));
+    }
+    let side = |v: &str| v.trim().len() <= MAX_TUNNEL_SIDE && !v.chars().any(char::is_control);
+    let mut out = Vec::with_capacity(list.len());
+    for (i, t) in list.iter().enumerate() {
+        let needs_remote = matches!(t.kind.as_str(), "L" | "R");
+        if !matches!(t.kind.as_str(), "L" | "R" | "D")
+            || t.local.trim().is_empty()
+            || !side(&t.local)
+            || !side(&t.remote)
+            || (needs_remote && t.remote.trim().is_empty())
+        {
+            return Err("a port forward Submarine can't read".into());
+        }
+        let mut rule = serde_json::json!({
+            "rid": format!("t-import-{id}-{i}"),
+            "type": t.kind,
+            "local": t.local.trim(),
+            "remote": t.remote.trim(),
+            "stopped": true,
+        });
+        if let Some(name) = crate::tunnel::clean_name(t.name.as_deref()) {
+            rule["name"] = name.into();
+        }
+        out.push(rule);
+    }
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+/// A server's proxy and port forwards, once it's in: checked as the server
+/// form's would be (`dial::Proxy::of_row`), and left out with why when they
+/// don't fit.
+fn add_proxy_and_tunnels(conn: &Connection, id: i64, h: &ImportedHost, report: &mut ImportReport) -> rusqlite::Result<()> {
+    let name = h.host_alias.trim();
+    if let Some(kind) = h.proxy_left_out.as_deref() {
+        report.left_out.push(format!("{name}: a {} proxy, which Submarine has none of", kind.to_uppercase()));
+    }
+    if let Some(p) = &h.proxy {
+        match crate::dial::Proxy::of_row(Some(&p.kind), Some(&p.host), Some(i64::from(p.port))) {
+            Ok(Some(_)) => {
+                conn.execute(
+                    "UPDATE servers SET proxy_type = ?1, proxy_host = ?2, proxy_port = ?3 WHERE id = ?4",
+                    params![p.kind, p.host.trim(), p.port, id],
+                )?;
+            }
+            Ok(None) => report.left_out.push(format!("{name}: a {} proxy, which Submarine has none of", p.kind.to_uppercase())),
+            Err(why) => report.left_out.push(format!("{name}: {why}")),
+        }
+    }
+    // Port forwards are an SSH server's only.
+    if let Some(list) = h.tunnels.as_deref().filter(|l| !l.is_empty() && h.protocol.is_none() && !h.telnet) {
+        match imported_tunnels(id, list) {
+            Ok(json) => {
+                conn.execute("UPDATE servers SET tunnels = ?1 WHERE id = ?2", params![json, id])?;
+            }
+            Err(why) => report.left_out.push(format!("{name}: {why}")),
+        }
+    }
+    Ok(())
 }
 
 /// `[user@]host[:port]`, with `[v6]:port` for IPv6 literals, and OpenSSH's
@@ -257,7 +331,8 @@ pub(crate) fn import_rows(conn: &Connection, rows: &[ImportRow]) -> Result<Impor
         let host = if h.hostname.trim().is_empty() { name } else { h.hostname.trim() };
         // An FTP site from FileZilla's list (set_server_protocol's kinds).
         let ftp = match h.protocol.as_deref() {
-            None => None,
+            // A Termius CSV says telnet this way.
+            None | Some("telnet") => None,
             Some(p @ ("ftp" | "ftps" | "ftps-implicit")) => Some(p),
             Some(other) => return Err(format!("[DATABASE] SERVER_PROTOCOL_UNKNOWN: {other}")),
         };
@@ -267,7 +342,7 @@ pub(crate) fn import_rows(conn: &Connection, rows: &[ImportRow]) -> Result<Impor
             None => 22,
         };
         let port = if h.port == 0 { usual } else { h.port };
-        let folder_id = folders.resolve(conn, &h.folder).map_err(db)?;
+        let folder_id = folders.resolve(conn, h.folder.as_deref().unwrap_or_default()).map_err(db)?;
 
         if h.rdp {
             if saved.servers.contains_key(&saved_key(name, host, port, folder_id)) {
@@ -303,10 +378,12 @@ pub(crate) fn import_rows(conn: &Connection, rows: &[ImportRow]) -> Result<Impor
             None => None,
         };
         let run = h.run_on_connect.as_deref().map(str::trim).unwrap_or("");
-        let protocol = if h.telnet { Some("telnet") } else { ftp };
+        let telnet = h.telnet || h.protocol.as_deref() == Some("telnet");
+        let protocol = if telnet { Some("telnet") } else { ftp };
         let password = h.password.as_deref().filter(|p| !p.is_empty());
         let id = insert_server(conn, &mut saved, name, host, port, &h.user, credential_id, row.key_id, folder_id, run, protocol, password)
             .map_err(db)?;
+        add_proxy_and_tunnels(conn, id, h, &mut report).map_err(db)?;
         report.added += 1;
         by_alias.entry(name.to_lowercase()).or_insert(id);
         // `none` is OpenSSH's "no jump host", e.g. to override a wildcard block.
@@ -501,6 +578,81 @@ mod tests {
         conn
     }
 
+    fn row(host: ImportedHost) -> ImportRow {
+        ImportRow { host, key_id: None, jump_key_id: None }
+    }
+
+    fn forward(kind: &str, local: &str, remote: &str) -> ImportedTunnel {
+        ImportedTunnel { kind: kind.into(), local: local.into(), remote: remote.into(), name: None }
+    }
+
+    // #351: a Termius host's proxy and port forwards come in with it, checked
+    // as the server form's are; what doesn't fit is left out and said so.
+    #[test]
+    fn a_proxy_and_port_forwards_come_in_checked() {
+        let conn = vault();
+        let proxy = |kind: &str, host: &str| crate::ImportedProxy { kind: kind.into(), host: host.into(), port: 1080 };
+        let mut named = forward("L", "8080", "db:5432");
+        named.name = Some("Database".into());
+        let rows = [
+            row(ImportedHost {
+                host_alias: "web".into(),
+                hostname: "web.example".into(),
+                proxy: Some(proxy("socks5", "gate.example")),
+                tunnels: Some(vec![named, forward("D", "1081", "")]),
+                ..Default::default()
+            }),
+            row(ImportedHost {
+                host_alias: "old".into(),
+                hostname: "old.example".into(),
+                proxy_left_out: Some("socks4".into()),
+                tunnels: Some(vec![forward("X", "1", "2")]),
+                ..Default::default()
+            }),
+            row(ImportedHost { host_alias: "bad".into(), hostname: "bad.example".into(), proxy: Some(proxy("http", "a b")), ..Default::default() }),
+            row(ImportedHost {
+                host_alias: "many".into(),
+                hostname: "many.example".into(),
+                tunnels: Some((0..=MAX_IMPORTED_TUNNELS).map(|i| forward("D", &(2000 + i).to_string(), "")).collect()),
+                ..Default::default()
+            }),
+            // A Termius CSV says telnet in `protocol`: no forwards for it.
+            row(ImportedHost {
+                host_alias: "switch".into(),
+                hostname: "switch.example".into(),
+                port: 23,
+                protocol: Some("telnet".into()),
+                tunnels: Some(vec![forward("D", "1082", "")]),
+                ..Default::default()
+            }),
+        ];
+        let r = import_rows(&conn, &rows).unwrap();
+        assert_eq!(r.added, 5);
+        let saved = |name: &str| -> (String, String, i64, String, Option<String>) {
+            conn.query_row("SELECT proxy_type, proxy_host, proxy_port, tunnels, protocol FROM servers WHERE name = ?1", [name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+        };
+        let (kind, host, port, tunnels, _) = saved("web");
+        assert_eq!((kind.as_str(), host.as_str(), port), ("socks5", "gate.example", 1080));
+        let tunnels: Vec<crate::tunnel::TunnelSpec> = serde_json::from_str(&tunnels).unwrap();
+        assert_eq!(tunnels.len(), 2);
+        assert!(tunnels.iter().all(|t| t.stopped), "saved stopped");
+        assert_eq!((tunnels[0].kind.as_str(), tunnels[0].remote.as_str(), tunnels[0].name.as_deref()), ("L", "db:5432", Some("Database")));
+        for name in ["old", "bad", "many"] {
+            let (kind, _, _, tunnels, _) = saved(name);
+            assert_eq!((kind.as_str(), tunnels.as_str()), ("none", "[]"), "{name}");
+        }
+        let (_, _, _, tunnels, protocol) = saved("switch");
+        assert_eq!((tunnels.as_str(), protocol.as_deref()), ("[]", Some("telnet")));
+        assert_eq!(r.left_out.len(), 4, "{:?}", r.left_out);
+        assert!(r.left_out.iter().any(|l| l.starts_with("old: a SOCKS4 proxy")), "{:?}", r.left_out);
+        assert!(r.left_out.iter().any(|l| l.starts_with("old: a port forward")), "{:?}", r.left_out);
+        assert!(r.left_out.iter().any(|l| l.starts_with("bad: The HTTP proxy")), "{:?}", r.left_out);
+        assert!(r.left_out.iter().any(|l| l.starts_with("many: 65 port forwards")), "{:?}", r.left_out);
+    }
+
     #[test]
     fn rdp_sessions_become_rdp_servers_in_their_folder() {
         let conn = vault();
@@ -509,7 +661,7 @@ mod tests {
                 host_alias: "desk (GUI)".into(),
                 hostname: "desk.example".into(),
                 port: 3389,
-                folder: vec!["Prod".into()],
+                folder: Some(vec!["Prod".into()]),
                 credential: Some("OPS".into()),
                 rdp: true,
                 ..Default::default()
@@ -539,7 +691,7 @@ mod tests {
                 host_alias: name.into(),
                 hostname: host.into(),
                 port: 22,
-                folder: folder.iter().map(|s| s.to_string()).collect(),
+                folder: Some(folder.iter().map(|s| s.to_string()).collect()),
                 credential: login.map(Into::into),
                 run_on_connect: Some("sudo -i".into()),
                 proxy_jump: jump.map(Into::into),

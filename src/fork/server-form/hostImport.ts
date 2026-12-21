@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { type ClientImport, type ImportedHost, type ImportedSshKey, type ImportReport, type ImportRow, errText, plural } from "./rules";
+import { type ClientImport, type ImportedHost, type ImportedKeyText, type ImportedSnippet, type ImportedSshKey, type ImportReport, type ImportRow, errText, plural } from "./rules";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // The fork's import of sessions from MobaXterm, PuTTY, ~/.ssh/config or JSON
@@ -10,12 +10,12 @@ import { type ClientImport, type ImportedHost, type ImportedSshKey, type ImportR
 type SetText = (text: string | null) => void;
 
 /** `parse_client_import` on a pasted (or chosen) export: its hosts, and the
- *  line about the sessions it can't import (MobaXterm VNC…). In
- *  parsePastedImport, in place of its `invoke` and `setImportHosts`. */
-export const parseClientImport = async (text: string, setHosts: (hosts: ImportedHost[]) => void, setSkipped: SetText) => {
+ *  line about the sessions it can't import (MobaXterm VNC…) set on the way.
+ *  In parsePastedImport, in place of its `invoke`. */
+export const parseClientImport = async (text: string, setSkipped: SetText): Promise<ImportedHost[]> => {
   const res = await invoke<ClientImport>("parse_client_import", { text });
-  setHosts(res.hosts);
   setSkipped(res.skipped);
+  return res.hosts;
 };
 
 /** Read an export file (MobaXterm .mxtsessions, PuTTY .reg, JSON) through
@@ -41,8 +41,10 @@ export const chooseImportFile = async (setError: SetText, setText: (text: string
  *  folders, Logins, jump hosts and servers in one transaction. A host whose
  *  key can't be read still imports, signing in without it; the summary says
  *  which key and why (a PuTTY .ppk, say, needs exporting as OpenSSH first). */
-export const importPicked = async ({ picked, withKeys, withPasswords = true, keysByPath, setImportBusy, setImportError, setImportDone, refreshServers, refreshFolders, refreshCredentials, refreshSshKeys, onImported }: {
+export const importPicked = async ({ picked, snippets = [], withKeys, withPasswords = true, keysByPath, setImportBusy, setImportError, setImportDone, refreshServers, refreshFolders, refreshCredentials, refreshSshKeys, onImported }: {
   picked: ImportedHost[];
+  // Termius's snippets, for the Library (none unless ticked).
+  snippets?: ImportedSnippet[];
   withKeys: boolean;
   withPasswords?: boolean;
   keysByPath: Map<string, ImportedSshKey | null>;
@@ -68,19 +70,45 @@ export const importPicked = async ({ picked, withKeys, withPasswords = true, key
     keysByPath.set(path, key);
     return key;
   };
+  // Keys that came with the hosts as text (Termius), by their text: one
+  // vault row for every host that uses one. `null`: refused, as it isn't a
+  // key Submarine can use.
+  const keysByText = new Map<string, ImportedSshKey | null>();
+  const loadKeyText = async (k: ImportedKeyText): Promise<ImportedSshKey | null> => {
+    if (!withKeys) return null;
+    if (keysByText.has(k.private_key)) return keysByText.get(k.private_key) ?? null;
+    let key: ImportedSshKey | null = null;
+    try {
+      key = await invoke<ImportedSshKey>("import_ssh_key_text", { name: k.name, privateKey: k.private_key, passphrase: k.passphrase });
+    } catch (e) {
+      keyFailures.set(k.name, errText(e));
+    }
+    keysByText.set(k.private_key, key);
+    return key;
+  };
   const rows: ImportRow[] = [];
   for (const host of picked) {
-    const key = await loadKey(host.identity_file);
+    const key = host.key && host.protocol !== "telnet" ? await loadKeyText(host.key) : await loadKey(host.identity_file);
     const jumpKey = await loadKey(host.jump_identity_file);
-    // A password FileZilla kept goes only when allowed, and not beside a key.
+    // A password the source kept goes only when allowed, and not beside a
+    // key. The key's text stays here: only its id goes on.
     const dropPassword = !!host.password && (!withPasswords || !!key);
-    rows.push({ host: dropPassword ? { ...host, password: undefined } : host, key_id: key ? key.id : null, jump_key_id: jumpKey ? jumpKey.id : null });
+    rows.push({ host: { ...host, key: undefined, password: dropPassword ? undefined : host.password }, key_id: key ? key.id : null, jump_key_id: jumpKey ? jumpKey.id : null });
   }
   let report: ImportReport | null = null;
   try {
     report = await invoke<ImportReport>("import_hosts", { rows });
   } catch (e) {
     setImportError(errText(e));
+  }
+  // Termius's snippets, to the Library (one already there isn't added again).
+  let snippetsAdded = 0;
+  if (report && snippets.length > 0) {
+    try {
+      snippetsAdded = await invoke<number>("import_commands", { commands: snippets.map((sn) => ({ title: sn.name, content: sn.script })) });
+    } catch (e) {
+      setImportError(`The servers came in, but not the snippets: ${errText(e)}`);
+    }
   }
   setImportBusy(false);
   if (refreshServers) {
@@ -92,7 +120,7 @@ export const importPicked = async ({ picked, withKeys, withPasswords = true, key
   if (refreshCredentials) {
     try { await refreshCredentials(); } catch { /* same */ }
   }
-  if (keysByPath.size > 0 && refreshSshKeys) {
+  if (keysByPath.size + keysByText.size > 0 && refreshSshKeys) {
     try { await refreshSshKeys(); } catch { /* same — the list refreshes on next open */ }
   }
   if (!report) return;
@@ -102,7 +130,7 @@ export const importPicked = async ({ picked, withKeys, withPasswords = true, key
   // Anything the user has to finish goes in the summary the modal shows
   // until Done.
   const todo: string[] = [];
-  const loaded = [...keysByPath.values()].filter((k): k is ImportedSshKey => !!k);
+  const loaded = [...keysByPath.values(), ...keysByText.values()].filter((k): k is ImportedSshKey => !!k);
   const needPassphrase = loaded.filter((k) => k.encrypted).length;
   if (report.logins_created.length > 0) {
     todo.push(
@@ -122,6 +150,9 @@ export const importPicked = async ({ picked, withKeys, withPasswords = true, key
   if (report.rdp_skipped.length > 0) {
     todo.push(`${plural(report.rdp_skipped.length, "Remote Desktop session")} not imported: ${report.rdp_skipped.join("; ")}`);
   }
+  if (report.left_out.length > 0) {
+    todo.push(`Left out: ${report.left_out.slice(0, 5).join("; ")}${report.left_out.length > 5 ? "…" : ""}.`);
+  }
   for (const [path, why] of keyFailures) {
     const ppk = /\.ppk$/i.test(path) ? " PuTTY .ppk keys need converting first: PuTTYgen › Conversions › Export OpenSSH key (force new file format) — the older format can't be read with a passphrase." : "";
     todo.push(`Couldn't load the key ${path}: ${why}.${ppk} Hosts using it were imported without it.`);
@@ -134,6 +165,7 @@ export const importPicked = async ({ picked, withKeys, withPasswords = true, key
     (report.folders_created ? `, ${plural(report.folders_created, "folder")} created` : "") +
     (report.jump_linked ? `, ${report.jump_linked} linked to a jump host` : "") +
     (report.rdp_added ? `, ${plural(report.rdp_added, "RDP server")} added` : "") +
+    (snippetsAdded ? `, ${plural(snippetsAdded, "snippet")} added to the Library` : "") +
     (report.already_there ? `; ${report.already_there} already saved, left as they were` : "") +
     ".";
   setImportDone([summary, ...todo].join("\n\n"));

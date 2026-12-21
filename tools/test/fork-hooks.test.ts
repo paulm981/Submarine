@@ -55,11 +55,11 @@ const HOOKS: { file: string; imports: string[]; uses?: string[]; times?: Record<
     imports: ["../fork/server-form"],
     uses: [
       "Fork.ImportedHostExtra", "Fork.useFocusJump", "Fork.protocolSwitch", "Fork.useImportResult", "Fork.parseClientImport",
-      "Fork.rowKey", "Fork.importPicked", "Fork.folderParentId", "Fork.FolderOptions", "Fork.HeldPasswordNote", "Fork.JumpVia",
+      "Fork.importPicked", "Fork.folderParentId", "Fork.FolderOptions", "Fork.HeldPasswordNote", "Fork.JumpVia",
       "Fork.MoreFields", "Fork.ImportDone", "Fork.ChooseImportFile", "Fork.HostBadges", "Fork.HostDetails", "Fork.ImportSkipped",
       "Fork.ImportDoneButton", "forkImport.setSkipped", "forkImport.setDone", "forkImport.done", "forkImport.skipped",
       "jumpRowRef",
-    ], times: { "Fork.rowKey": 5, "forkImport.setSkipped": 5, "forkImport.setDone": 2, "forkImport.done": 4, "jumpRowRef": 2 },
+    ], times: { "forkImport.setSkipped": 5, "forkImport.setDone": 2, "forkImport.done": 4, "jumpRowRef": 2 },
   },
   { file: "src/components/agents/AgentSettings.tsx", imports: ["../../fork/agentSnippets"], uses: ["<ExtraAgentSnippets"] },
   { file: "src/components/DockerTab.tsx", imports: ["../ui/rootInvoke", "../util/infoFont"] },
