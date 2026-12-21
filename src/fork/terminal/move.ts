@@ -32,7 +32,9 @@ export async function holdTerminalOutput(terminalId: string): Promise<void> {
   fences.set(terminalId, reached);
   let timer = 0;
   try {
-    await invoke('terminal_output_hold', { terminalId });
+    // false: the terminal isn't running (its shell ended, or the connection
+    // dropped), so there's no output to wait for.
+    if (!await invoke<boolean>('terminal_output_hold', { terminalId })) return;
     await Promise.race([fenced, new Promise<void>((resolve) => { timer = window.setTimeout(resolve, FENCE_WAIT_MS); })]);
   } finally {
     window.clearTimeout(timer);
@@ -47,4 +49,7 @@ export const releaseTerminalOutput = (terminalId: string): Promise<boolean> =>
 /** The view a terminal moved to takes its output, over `onOutput`: what was
  *  held first, then the rest as it comes. */
 export const takeTerminalOutput = (terminalId: string, onOutput: Channel<ArrayBuffer>): Promise<boolean> =>
-  invoke('terminal_output_attach', { terminalId, onOutput }).then(() => true, () => false);
+  invoke('terminal_output_attach', { terminalId, onOutput }).then(() => true, (e) => {
+    console.warn(`terminal ${terminalId}: its output didn't follow it here`, e);
+    return false;
+  });

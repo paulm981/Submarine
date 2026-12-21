@@ -100,7 +100,7 @@ export const SplitBesideItems = ({ terminals, activeTab, splitOn, splitTerminals
 }) => (
   <>
     {terminals
-      .filter(t => t.id !== activeTab && !(splitOn && splitTerminals.includes(t.id)))
+      .filter(t => t.id !== activeTab && !t.away && !(splitOn && splitTerminals.includes(t.id)))
       .map(t => (
         <button
           key={t.id}
