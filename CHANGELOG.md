@@ -9,6 +9,11 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.6.0-fork.5
+
+- **Share many tabs with AI from the tab itself.** The **▾** beside a server tab's Share with AI opens a list of the open servers, with All and None, so sharing or unsharing thirty tabs takes one click. ([#383](https://github.com/paulm981/Submarine/issues/383))
+- **Share new tabs as they open.** Tick **Also share tabs I open from now on** under any AI tab's Servers list, and each SSH tab you open after that is shared with that AI tab once it connects. Each command still waits for your Allow. It's off until you tick it, and ends when you untick it or the AI tab closes. ([#383](https://github.com/paulm981/Submarine/issues/383))
+
 ## v0.6.0-fork.4
 
 - **A tab or a terminal in a window of its own.** Drag a server tab, or one of its terminals, out of the tab strip, or pick **Open in new window** (Ctrl+Shift+N). It goes on where it was, with what scrolled by while it moved. **Back to the main window**, or a drag onto the main window, puts it back in its place. Server tabs now reorder as you drag them, the original project's way. ([#344](https://github.com/paulm981/Submarine/issues/344))
