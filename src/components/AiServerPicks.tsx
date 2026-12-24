@@ -1,7 +1,10 @@
 // The open servers' ticks for one AI tab (#356, #363): tick to share, untick
-// to stop, and All or None in one command each. In the AI side pane and in
-// the AI panel (the title bar's AI button), as Broadcast's menu lists them.
+// to stop, and All or None in one command each. In the AI side pane, in the
+// AI panel (the title bar's AI button) and in a server tab's Share with AI
+// menu (#383), as Broadcast's menu lists them. Below them, "Also share tabs
+// I open from now on" (#383, shareSet.ts).
 import { AiTab, SHARE_ALL_MAX, sharedOf } from "../util/ai";
+import { setAutoShare, useAutoShareTab } from "../fork/desktop/shareSet";
 
 /// The open servers' ticks for one AI tab (#356): tick to share, untick to
 /// stop, and All or None in one command each.
@@ -13,6 +16,7 @@ export const ServerPicks = ({ tab, open, disabled, onShare, onUnshare }: {
   onUnshare: (sessionIds: string[]) => void;
 }) => {
   const on = new Set(sharedOf(open, tab).map((s) => s.id));
+  const auto = useAutoShareTab() === tab.id;
   const off = open.filter((s) => !on.has(s.id)).slice(0, SHARE_ALL_MAX);
   const small = "h-6 px-2 rounded border border-white/10 text-[10px] font-bold uppercase tracking-wider text-zinc-300 hover:border-primary/40 hover:text-primary disabled:opacity-40 disabled:pointer-events-none";
   return (
@@ -34,6 +38,13 @@ export const ServerPicks = ({ tab, open, disabled, onShare, onUnshare }: {
           <span className="truncate">{s.name}</span>
         </label>
       ))}
+      <label
+        className="flex items-start gap-2 mt-1 pt-1.5 border-t border-white/5 text-zinc-300 cursor-pointer select-none"
+        title={`Each SSH tab you open after this is shared with ${tab.label} once it connects, until you untick this or ${tab.label} closes. Only one AI tab at a time. Each command still waits for your Allow, unless its server is set otherwise.`}
+      >
+        <input type="checkbox" className="accent-primary mt-0.5" checked={auto} disabled={disabled} onChange={() => setAutoShare(auto ? null : tab.id)} />
+        <span className="leading-snug">Also share tabs I open from now on</span>
+      </label>
     </div>
   );
 };

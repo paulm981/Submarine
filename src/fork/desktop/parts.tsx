@@ -10,6 +10,7 @@ import { reorderById } from "../../ui/tabDrag";
 import { aiMarker, cardsOf, loosestShare, openAiTrust, sharedWith, trustTargetFor, useAi } from "../../util/ai";
 import { type CloseWhich, HAS_HOME, closeCounts } from "./rules";
 import type { SessionTreeState } from "./hooks";
+import { setOpenShareable } from "./shareSet";
 
 const AiPanel = fromForkWorkspace("AiPanel");
 const AiSidePane = fromForkWorkspace("AiSidePane");
@@ -261,6 +262,8 @@ export const DesktopAiPanel = ({ open, onClose, sessions, setActiveView, shareab
   shareable?: { id: string; name: string }[];
 }) => {
   const ai = useAi();
+  // The same list for Share with AI's menu in a server tab (#383).
+  useEffect(() => setOpenShareable(shareable ?? []), [shareable]);
   if (!open || !ai.enabled) return null;
   return (
     <AiPanel

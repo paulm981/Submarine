@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Bot, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Loader2, ShieldAlert, Square, X, Zap } from "lucide-react";
 import { AiDone, AiPending, AiRunning, AiServerAsk, AiServerCandidate, AiSnapshot, cardsOf, openServerTab, pickFrom, serverTarget, copyCard, followLimit, followSoFar, passwordAsk, runnerWarning, sharedOf, suggestPattern, STEERED_BY_OUTPUT, nonRootGrant } from "../util/ai";
 import { ServerPicks } from "./AiServerPicks";
+import { setAutoShare, useAutoShareTab } from "../fork/desktop/shareSet";
 import { formatBytes } from "../fork/bulk/plan";
 import { HIDDEN_CONTROLS } from "../util/fileName";
 import { WILDCARD_WARNING } from "./AiTrust";
@@ -730,6 +731,8 @@ export const AiPanel = ({ snap, onClose, onGoToServer, shareable = [] }: {
   const [error, setError] = useState<string | null>(null);
   // The AI tab whose list of servers to share is open, as Broadcast's menu (#363).
   const [picking, setPicking] = useState<string | null>(null);
+  // The AI tab that also takes the tabs opened from now on (#383).
+  const autoTab = useAutoShareTab();
   const run = (cmd: string, args: Record<string, unknown>) => {
     setError(null);
     invoke(cmd, args).catch((e) => setError(String(e)));
@@ -811,27 +814,25 @@ export const AiPanel = ({ snap, onClose, onGoToServer, shareable = [] }: {
                 )}
               </div>
             </div>
-            {shareable.length > 0 && (
-              <NoFocusButton
-                onPick={() => setPicking((p) => (p === t.id ? null : t.id))}
-                title={`Choose which open servers ${t.label} may ask to run commands on`}
-                className={`shrink-0 h-6 px-2 rounded border text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
-                  picking === t.id ? "border-primary/50 text-primary" : "border-white/10 text-zinc-300 hover:border-primary/40 hover:text-primary"
-                }`}
-              >
-                Servers {sharedOf(shareable, t).length}/{shareable.length}
-                {picking === t.id ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-              </NoFocusButton>
-            )}
             <NoFocusButton
-              onPick={() => run("ai_tab_stop", { tabId: t.id })}
+              onPick={() => setPicking((p) => (p === t.id ? null : t.id))}
+              title={`Choose which open servers ${t.label} may ask to run commands on`}
+              className={`shrink-0 h-6 px-2 rounded border text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
+                picking === t.id ? "border-primary/50 text-primary" : "border-white/10 text-zinc-300 hover:border-primary/40 hover:text-primary"
+              }`}
+            >
+              Servers {sharedOf(shareable, t).length}/{shareable.length}
+              {picking === t.id ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            </NoFocusButton>
+            <NoFocusButton
+              onPick={() => { if (autoTab === t.id) setAutoShare(null); run("ai_tab_stop", { tabId: t.id }); }}
               title={`Stop: share nothing more with ${t.label}, and cancel what it asked for`}
               className="shrink-0 h-6 px-2 rounded border border-white/10 text-[10px] font-bold uppercase tracking-wider text-zinc-300 hover:border-red-400/50 hover:text-red-300 flex items-center gap-1"
             >
               <Square size={9} /> Stop
             </NoFocusButton>
           </div>
-          {picking === t.id && shareable.length > 0 && (
+          {picking === t.id && (
             <ServerPicks
               tab={t}
               open={shareable}

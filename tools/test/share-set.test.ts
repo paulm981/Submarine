@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => 0) }));
 
-const { dueShares, resetShareWaiting, shareableServers, shareWaitingNow, shareWhenConnected, stopWaiting, WAIT_MS } =
+const { autoShareNow, autoSharesDue, withoutClosed, dueShares, resetShareWaiting, setAutoShare, shareableServers, shareWaitingNow, shareWhenConnected, stopWaiting, WAIT_MS } =
   await import("../../src/fork/desktop/shareSet");
 const { SHARE_ALL_MAX, sharedOf } = await import("../../src/util/ai");
 
@@ -68,5 +68,62 @@ describe("the AI pane's ticks", () => {
     const open = [{ id: "s1", name: "web1" }, { id: "s2", name: "web2" }, { id: "s3", name: "db1" }];
     const tab = { servers: [{ session_id: "s3" }, { session_id: "s9" }] } as never;
     expect(sharedOf(open, tab).map((s) => s.id)).toEqual(["s3"]);
+  });
+});
+
+describe("sharing the tabs opened from now on (#383)", () => {
+  const tabs = [
+    { id: "s1", serverName: "web1" },
+    { id: "s2", serverName: "web2" },
+    { id: "s3", serverName: "rdp1", protocol: "rdp" },
+    { id: "s4", serverName: "db1", protocol: "ssh" },
+  ];
+  const all = { s1: "connected", s2: "connected", s3: "connected", s4: "connected" };
+
+  it("is off until turned on, and one AI tab at a time", () => {
+    expect(autoShareNow()).toBeNull();
+    setAutoShare("claude");
+    setAutoShare("codex");
+    expect(autoShareNow()?.tabId).toBe("codex");
+    setAutoShare(null);
+    expect(autoShareNow()).toBeNull();
+  });
+
+  it("takes only SSH tabs opened after it was turned on, once each is connected", () => {
+    const a = { tabId: "claude", before: new Set(["s1"]), done: new Set<string>() };
+    expect(autoSharesDue(a, tabs, { ...all, s4: "connecting" }).map((d) => d.name)).toEqual(["web2"]);
+    expect(autoSharesDue(a, tabs, all).map((d) => d.sessionId)).toEqual(["s2", "s4"]);
+  });
+
+  it("shares each once: one unshared by hand isn't shared again", () => {
+    const a = { tabId: "claude", before: new Set<string>(), done: new Set(["s1", "s2"]) };
+    expect(autoSharesDue(a, tabs, all).map((d) => d.sessionId)).toEqual(["s4"]);
+  });
+
+  it("a tab closed and opened again counts as opened from now on", () => {
+    const a = { tabId: "claude", before: new Set(["s1"]), done: new Set(["s2"]) };
+    expect(withoutClosed(a, new Set(["s1", "s2"]))).toBe(a);
+    // s1 and s2 closed; their servers' tabs open again under the same ids.
+    const after = withoutClosed(a, new Set(["s4"]));
+    expect(autoSharesDue(after, tabs, all).map((d) => d.sessionId)).toEqual(["s1", "s2", "s4"]);
+  });
+
+  it("shares nothing before it has seen which tabs were open already", () => {
+    expect(autoSharesDue({ tabId: "claude", before: null, done: new Set() }, tabs, all)).toEqual([]);
+  });
+
+  it("never more than the backend takes at once", () => {
+    const many = Array.from({ length: SHARE_ALL_MAX + 3 }, (_, i) => ({ id: `n${i}` }));
+    const st = Object.fromEntries(many.map((m) => [m.id, "connected"]));
+    expect(autoSharesDue({ tabId: "claude", before: new Set(), done: new Set() }, many, st)).toHaveLength(SHARE_ALL_MAX);
+  });
+
+  it("is turned on only by the tick a person clicks: nothing else in the page or the backend sets it", () => {
+    const sources = import.meta.glob<string>(["/src/**/*.ts", "/src/**/*.tsx", "/src-tauri/src/**/*.rs"], { query: "?raw", import: "default", eager: true });
+    const turnsOn = Object.entries(sources).filter(([, text]) => /setAutoShare\((?!null\))/.test(text)).map(([p]) => p);
+    expect(turnsOn).toEqual(["/src/components/AiServerPicks.tsx"]);
+    expect(sources["/src/components/AiServerPicks.tsx"]).toContain("onChange={() => setAutoShare(auto ? null : tab.id)}");
+    // No MCP tool or backend command names it.
+    expect(Object.entries(sources).filter(([p, text]) => p.endsWith(".rs") && /auto_?share|autoShare/i.test(text)).map(([p]) => p)).toEqual([]);
   });
 });

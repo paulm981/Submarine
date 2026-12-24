@@ -11,9 +11,13 @@
 //   is connected, in one ai_share_many call per AI tab, and forgets one whose
 //   tab closed, or that waited longer than WAIT_MS (a server that never
 //   connects isn't shared later by surprise).
+// - `setAutoShare` (#383): one AI tab at a time can also take every SSH tab
+//   opened after that, once it connects. Off until turned on, never saved,
+//   and it ends when that AI tab closes or is stopped. It lives here, in the
+//   page: no MCP tool reaches it, so the AI can't turn it on.
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { SHARE_ALL_MAX } from "../../util/ai";
+import { SHARE_ALL_MAX, useAi } from "../../util/ai";
 
 /** A server tab waiting to be shared: with which AI tab, under what name,
  *  and since when. */
@@ -76,10 +80,11 @@ const subscribe = (l: () => void) => {
 export const useShareWaiting = (): ShareWaiting[] => useSyncExternalStore(subscribe, () => waiting);
 
 /** Shares each waiting tab once it's connected (useSessionTree's). */
-export const useShareWhenConnected = (statuses: Record<string, string>, sessions: { id: string }[], onError: (e: unknown) => void) => {
+export const useShareWhenConnected = (statuses: Record<string, string>, sessions: { id: string; serverName?: string; protocol?: string | null }[], onError: (e: unknown) => void) => {
   const list = useShareWaiting();
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  useAutoShare(statuses, sessions, (e) => onErrorRef.current(e));
   useEffect(() => {
     if (!list.length) return;
     const { due, still } = dueShares(list, statuses, new Set(sessions.map((s) => s.id)), Date.now());
@@ -105,6 +110,86 @@ export const useShareWhenConnected = (statuses: Record<string, string>, sessions
   }, [list]);
 };
 
+/** Sharing the tabs opened from now on (#383): with which AI tab, which tabs
+ *  were open already (`before`, null until the next look at the tabs fills
+ *  it), and which were shared this way (each once: one unshared by hand
+ *  stays so). */
+export type AutoShare = { tabId: string; before: ReadonlySet<string> | null; done: ReadonlySet<string> };
+
+let auto: AutoShare | null = null;
+
+/** Share the tabs opened from now on with `tabId`, or stop (null). One AI
+ *  tab at a time: turning it on for one turns it off for the others. */
+export const setAutoShare = (tabId: string | null) => {
+  if ((auto?.tabId ?? null) === tabId) return;
+  auto = tabId ? { tabId, before: null, done: new Set() } : null;
+  changed();
+};
+
+/** The AI tab that takes the tabs opened from now on, if any. */
+export const useAutoShareTab = (): string | null => useSyncExternalStore(subscribe, () => auto?.tabId ?? null);
+
+/** What `auto` shares now: SSH tabs that weren't open when it was turned on,
+ *  connected, and not shared this way yet, at most SHARE_ALL_MAX. Exported
+ *  for the tests. */
+export const autoSharesDue = (
+  a: AutoShare,
+  sessions: { id: string; serverName?: string; protocol?: string | null }[],
+  statuses: Record<string, string>,
+): { sessionId: string; name: string }[] =>
+  a.before === null ? [] : sessions
+    .filter((s) => (s.protocol ?? "ssh") === "ssh" && !a.before!.has(s.id) && !a.done.has(s.id) && statuses[s.id] === "connected")
+    .slice(0, SHARE_ALL_MAX)
+    .map((s) => ({ sessionId: s.id, name: s.serverName ?? s.id }));
+
+/** `a` without the tabs that have closed since: a server's tab opened again
+ *  has the same id (session-<server>), and counts as opened from now on.
+ *  The same object when nothing closed. Exported for the tests. */
+export const withoutClosed = (a: AutoShare, open: ReadonlySet<string>): AutoShare => {
+  const gone = (ids: ReadonlySet<string> | null) => !!ids && [...ids].some((id) => !open.has(id));
+  if (!gone(a.before) && !gone(a.done)) return a;
+  return {
+    ...a,
+    before: a.before && new Set([...a.before].filter((id) => open.has(id))),
+    done: new Set([...a.done].filter((id) => open.has(id))),
+  };
+};
+
+/** Shares the tabs opened from now on (useShareWhenConnected's), and turns it
+ *  off once its AI tab is gone. */
+const useAutoShare = (statuses: Record<string, string>, sessions: { id: string; serverName?: string; protocol?: string | null }[], onError: (e: unknown) => void) => {
+  const tabId = useAutoShareTab();
+  const tabs = useAi().tabs;
+  useEffect(() => {
+    if (!auto) return;
+    if (!tabs.some((t) => t.id === auto!.tabId)) {
+      setAutoShare(null);
+      return;
+    }
+    if (auto.before === null) {
+      // The tabs open when it was turned on aren't "opened from now on".
+      auto = { ...auto, before: new Set(sessions.map((s) => s.id)) };
+      return;
+    }
+    auto = withoutClosed(auto, new Set(sessions.map((s) => s.id)));
+    const due = autoSharesDue(auto, sessions, statuses);
+    if (!due.length) return;
+    auto = { ...auto, done: new Set([...auto.done, ...due.map((d) => d.sessionId)]) };
+    invoke("ai_share_many", { tabId: auto.tabId, tabs: due }).catch(onError);
+  }, [tabId, tabs, statuses, sessions]);
+};
+
+/** The connected SSH tabs, for Share with AI's menu in a server tab (#383):
+ *  DesktopAiPanel keeps it, from the same list the AI panel's ticks use. */
+let openShareable: { id: string; name: string }[] = [];
+export const setOpenShareable = (list: { id: string; name: string }[]) => {
+  if (list.length === openShareable.length && list.every((s, i) => s.id === openShareable[i].id && s.name === openShareable[i].name)) return;
+  openShareable = list;
+  changed();
+};
+export const useOpenShareable = () => useSyncExternalStore(subscribe, () => openShareable);
+
 /** For the tests: start over. */
-export const resetShareWaiting = () => { waiting = []; changed(); };
+export const resetShareWaiting = () => { waiting = []; auto = null; changed(); };
+export const autoShareNow = () => auto;
 export const shareWaitingNow = () => waiting;

@@ -1,6 +1,11 @@
 import type { Dispatch, SetStateAction } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, Bot, Columns, Container, Rows, Sparkles, SplitSquareHorizontal, TerminalSquare } from "lucide-react";
+import { useState } from "react";
+import { AppWindow, Bot, ChevronDown, ChevronUp, Columns, Container, Rows, Sparkles, SplitSquareHorizontal, TerminalSquare } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { ServerPicks } from "../../components/AiServerPicks";
+import { sharedOf } from "../../util/ai";
+import { useOpenShareable } from "../desktop/shareSet";
 import { KeptMark, KeptTermItems } from "../../components/KeptSessions";
 import { reorderById } from "../../ui/tabDrag";
 import { COMPACT_TAB_NAME, NewsDot } from "../../ui/tabStyle";
@@ -116,11 +121,13 @@ export const SplitBesideItems = ({ terminals, activeTab, splitOn, splitTerminals
 
 /** The tool rail's Share with AI: while AI tools are on (Settings › AI
  *  tools). Lit while shared; a click then stops sharing. With more than one
- *  AI tab, a click opens ShareWithAiMenu. */
+ *  AI tab, a click opens ShareWithAiMenu; its ▾ always does, to share or stop
+ *  sharing many tabs at once (#383). */
 export const ShareWithAiButton = ({ share, status, sessionId }: { share: ShareWithAi; status: string; sessionId: string }) => {
   const { ai, aiSharedWith, setAiMenu, shareWithAi, stopSharingWithAi } = share;
   if (!ai.enabled) return null;
   return (
+    <div className="flex items-center">
     <button
       onClick={(e) => {
         if (aiSharedWith.length > 0) return stopSharingWithAi();
@@ -149,31 +156,79 @@ export const ShareWithAiButton = ({ share, status, sessionId }: { share: ShareWi
         {aiSharedWith.length > 0 ? `Shared with ${aiSharedWith.map(t => t.label).join(", ")}` : "Share with AI"}
       </span>
     </button>
+    <button
+      onClick={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        setAiMenu({ x: r.right, y: r.bottom + 4 });
+      }}
+      disabled={ai.tabs.length === 0}
+      title={ai.tabs.length === 0 ? "Share many tabs with AI: start an AI tool from Home's menu first" : "Share many tabs with AI at once, or stop sharing them"}
+      aria-label="Share many tabs with AI"
+      aria-haspopup="menu"
+      className="h-10 sm:h-8 w-6 ml-0.5 rounded-lg flex items-center justify-center text-zinc-400 bg-white/[0.04] border border-white/10 hover:bg-white/[0.08] hover:text-white disabled:opacity-40 disabled:pointer-events-none"
+    >
+      <ChevronDown size={12} />
+    </button>
+    </div>
   );
 };
 
-/** Which AI tab to share this tab with, when more than one is open. */
+/** Share with AI's menu: which AI tab to share this tab with, and for each
+ *  AI tab the open servers' ticks (All, None, one each) and "Also share tabs I
+ *  open from now on" (#383), so thirty tabs take one click, not thirty. */
 export const ShareWithAiMenu = ({ share, name }: { share: ShareWithAi; name: string }) => {
-  const { ai, aiMenu, setAiMenu, shareWithAi } = share;
+  const { ai, aiMenu, setAiMenu, shareWithAi, addLog } = share;
+  const open = useOpenShareable();
+  // The AI tab whose ticks are showing: the only one, or the one picked.
+  const [picking, setPicking] = useState<string | null>(null);
+  const shown = ai.tabs.length === 1 ? ai.tabs[0].id : picking;
+  const run = (cmd: string, args: Record<string, unknown>) => {
+    invoke(cmd, args).catch((e) => addLog(`${cmd === "ai_share_many" ? "AI_SHARE" : "AI_UNSHARE"}: ${e}`, "error"));
+  };
+  const close = () => { setPicking(null); setAiMenu(null); };
   return aiMenu && createPortal(
     <>
-      <div className="fixed inset-0 z-[9998]" onClick={() => setAiMenu(null)} onContextMenu={(e) => { e.preventDefault(); setAiMenu(null); }} />
+      <div className="fixed inset-0 z-[9998]" onClick={close} onContextMenu={(e) => { e.preventDefault(); close(); }} />
       <div
         role="menu"
-        style={{ left: Math.max(8, aiMenu.x - 220), top: aiMenu.y }}
-        className="fixed z-[9999] w-[220px] bg-shade-15151a border border-white/10 rounded-lg shadow-2xl py-1 text-[11.5px]"
+        style={{ left: Math.max(8, aiMenu.x - 300), top: aiMenu.y }}
+        className="fixed z-[9999] w-[300px] max-h-[70vh] overflow-y-auto custom-scrollbar bg-shade-15151a border border-white/10 rounded-lg shadow-2xl py-1 text-[11.5px]"
       >
         <div className="px-3 pt-1 pb-0.5 text-[9.5px] font-bold uppercase tracking-wider text-zinc-500">Share {name} with</div>
         {ai.tabs.map((t) => (
-          <button
-            key={t.id}
-            role="menuitem"
-            onClick={() => shareWithAi(t.id)}
-            className="w-full flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
-          >
-            <Bot size={13} className="text-zinc-500 shrink-0" />
-            <span className="flex-1 truncate">{t.label}</span>
-          </button>
+          <div key={t.id}>
+            <div className="flex items-center">
+              <button
+                role="menuitem"
+                onClick={() => { setPicking(null); shareWithAi(t.id); }}
+                className="flex-1 min-w-0 flex items-center gap-2.5 px-3 py-1.5 hover:bg-white/[0.06] text-zinc-200 hover:text-white text-left"
+              >
+                <Bot size={13} className="text-zinc-500 shrink-0" />
+                <span className="flex-1 truncate">{t.label}</span>
+              </button>
+              {ai.tabs.length > 1 && (
+                <button
+                  onClick={() => setPicking((p) => (p === t.id ? null : t.id))}
+                  title={`Choose which open servers ${t.label} may ask to run commands on`}
+                  className={`shrink-0 mr-2 h-6 px-2 rounded border text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 ${
+                    shown === t.id ? "border-primary/50 text-primary" : "border-white/10 text-zinc-300 hover:border-primary/40 hover:text-primary"
+                  }`}
+                >
+                  Servers {sharedOf(open, t).length}/{open.length}
+                  {shown === t.id ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                </button>
+              )}
+            </div>
+            {shown === t.id && (
+              <ServerPicks
+                tab={t}
+                open={open}
+                disabled={false}
+                onShare={(tabs) => run("ai_share_many", { tabId: t.id, tabs: tabs.map((x) => ({ sessionId: x.id, name: x.name })) })}
+                onUnshare={(ids) => run("ai_unshare_many", { sessionIds: ids, tabId: t.id })}
+              />
+            )}
+          </div>
         ))}
       </div>
     </>,

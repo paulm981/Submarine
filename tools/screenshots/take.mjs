@@ -198,6 +198,21 @@ const shots = {
     await save(page, "ai-share-picks", await around(picks, 60));
   },
 
+  // A server tab's Share with AI ▾ (#383): share it, or tick many open
+  // servers at once, and share the tabs opened from now on.
+  async "ai-share-menu"() {
+    const page = await open();
+    const more = page.getByRole("button", { name: "Share many tabs with AI" }).first();
+    await more.waitFor();
+    await more.click();
+    const menu = page.getByRole("menu").filter({ hasText: /^Share .* with/ }).first();
+    await menu.waitFor();
+    const toggle = menu.getByRole("button", { name: /^Servers \d+\/\d+$/ }).first();
+    if (await toggle.count()) await toggle.click();
+    await menu.getByRole("group", { name: /^Servers shared with / }).waitFor();
+    await save(page, "ai-share-menu", await around(menu, 24));
+  },
+
   // The title bar's AI panel: which open servers each AI tab may ask about,
   // ticked from a list as Broadcast's menu does (#363).
   async "ai-share-panel"() {

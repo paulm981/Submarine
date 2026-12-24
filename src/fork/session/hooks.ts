@@ -255,7 +255,7 @@ export const useShareWithAi = ({ session, displayName, addLog, plusMenu, closePl
     });
   };
   return {
-    ai, aiSharedWith, aiMenu, setAiMenu, shareWithAi, stopSharingWithAi, startAiBeside,
+    ai, aiSharedWith, aiMenu, setAiMenu, shareWithAi, stopSharingWithAi, startAiBeside, addLog,
     /** The AI tools the + menu offers beside this tab (none where it can't). */
     besideTools: ai.enabled && !IS_ANDROID && !isNarrow ? aiTools : [],
   };
