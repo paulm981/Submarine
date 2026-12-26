@@ -36,11 +36,15 @@ export const TERMINAL_RESET = {
  *  fork does beyond what their card says. */
 export function SshConfigNote() {
   return (
-    <p className="text-[11.5px] text-zinc-500 leading-relaxed px-1">
-      Its IdentityFile keys and CertificateFile certificates are also tried when a server's saved password or key
-      doesn't work. The host keys Submarine already trusts still come first: a changed key always gets the warning,
-      and a key known_hosts marks @revoked is refused.
-    </p>
+    <div data-fork-section="" className="px-1">
+      <LearnMore label="Fork behavior for ~/.ssh/config">
+        <p>
+          IdentityFile keys and CertificateFile certificates are also tried if a server's saved password or key fails.
+          Host keys already trusted by Submarine take priority: changed keys still warn, and @revoked entries in
+          known_hosts are refused.
+        </p>
+      </LearnMore>
+    </div>
   );
 }
 
@@ -61,15 +65,15 @@ function HomeTerminalSettings() {
   return (
     <div className={CARD}>
       <div>
-        <p className="text-sm text-zinc-400 leading-relaxed">The shell new Home terminals start.</p>
+        <p className="text-[12.5px] text-zinc-400 leading-relaxed">Default local shell for new Home terminals.</p>
         <LearnMore>
-          Home opens a terminal on this computer, in your home folder. New ones start the shell checked here; the
-          arrow beside + in Home starts any of the others.
+          Home opens a local terminal in your home folder. Use the arrow beside + in Home to pick a different shell for
+          a single tab.
         </LearnMore>
       </div>
       {shellGroups(info).map((g) => (
         <div key={g.name} className="space-y-1.5">
-          <span className="text-[11px] font-black text-zinc-500 uppercase tracking-wider">{g.name}</span>
+          <span className="text-[12px] font-semibold text-zinc-500">{g.name}</span>
           <div className="flex flex-col gap-1">
             {g.shells.map((s) => (
               <label key={s.id} className="flex items-center gap-2.5 px-3 min-h-9 py-1.5 rounded-xl border border-white/5 bg-zinc-900/60 hover:bg-white/[0.04] cursor-pointer">
@@ -99,7 +103,7 @@ function HomeTerminalSettings() {
           </CopyValue>
           {info.custom_missing && (
             <p className="text-[11.5px] text-amber-400/90 leading-relaxed">
-              That program isn't there any more, so Home uses the shell checked above. Choose it again, or forget it.
+              Program not found; Home will use the selected shell above until you choose it again or clear it.
             </p>
           )}
         </div>
@@ -107,16 +111,16 @@ function HomeTerminalSettings() {
       <div className="flex gap-2">
         <button
           onClick={() => run("local_shell_pick_custom")}
-          className="flex-1 px-4 h-9 bg-primary/10 border border-primary/30 text-primary rounded-xl text-xs font-bold uppercase hover:bg-primary hover:text-zinc-950 transition-all"
+          className="flex-1 px-4 h-9 bg-primary/10 border border-primary/30 text-primary rounded-xl text-xs font-semibold hover:bg-primary hover:text-zinc-950 transition-all"
         >
           Choose program…
         </button>
         {info.custom && (
           <button
             onClick={() => run("local_shell_clear_custom")}
-            className="px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-bold uppercase hover:bg-white/5 transition-all"
+            className="px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-semibold hover:bg-white/5 transition-all"
           >
-            Forget it
+            Clear custom
           </button>
         )}
       </div>
@@ -127,7 +131,7 @@ function HomeTerminalSettings() {
 
 export function HomeTerminalSection() {
   return (
-    <SettingsSection icon={Home} title="Home Terminal">
+    <SettingsSection icon={Home} title="Home terminal">
       <HomeTerminalSettings />
     </SettingsSection>
   );

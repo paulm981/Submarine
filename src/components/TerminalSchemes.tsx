@@ -6,6 +6,7 @@ import {
 } from "../ui/terminalThemes";
 import { fontFamilyCss } from "../util/terminalFont";
 import { parseWindowsTerminalScheme, schemeToWindowsTerminalJson } from "../util/terminalTheme";
+import { LearnMore } from "./settings/parts";
 
 // Settings › Terminal › Colors, and the small swatch the server edit panel
 // shows beside its own scheme picker.
@@ -105,9 +106,9 @@ export function TerminalColorSettings({ settings, setSettings }: any) {
       terminalScheme: prev.terminalScheme === CUSTOM_SCHEME ? DEFAULT_SCHEME : prev.terminalScheme,
     }));
   return (
-    <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 space-y-5 shadow-xl">
+    <div data-fork-section="" className="bg-shade-121215 border border-white/5 rounded-2xl p-6 space-y-5 shadow-xl">
       <div className="space-y-2">
-        <div className="text-[11px] font-black text-zinc-500 uppercase tracking-wider">Colors</div>
+        <div className="text-[12px] font-semibold text-zinc-500">Colors</div>
         <div role="radiogroup" aria-label="Terminal colors" className="grid grid-cols-2 gap-1.5">
           {schemes.map((s) => {
             const on = s.id === current.id;
@@ -155,11 +156,11 @@ export function TerminalColorSettings({ settings, setSettings }: any) {
               {". "}
             </>
           ) : current.id === CUSTOM_SCHEME ? (
-            "Your own colors, on this computer only. "
+            "Custom scheme (this device only). "
           ) : (
-            "Submarine's own colors. "
+            "Submarine's built-in palette. "
           )}
-          A server can have its own colors too, in its edit panel — say, a light scheme for production.
+          Override per server in its edit panel.
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -183,8 +184,8 @@ export function TerminalColorSettings({ settings, setSettings }: any) {
         {importing && (
           <div className="space-y-2">
             <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-              Paste a Windows Terminal color scheme: JSON with name, background, foreground and the 16 colors from
-              black to brightWhite. Sites that collect terminal schemes offer this format. It stays on this computer.
+              Paste a Windows Terminal JSON scheme (name, background, foreground, and 16 ANSI colors). Kept on this
+              device only.
             </p>
             <textarea
               value={pasted}
@@ -208,33 +209,34 @@ export function TerminalColorSettings({ settings, setSettings }: any) {
         )}
       </div>
 
-      <div className="flex items-center justify-between gap-4 border-t border-white/5 pt-4">
+      <div className="flex items-start justify-between gap-4 border-t border-white/5 pt-4">
         <div className="min-w-0">
           <div className="text-sm font-semibold text-zinc-100">Keep text readable</div>
           <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
-            Text a program colors too close to the background is lightened or darkened until it reads
-            (minimum contrast 4.5:1, as in VS Code).
+            Adjust low-contrast text so it stays readable (4.5:1 minimum).
           </p>
         </div>
         <Switch on={contrast} label="Keep text readable" onToggle={() => setSettings((s: any) => ({ ...s, terminalMinContrast: !contrast }))} />
       </div>
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="text-sm font-semibold text-zinc-100">Bold text in bright colors</div>
           <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
-            Bold text in one of the first eight colors uses its bright version, as most terminals do.
+            Draw bold text using bright ANSI colors.
           </p>
         </div>
         <Switch on={boldBright} label="Bold text in bright colors" onToggle={() => setSettings((s: any) => ({ ...s, terminalBoldBright: !boldBright }))} />
       </div>
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="text-sm font-semibold text-zinc-100">Draw with the GPU</div>
           <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
-            Faster scrolling and big outputs. On by default on Windows. On macOS and Linux it starts off: there,
-            a terminal you aren't typing in (a split pane, a Wall's tiles) can stop showing new output. Turn it off
-            if text looks wrong.
+            Hardware-accelerated rendering for smoother scrolling and heavy output.
           </p>
+          <LearnMore>
+            On by default on Windows. Off by default on macOS and Linux, where unfocused split panes or Broadcast tiles
+            can stop updating. Turn off if text renders oddly.
+          </LearnMore>
         </div>
         <Switch on={gpu} label="Draw with the GPU" onToggle={() => setSettings((s: any) => ({ ...s, terminalGpu: !gpu }))} />
       </div>

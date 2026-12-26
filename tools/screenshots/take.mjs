@@ -63,7 +63,7 @@ const shots = {
     await page.getByTitle("Settings").first().click();
     await page.getByRole("tab", { name: "AI tools" }).click();
     await page.getByText("Folders the AI may copy into").waitFor();
-    await save(page, "settings-tabs", { x: 0, y: 0, width: 980, height: 1000 });
+    await save(page, "settings-tabs", { x: 0, y: 0, width: 1400, height: 1000 });
   },
 
   // Import servers › From Termius: its hosts, with their folders, keys,

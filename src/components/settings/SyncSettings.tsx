@@ -22,11 +22,11 @@ function CloudSwitch() {
   return (
     <SwitchRow
       title="Submarine Cloud"
-      line="The original project's hosted sync, with sign-in and sharing. Off, Submarine never contacts it."
+      line="Enable Submarine's hosted cloud sync service (off by default)."
       more={
         <p>
-          The service is at submarine.sinaxhpm.com. While this is off, its buttons are hidden too, and profiles sync
-          through your own folder or git repository instead, set up on the Profile tab. Auto-sync, in the Cloud sync card, works for both.
+          Connects to submarine.sinaxhpm.com for sign-in and sharing. While off, Submarine never contacts it and syncs
+          through your own folder or Git repository instead (configured on the Profile tab).
         </p>
       }
       on={on === true}

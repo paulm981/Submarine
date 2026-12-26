@@ -15,9 +15,9 @@ The fork is based on the original project's **0.6.0**, with every change up to [
 
 ## What this fork adds
 
-**Settings in categories.** Settings has tabs across the top: General, Terminal, Servers & sessions, AI tools, Sync and Help. It opens on the one you used last. Each setting says what it does in one line, with the longer explanation behind **Learn more**. **Settings › Terminal** below means that tab ([#168](https://github.com/paulm981/Submarine/issues/168)).
+**Settings in categories.** Settings has tabs across the top (General, Terminal, Servers & sessions, AI tools, Sync and Help) alongside a cross-tab **Search settings…** box. It opens on the tab you used last. Each setting states what it does concisely—fork settings tuck details behind **Learn more**, and long upstream descriptions fold to two lines with **… more** to expand in place. SSH **Authentication** (`ssh-agent` and `~/.ssh/config`) sits in **Servers & sessions**, and **Terminal** flows across both columns ([#168](https://github.com/paulm981/Submarine/issues/168), [#385](https://github.com/paulm981/Submarine/issues/385)).
 
-<img src="docs/screenshots/fork/settings-tabs.png" alt="Settings with its tabs across the top, open on AI tools: AI tools turned on, Claude Code installed, and two folders the AI may copy into" width="700" />
+<img src="docs/screenshots/fork/settings-tabs.png" alt="Settings with its tabs and Search settings box across the top, open on AI tools: AI Assistant and Local AI tools (Claude Code and Antigravity installed) on the left, AI command approvals on the right" width="850" />
 
 ### Work on many servers at once
 
@@ -259,7 +259,7 @@ Also:
 <table>
   <tr>
     <td width="50%" valign="top" align="center">
-      <img src="docs/screenshots/fork/keep-sessions-setting.png" alt="Settings, Servers and sessions tab: the original project's Connections card, with Send keepalives and Reconnect automatically on, and its Show recent servers card below it; under Sessions, Keep sessions between connections turned on" />
+      <img src="docs/screenshots/fork/keep-sessions-setting.png" alt="Settings, Servers and sessions tab: Connections and Authentication on the left with compact descriptions, and Servers, Jump hosts, and Keep sessions between connections on the right" />
       <br/><sub><b>Keep sessions between connections</b>, in Settings › Servers & sessions</sub>
     </td>
     <td width="50%" valign="top" align="center">

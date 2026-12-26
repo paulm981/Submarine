@@ -328,12 +328,12 @@ export function KeepSessionSetting() {
         <div className="min-w-0">
           <div className="text-sm font-semibold text-zinc-100">Keep sessions between connections</div>
           <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
-            A dropped connection leaves the terminal running, and connecting again takes you back. Closing the tab ends it.
+            Keep SSH terminals running on the server (via tmux or screen) across disconnects.
           </p>
           <LearnMore>
-            New terminals run in tmux on the server, or screen where there's no tmux, so sleep leaves them running
-            too. Type exit to end one. Nothing is installed on a server. A server's own settings can say
-            otherwise. Kept on this computer only.
+            New terminals run in tmux on the server (or screen if tmux isn't installed), so network drops and sleep
+            leave them running. Closing the tab or typing exit ends the session. Nothing is installed on the server,
+            and per-server overrides live in each server's details. Kept on this computer only.
           </LearnMore>
         </div>
         <button

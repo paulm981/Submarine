@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
 import { AI_LEVELS, AI_STARTER_PACKS, AiTrustTarget, closeAiTrust, levelTitle, runnerWarning, useAiTrustTarget } from "../util/ai";
+import { LearnMore } from "./settings/parts";
 
 // How much the AI may run without asking (#115, src-tauri/src/ai_tabs/trust.rs):
 // the level and the two lists of a server, a folder or every server. Kept on
@@ -84,11 +85,29 @@ const RuleList = ({ kind, rules, target, inherited, onChange }: {
         {kind === "allow" ? <ShieldCheck size={12} className="text-emerald-400" /> : <ShieldAlert size={12} className="text-amber-300" />}
         {kind === "allow" ? "Always allow" : "Always ask"}
       </div>
-      <p className="text-[11px] text-zinc-500 leading-snug">
-        {kind === "allow"
-          ? <>Runs without asking at “Run my allowed commands” and “Run commands that only read”. <code>uptime</code> allows exactly that; <code>systemctl status *</code> allows it with any arguments. Only one simple command matches: one with ; &amp; | $ ` &gt; &lt; or a new line always asks.</>
-          : <>Always waits for your Allow, at every level. Found anywhere in a command, as whole words, also when quotes, <code>$@</code> or <code>^</code> hide them: <code>reboot</code> also catches <code>sudo reboot</code> and <code>uptime; re''boot</code>. A command with options, such as <code>rm -rf *</code>, catches them in any order, split or long. A command that builds the name as it runs can still get past it.</>}
-      </p>
+      <div className="space-y-0.5">
+        <p className="text-[11.5px] text-zinc-400 leading-snug">
+          {kind === "allow"
+            ? <>Simple commands that run without asking (exact match or prefix <code>*</code>).</>
+            : <>Patterns that always wait for your approval at every level.</>}
+        </p>
+        <LearnMore>
+          {kind === "allow" ? (
+            <p>
+              Applies at “Run my allowed commands” and “Run commands that only read”. <code>uptime</code> allows
+              exactly that; <code>systemctl status *</code> allows any arguments. Commands containing{" "}
+              <code>; &amp; | $ ` &gt; &lt;</code> or newlines always ask.
+            </p>
+          ) : (
+            <p>
+              Matched anywhere in a command as whole words, even when hidden with quotes, <code>$@</code>, or{" "}
+              <code>^</code> (so <code>reboot</code> catches <code>sudo reboot</code> and <code>uptime; re''boot</code>).
+              Option patterns like <code>rm -rf *</code> match split, reordered, or long flags. Commands built
+              dynamically at runtime can still bypass pattern matching.
+            </p>
+          )}
+        </LearnMore>
+      </div>
       {own.length > 0 && (
         <ul className="rounded-lg border border-white/5 divide-y divide-white/5">
           {own.map((r) => (
@@ -175,16 +194,27 @@ export const TrustEditor = ({ target }: { target: AiTrustTarget }) => {
   );
   return (
     <div className="space-y-4">
-      <div role="radiogroup" aria-label="How much the AI may run without asking" className="space-y-1.5">
-        {target.scope !== "default" && option(null, `Same as ${from}`, `Now: ${levelTitle(view.inherited_level)}.`)}
-        {AI_LEVELS.map((l) => option(l.level, l.title, l.text))}
+      <div className="space-y-1.5">
+        <div role="radiogroup" aria-label="How much the AI may run without asking" className="space-y-1.5">
+          {target.scope !== "default" && option(null, `Same as ${from}`, `Currently: ${levelTitle(view.inherited_level)}.`)}
+          {AI_LEVELS.map((l) => option(l.level, l.title, l.short))}
+        </div>
+        <LearnMore label="How approval levels work">
+          {AI_LEVELS.map((l) => (
+            <p key={l.level}>
+              <span className="text-zinc-300 font-semibold">{l.title}:</span> {l.text}
+            </p>
+          ))}
+        </LearnMore>
       </div>
       {error && <p className="text-[11px] text-red-400 break-words">{error}</p>}
       <RuleList kind="allow" rules={view.rules} target={target} inherited={view.inherited_allow} onChange={reload} />
       <RuleList kind="ask" rules={view.rules} target={target} inherited={view.inherited_ask} onChange={reload} />
-      <p className="text-[11px] text-zinc-500 leading-snug">
-        Kept on this computer only, never synced and not in profile files, and only you can change it: the AI can't.
-      </p>
+      {target.scope !== "default" && (
+        <p className="text-[11px] text-zinc-500 leading-snug">
+          Kept on this computer only (never synced and never editable by the AI).
+        </p>
+      )}
     </div>
   );
 };
@@ -235,9 +265,9 @@ export const AiTrustOverview = () => {
   return (
     <div className="space-y-4">
       <div>
-        <div className="text-[12.5px] font-semibold text-zinc-100">For every server</div>
+        <div className="text-[12.5px] font-semibold text-zinc-100">Default for every server</div>
         <p className="text-[11.5px] text-zinc-500 leading-snug mt-0.5 mb-2">
-          A server follows its own setting, then its folder's, then this. Set a server or a folder from its right-click menu in the session tree.
+          Override a server or folder from its right-click menu in the session tree.
         </p>
         <TrustEditor target={{ scope: "default", id: 0, name: "every server" }} />
       </div>

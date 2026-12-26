@@ -1,14 +1,14 @@
 // Settings › AI tools (#32, src-tauri/src/ai_tabs): off by default, on this
 // device only. On, Home's menu lists the AI tools installed (Claude Code,
-// Codex: #117) under AI tools, started already connected to Submarine; off,
-// nothing listens and every AI tab's access ends. The folders the AI may
-// copy files into (#159) are kept here too: added only with the system's
-// folder picker, and no tool of the AI's can change them.
+// Codex, Antigravity: #117, #347) under AI tools, started already connected to
+// Submarine; off, nothing listens and every AI tab's access ends. The folders
+// the AI may copy files into (#159) are kept here too: added only with the
+// system's folder picker, and no tool of the AI's can change them.
 import { useEffect, useState } from "react";
-import { Bot, FolderPlus, X } from "lucide-react";
+import { Bot, FolderPlus, ShieldCheck, X } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { AiTrustOverview } from "../AiTrust";
-import { LearnMore, SettingsSection, SwitchRow } from "./parts";
+import { CARD, LearnMore, SettingsSection, SwitchRow } from "./parts";
 import { useHideApiAssistant, writeHideApiAssistant } from "../../fork/apiAiPref";
 
 interface AiToolInfo { id: string; label: string; path: string | null }
@@ -23,7 +23,7 @@ const CLAUDE_KEYS_OUT = JSON.stringify({
   sandbox: { enabled: true, credentials: { files: KEY_FOLDERS.map((path) => ({ path, mode: "deny" })) } },
 }, null, 2);
 
-function AiToolsSettings() {
+function AiToolsCard() {
   const [info, setInfo] = useState<AiSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const hideApiAi = useHideApiAssistant();
@@ -50,116 +50,115 @@ function AiToolsSettings() {
   };
   if (!info) return error ? <p className="text-[11.5px] text-red-400">{error}</p> : null;
   return (
-    <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 space-y-3 shadow-xl">
+    <div className={CARD}>
       <SwitchRow
         title="AI tools"
-        line="Let an AI tool you start from Home run commands on the server tabs you share with it, after you allow them."
+        line="Run Claude Code, Codex, or Antigravity from Home on shared server tabs."
         more={
           <>
             <p>
-              It never gets a key or a password, and never connects to a server itself: Submarine runs each command
-              on its own connection, after you click Allow in the AI panel, or at once where you've said it may (below).
-              Each AI tab only reaches the tabs shared with it, and closing it ends its access.
+              The AI never gets a key or password and never connects to a server itself: Submarine runs each command on
+              its own connection after you click Allow, or automatically according to your approval rules. Closing an
+              AI tab ends its access immediately.
             </p>
             <p>
-              When it asks to run something as root, Submarine runs it through the server's dzdo or sudo (dzdo su - where
-              that's the way in), and asks you on the request for your own password for the server's login, if dzdo or
-              sudo wants it. The AI never sees it. The password is only
-              as safe as the server account, though: a program running as that account could catch it. A sudoers rule
-              that needs no password for the commands you want is safer.
+              Root requests run through the server's dzdo or sudo and ask for your login password only if required. The
+              AI never sees the password; a passwordless sudoers rule for allowed commands is safer.
             </p>
           </>
         }
         on={info.enabled}
         onToggle={toggle}
       />
+
       {info.enabled && (
         <div className="text-[12px] text-amber-200/90 leading-relaxed rounded-lg border border-amber-400/20 bg-amber-400/[0.06] px-3 py-2">
-          <p>Output you allow goes to the AI provider, and so do files the AI tool reads on this computer.</p>
+          <p>Allowed command output is sent to your AI provider.</p>
           <LearnMore>
             <p className="text-amber-200/80">
-              Each command's output, with the secrets Submarine recognises hidden, is sent to the AI tool and on to its
-              provider: for Claude Code, Anthropic, or the cloud you've set it to use; for Codex, OpenAI; for
-              Antigravity (agy), Google.
+              Submarine strips recognized secrets before sending output to the AI tool and its provider (Anthropic /
+              configured cloud for Claude Code, OpenAI for Codex, Google for Antigravity).
             </p>
           </LearnMore>
         </div>
       )}
-      <ul className="text-[12px] text-zinc-400 leading-relaxed space-y-1">
-        {info.tools.map((t) => (
-          <li key={t.id}>
-            {t.path ? (
-              <><span className="text-zinc-200">{t.label}</span> is installed: <span className="font-mono text-[11.5px] text-zinc-300 break-all select-text">{t.path}</span></>
-            ) : (
-              <><span className="text-zinc-200">{t.label}</span> isn't installed on this computer.</>
-            )}
-          </li>
-        ))}
-      </ul>
-      <div>
-        <p className="text-[12px] text-zinc-400 leading-relaxed">
-          {info.tools.some((t) => t.path)
-            ? (info.enabled ? "Start one from Home: the arrow beside +, then AI tools." : "Turn this on to find them in Home's menu.")
-            : "Install one, then open this again."}
+
+      <div className="space-y-2 pt-3 border-t border-white/5">
+        <div className="text-[12px] font-semibold text-zinc-500">Installed tools</div>
+        <ul className="space-y-1.5 text-[12px]">
+          {info.tools.map((tool) => (
+            <li key={tool.id} className="flex items-start justify-between gap-2 rounded-lg border border-white/5 bg-black/20 px-2.5 py-1.5">
+              <div className="min-w-0">
+                <div className="text-zinc-200 font-medium">{tool.label}</div>
+                {tool.path && (
+                  <div className="font-mono text-[11px] text-zinc-500 break-all select-text">{tool.path}</div>
+                )}
+              </div>
+              <span
+                className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                  tool.path ? "bg-emerald-500/10 text-emerald-300 border border-emerald-500/20" : "bg-white/5 text-zinc-500"
+                }`}
+              >
+                {tool.path ? "Installed" : "Not found"}
+              </span>
+            </li>
+          ))}
+        </ul>
+        <p className="text-[11.5px] text-zinc-500 leading-relaxed">
+          {info.tools.some((tool) => tool.path)
+            ? (info.enabled ? "Start from Home → arrow beside + → AI tools." : "Turn AI tools on to launch them from Home.")
+            : "Install a supported CLI, then reopen Settings."}
         </p>
-        <LearnMore label="What the AI can see">
+        <LearnMore label="Privacy & permissions">
           <p>
-            Claude Code and Codex start configured so they don't ask a second time before using Submarine's tools:
-            Submarine asks you before each command itself. In Antigravity, you can allow <span className="font-mono">mcp(submarine-ssh-bridge/*)</span> in <span className="font-mono">/permissions</span> to skip the extra CLI prompt while keeping local guardrails.
+            Claude Code and Codex launch pre-configured for Submarine's MCP bridge so Submarine handles approvals
+            directly. In Antigravity, allow <span className="font-mono">mcp(submarine-ssh-bridge/*)</span> in{" "}
+            <span className="font-mono">/permissions</span> to skip the extra CLI prompt.
           </p>
           <p>
-            What the AI gets back is filtered: private keys, password and token values, password hashes, access keys and
-            passwords in URLs are replaced with [hidden by Submarine]. The filter catches common shapes, not everything.
-            Every request and decision is logged on this computer, in ai-audit.log in the log folder (Help ›
-            Troubleshooting).
+            Common secrets (private keys, tokens, hashes, URL passwords) are masked as [hidden by Submarine]. Every
+            request and decision is recorded locally in ai-audit.log (Help › Troubleshooting).
           </p>
           <p>
-            The AI tool starts in a folder of its own, without your SSH agent and the usual cloud logins (AWS, Azure, Google
-            Cloud, GitHub) in its environment. But it runs as you, so ssh run by it can still log in with an agent named by
-            IdentityAgent in ~/.ssh/config (1Password, Secretive, Bitwarden, Pageant), a connection your own terminal keeps
-            open (ControlMaster), or a key file with no passphrase or with its passphrase in the macOS Keychain. What it runs
-            can also read your files and use the network.
+            AI tools start in an isolated workspace without SSH_AUTH_SOCK or cloud CLI credentials in their
+            environment, though they still run under your user account (so IdentityAgent, ControlMaster sockets, or
+            unencrypted keys may remain reachable).
           </p>
           <p>
-            To keep Claude Code out of your keys, add this to ~/.claude/settings.json. The deny rules stop its own Read tool;
-            the sandbox stops the commands it runs, which by default can read these folders too. The sandbox runs on macOS,
-            Linux and WSL2, not on Windows itself: for production servers on Windows, run Submarine and its AI tools in WSL2
-            or a virtual machine.
+            To keep Claude Code out of credential folders on macOS, Linux, or WSL2, add this to ~/.claude/settings.json
+            (on Windows, run Submarine and AI tools in WSL2 or a VM for production access):
           </p>
           <pre className="whitespace-pre-wrap break-all rounded-lg bg-black/40 border border-white/5 p-2 font-mono text-[10.5px] text-zinc-400 select-text">{CLAUDE_KEYS_OUT}</pre>
         </LearnMore>
       </div>
-      <div className="pt-3 border-t border-white/5">
+
+      <div className="pt-3 border-t border-white/5 space-y-3">
         <SwitchRow
           small
           title="Flash the taskbar when the AI needs you"
-          line="When a command waits for your Allow and Submarine isn't in front, its taskbar button flashes. Nothing else moves or takes the keyboard."
+          line="Flash Submarine's taskbar button when an AI command waits for approval."
           on={info.flash}
           onToggle={toggleFlash}
         />
-      </div>
-      <div className="pt-3 border-t border-white/5">
         <SwitchRow
           small
           title="Hide built-in API assistant"
-          line="Hide Submarine's API-key AI assistant (the AI sidebar button, each server's AI tab, and AI Assistant settings) when you only use local tools."
+          line="Hide the built-in API assistant from the sidebar, server tabs, and Settings."
           on={hideApiAi}
           onToggle={() => writeHideApiAssistant(!hideApiAi)}
         />
       </div>
+
       {info.available && (
         <div className="pt-3 border-t border-white/5 space-y-2">
           <div className="text-sm font-semibold text-zinc-100">Folders the AI may copy into</div>
-          <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-            When the AI copies files from your servers to this computer, they go only into one of these folders, each
-            server's in a folder of its own, and never replace a file that's there. None to start with: until you add one,
-            the AI can't copy anything here.
+          <p className="text-[12px] text-zinc-400 leading-relaxed">
+            Local folders where AI tools may save files downloaded from servers.
           </p>
           <LearnMore>
             <p>
-              A folder of its own is best, such as one for AI downloads, rather than your home folder. Copies to your servers
-              can come from anywhere on this computer, as you allow each one on its card. Kept on this computer only; the AI
-              can't change this list.
+              Each server's downloads go into a subfolder and never overwrite existing files. Nothing can be copied to
+              this computer until you add at least one folder. Kept locally; the AI cannot edit this list.
             </p>
           </LearnMore>
           {info.pull_folders.length > 0 && (
@@ -189,20 +188,6 @@ function AiToolsSettings() {
           </button>
         </div>
       )}
-      <div className="pt-3 border-t border-white/5 space-y-2">
-        <div className="text-sm font-semibold text-zinc-100">How much the AI may run without asking</div>
-        <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-          Kept on this computer only, never synced. Whatever you choose, every command is in the AI panel and the
-          audit log, and Stop ends it.
-        </p>
-        <LearnMore>
-          <p>
-            A shared profile can't change it, and the AI can't either. A profile file exported or copied to another
-            computer arrives asking every time, with only its always-ask list.
-          </p>
-        </LearnMore>
-        <AiTrustOverview />
-      </div>
       {error && <p className="text-[11.5px] text-red-400">{error}</p>}
     </div>
   );
@@ -210,8 +195,26 @@ function AiToolsSettings() {
 
 export function AiToolsSection() {
   return (
-    <SettingsSection icon={Bot} title="AI Tools">
-      <AiToolsSettings />
-    </SettingsSection>
+    <>
+      <SettingsSection icon={Bot} title="Local AI tools">
+        <AiToolsCard />
+      </SettingsSection>
+      <SettingsSection icon={ShieldCheck} title="AI command approvals">
+        <div className={CARD}>
+          <div>
+            <p className="text-[12.5px] text-zinc-400 leading-relaxed">
+              Default approval level and command rules for local AI tools (kept on this device only).
+            </p>
+            <LearnMore>
+              <p>
+                Not synced and cannot be changed by a shared profile or the AI. Every command still appears in the AI
+                panel and audit log, and Stop ends it immediately.
+              </p>
+            </LearnMore>
+          </div>
+          <AiTrustOverview />
+        </div>
+      </SettingsSection>
+    </>
   );
 }

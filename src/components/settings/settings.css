@@ -1,0 +1,71 @@
+/* Fork styling for Settings (#385): keeps upstream SettingsPanel.tsx untouched
+   while balancing columns, filtering search results, and folding long upstream
+   descriptions to two lines until clicked. */
+
+[data-settings-hidden="true"] {
+  display: none !important;
+}
+
+/* Upstream wraps all 9 Terminal configuration cards in one break-inside-avoid
+   section, leaving column 2 nearly empty. Let its individual cards flow across
+   both columns while keeping each card and its heading intact. */
+[data-settings-panel][data-settings-tab="terminal"] > section:first-of-type,
+[data-settings-panel][data-settings-searching="true"] > section {
+  break-inside: auto;
+}
+
+[data-settings-panel][data-settings-tab="terminal"] > section:first-of-type > :first-child,
+[data-settings-panel][data-settings-searching="true"] > section > :first-child {
+  break-after: avoid;
+}
+
+[data-settings-panel][data-settings-tab="terminal"] > section:first-of-type > :not(:first-child),
+[data-settings-panel][data-settings-searching="true"] > section > :not(:first-child) {
+  break-inside: avoid;
+}
+
+/* Long upstream descriptions fold cleanly to two lines and expand in place. */
+[data-compact-p="collapsed"] {
+  line-height: 1.55;
+  max-height: 3.1em;
+  overflow: hidden;
+  position: relative;
+  cursor: pointer;
+}
+
+[data-compact-p="collapsed"]::after {
+  content: "… more";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding-left: 2.5rem;
+  background: linear-gradient(90deg, transparent, rgb(var(--c-shade-121215)) 42%);
+  color: rgb(var(--primary-text));
+  font-weight: 600;
+}
+
+[data-compact-p="collapsed"]:hover::after,
+[data-compact-p="collapsed"]:focus-visible::after {
+  text-decoration: underline;
+}
+
+[data-compact-p="expanded"] {
+  cursor: pointer;
+}
+
+[data-compact-p="expanded"]::after {
+  content: " · less";
+  color: rgb(var(--c-zinc-400));
+  font-weight: 600;
+}
+
+[data-compact-p="expanded"]:hover::after,
+[data-compact-p="expanded"]:focus-visible::after {
+  color: rgb(var(--c-white));
+}
+
+[data-compact-p]:focus-visible {
+  outline: 1px solid rgb(var(--primary) / 0.5);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
