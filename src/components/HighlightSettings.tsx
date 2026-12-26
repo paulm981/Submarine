@@ -20,6 +20,7 @@ import {
 } from "../ui/highlight";
 import { DEFAULT_SCHEME, ansiOf, schemeById } from "../ui/terminalThemes";
 import { fontFamilyCss } from "../util/terminalFont";
+import { LearnMore } from "./settings/parts";
 
 // Settings › Terminal › Highlighting: which set this device uses, a preview
 // in the current colors, and the user's own rules (synced with the profile).
@@ -316,9 +317,9 @@ export function HighlightSettings({ settings, setSettings, onRulesChanged }: any
   const grays = grayBrights(schemeById(settings.terminalScheme || DEFAULT_SCHEME).theme);
 
   return (
-    <div className="bg-shade-121215 border border-white/5 rounded-2xl p-6 space-y-5 shadow-xl">
+    <div data-fork-section="" className="bg-shade-121215 border border-white/5 rounded-2xl p-6 space-y-5 shadow-xl">
       <div className="space-y-2">
-        <div className="text-[11px] font-black text-zinc-500 uppercase tracking-wider">Highlighting</div>
+        <div className="text-[12px] font-semibold text-zinc-500">Highlighting</div>
         <div role="radiogroup" aria-label="Highlighting" className="grid grid-cols-2 gap-1.5">
           {HIGHLIGHT_SETS.map((s) => (
             <button
@@ -335,11 +336,13 @@ export function HighlightSettings({ settings, setSettings, onRulesChanged }: any
             </button>
           ))}
         </div>
-        <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-          {current.description} A server can have its own set (its edit panel). Only what you see changes: what's
-          copied, typed or sent is untouched, and full-screen programs like vim, less and top are left alone, as is
-          text a program colored itself.
-        </p>
+        <div>
+          <p className="text-[11.5px] text-zinc-500 leading-relaxed">{current.description}</p>
+          <LearnMore>
+            Override per server in its edit panel. Display-only: copied or typed text is untouched, and full-screen
+            programs (vim, less, top) or already-colored output are left alone.
+          </LearnMore>
+        </div>
       </div>
 
       <div className="space-y-2">
@@ -349,7 +352,7 @@ export function HighlightSettings({ settings, setSettings, onRulesChanged }: any
           onChange={(e) => setTryText(e.target.value)}
           rows={2}
           spellCheck={false}
-          placeholder="Paste some of your own output here to see how it looks"
+          placeholder="Paste sample output here to preview"
           aria-label="Text to try"
           className="w-full bg-black border border-white/10 rounded-lg px-2.5 py-2 text-[12px] font-mono text-zinc-200 focus:border-primary/50 outline-none resize-y"
         />
@@ -357,7 +360,7 @@ export function HighlightSettings({ settings, setSettings, onRulesChanged }: any
 
       <div className="space-y-2 pt-4 border-t border-white/5">
         <div className="flex justify-between items-center gap-2">
-          <div className="text-[11px] font-black text-zinc-500 uppercase tracking-wider">My rules</div>
+          <div className="text-[12px] font-semibold text-zinc-500">My rules</div>
           {!editing && (
             <button
               type="button"
@@ -384,7 +387,7 @@ export function HighlightSettings({ settings, setSettings, onRulesChanged }: any
         {loadError && <p className="text-[11.5px] text-amber-400/90">Couldn't read your rules: {loadError}</p>}
         {rules.length === 0 && !editing && (
           <p className="text-[11.5px] text-zinc-500">
-            None yet. Add a word or pattern to show in a color of your choice, e.g. your app's name or an error code.
+            No custom rules yet. Add a word or pattern to highlight in any color.
           </p>
         )}
         <ul className="space-y-1.5">
@@ -439,8 +442,7 @@ export function HighlightSettings({ settings, setSettings, onRulesChanged }: any
           )}
         </ul>
         <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-          Your rules sync with your profile and apply with every set but None, ahead of it: where one of yours and the
-          set's match the same text, yours wins, and the higher of two of yours.
+          Synced with your profile. Checked top-to-bottom ahead of the active set (except None).
         </p>
       </div>
     </div>

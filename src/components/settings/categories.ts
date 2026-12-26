@@ -26,7 +26,7 @@ export const UPSTREAM_CARD_TABS: Readonly<Record<string, SettingsTab>> = {
   "Activity log": "general",
   "Maintenance": "general",
   "Terminal configuration": "terminal",
-  "Authentication": "terminal",
+  "Authentication": "servers",
   "Connections": "servers",
   "Cloud sync": "sync",
   "Help & feedback": "help",

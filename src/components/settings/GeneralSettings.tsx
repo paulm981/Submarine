@@ -15,7 +15,7 @@ function InfoFontSizeSetting({ settings, setSettings }: any) {
   return (
     <div className="space-y-3 pt-6 border-t border-white/5">
       <div className="flex justify-between items-center gap-3">
-        <label htmlFor="info-font-size" className="text-[11px] font-black text-zinc-500 uppercase tracking-wider">Info Panel Text Size (px)</label>
+        <label htmlFor="info-font-size" className="text-[12px] font-semibold text-zinc-500">Info panel text size (px)</label>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -45,12 +45,12 @@ function InfoFontSizeSetting({ settings, setSettings }: any) {
         </div>
       </div>
       <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-        The text in a server's Info panel, from {MIN_INFO_FONT_SIZE} to {MAX_INFO_FONT_SIZE}. Its smaller labels and icons grow with it.
+        Text size for each server's Info panel ({MIN_INFO_FONT_SIZE}–{MAX_INFO_FONT_SIZE} px).
         {size !== DEFAULT_INFO_FONT_SIZE && (
           <>
             {" "}
             <button type="button" onClick={() => setSize(DEFAULT_INFO_FONT_SIZE)} className="font-semibold text-zinc-400 hover:text-white">
-              Back to {DEFAULT_INFO_FONT_SIZE}
+              Reset to {DEFAULT_INFO_FONT_SIZE}
             </button>
           </>
         )}
@@ -63,18 +63,18 @@ function InfoFontSizeSetting({ settings, setSettings }: any) {
  *  colours: the Info panel's text size and compact tabs. */
 export function UiCustomizationExtras({ settings, setSettings }: any) {
   return (
-    <>
+    <div data-fork-section="" className="contents">
       <InfoFontSizeSetting settings={settings} setSettings={setSettings} />
       <div className="pt-6 border-t border-white/5">
         <SwitchRow
           title="Compact tabs"
-          line="Narrower tabs, so more fit across. Long names are cut short: hover for the whole name."
-          more="A server's own terminal tabs lie flat and touch, with a thin line under the one in front. Off, they're rounded."
+          line="Use narrower tabs so more fit across the bar."
+          more="Long names are shortened with the full name on hover. A server's terminal tabs sit flat with a thin underline under the active tab."
           on={!!settings.compactTabs}
           onToggle={() => setSettings((s: any) => ({ ...s, compactTabs: !s.compactTabs }))}
         />
       </div>
-    </>
+    </div>
   );
 }
 
@@ -100,16 +100,16 @@ function LiveEditSettings() {
   return (
     <div className={CARD}>
       <div>
-        <p className="text-sm text-zinc-400 leading-relaxed">
-          Double-click a remote file to edit a copy in this editor. Each save uploads it.
+        <p className="text-[12.5px] text-zinc-400 leading-relaxed">
+          Local editor opened when double-clicking remote files. Saves upload back automatically.
         </p>
         <LearnMore>
-          It never runs the file: a program is refused. With no editor chosen, it's Notepad on Windows, the default
-          text editor on macOS, and on Linux the text editor set for plain text.
+          Executables are never run. Without a custom editor, Submarine uses Notepad on Windows, the system text
+          editor on macOS, or the plain-text editor on Linux.
         </LearnMore>
       </div>
       <div className="space-y-1.5">
-        <span className="text-[11px] font-black text-zinc-500 uppercase tracking-wider">Editor</span>
+        <span className="text-[12px] font-semibold text-zinc-500">Editor</span>
         {editor.chosen ? (
           <CopyValue value={editor.chosen} className="max-w-full text-zinc-300">
             <span className="font-mono text-[11.5px] break-all select-text">{editor.chosen}</span>
@@ -121,14 +121,14 @@ function LiveEditSettings() {
       <div className="flex gap-2">
         <button
           onClick={() => run("live_edit_editor_pick")}
-          className="flex-1 px-4 h-9 bg-primary/10 border border-primary/30 text-primary rounded-xl text-xs font-bold uppercase hover:bg-primary hover:text-zinc-950 transition-all"
+          className="flex-1 px-4 h-9 bg-primary/10 border border-primary/30 text-primary rounded-xl text-xs font-semibold hover:bg-primary hover:text-zinc-950 transition-all"
         >
           Choose editor…
         </button>
         {editor.chosen && (
           <button
             onClick={() => run("live_edit_editor_reset")}
-            className="px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-bold uppercase hover:bg-white/5 transition-all"
+            className="px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-semibold hover:bg-white/5 transition-all"
           >
             Use {editor.default_label}
           </button>

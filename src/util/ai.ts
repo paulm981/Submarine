@@ -306,21 +306,29 @@ export const STEERED_BY_OUTPUT =
 export const READ_ONLY_LEVEL = 4;
 
 /// The levels in the order they're shown, least allowed first.
-export const AI_LEVELS: { level: number; title: string; text: string }[] = [
-  { level: 1, title: "Ask every time", text: "Every command waits for your Allow." },
+export const AI_LEVELS: { level: number; title: string; short: string; text: string }[] = [
+  {
+    level: 1,
+    title: "Ask every time",
+    short: "Approve every command manually.",
+    text: "Every command waits for your Allow.",
+  },
   {
     level: 2,
     title: "Run my allowed commands, ask for the rest",
+    short: "Auto-run your allow list; ask for everything else and root.",
     text: "Commands on your allow list run straight away. Anything else waits for your Allow, and so does a command with sudo, su, doas, dzdo or pkexec, and every request to run something as root.",
   },
   {
     level: READ_ONLY_LEVEL,
     title: "Run commands that only read, ask before changes",
+    short: "Auto-run read-only commands and your allow list; ask before changes, network, or root.",
     text: "Commands that only look run straight away: ls, cat, grep, ps, df, journalctl, systemctl status, docker ps and logs, and others Submarine knows only read, also joined with |. So do the commands on your allow list. Anything else waits for your Allow: changes, anything that reaches out (curl, ping), redirection, root, copies, and reading files that usually hold secrets, such as .env or .ssh. On a Windows server, or one whose OS Submarine doesn't know yet, only your allow list runs. Anything a server prints can still steer what the AI reads.",
   },
   {
     level: 3,
     title: "Run anything, just log it",
+    short: "Auto-run all commands except your always-ask list; logged in the AI panel and audit log.",
     text: "Every command runs without asking, including sudo where the server doesn't ask for a password. A request to run something as root runs once you've typed your password for dzdo or sudo on its card, for that AI tab, or where the server needs none. Your always-ask list still asks. Everything is in the AI panel and the audit log, and Stop still works. " + STEERED_BY_OUTPUT,
   },
 ];

@@ -115,6 +115,7 @@ const aiSettings = {
   tools: [
     { id: "claude", label: "Claude Code", path: "/home/me/.local/bin/claude" },
     { id: "codex", label: "Codex", path: null },
+    { id: "agy", label: "Antigravity", path: "/home/me/.local/bin/agy" },
   ],
   pull_folders: ["/home/me/ai-downloads", "/home/me/projects/incident-notes"],
 };
@@ -315,6 +316,7 @@ mockIPC((cmd, args = {}) => {
     };
 
     // AI tools.
+    case "ai_providers_list": return [];
     case "ai_state": return aiState;
     case "ai_settings": return aiSettings;
     case "ai_trust_view": return { default_level: 1, levels: trustLevels, rules: trustRules };

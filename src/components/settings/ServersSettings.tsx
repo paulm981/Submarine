@@ -36,23 +36,17 @@ function JumpLoginLimit() {
       <div className="min-w-0">
         <div className="text-sm font-semibold text-zinc-100">Logins per jump host</div>
         <p className="text-[12px] text-zinc-400 leading-relaxed mt-1">
-          How many logins to one jump host there can be at a time. 0 means no limit.
+          Max simultaneous logins to one jump host (0 = unlimited).
         </p>
         <LearnMore>
           <p>
-            With sharing off, each tab logs in to the jump host itself, and this many log in at once: when you open a
-            whole folder, the rest wait their turn. A jump host turns away logins past its own limit (OpenSSH starts at
-            10).
+            With sharing off, limits how many tabs authenticate to the jump host at once (OpenSSH defaults to 10).
+            With sharing on, limits how many shared connections stay open (a new one opens once existing logins each
+            carry two tabs; 0 opens one per two tabs).
           </p>
           <p className="mt-2">
-            With sharing on, it's also how many logins to one jump host stay open for the tabs that share them. There's
-            one at first. Another is made only when every login already has two tabs, and a new tab goes on the login
-            with the fewest. With 0, there's a login for every two tabs.
-          </p>
-          <p className="mt-2">
-            Each jump host in a ProxyJump chain from ~/.ssh/config counts on its own: as the same machine as a saved
-            jump host at the same address, or, behind another jump host, on its own for that way there. Servers reached
-            directly aren't held back.
+            Each jump host in a ProxyJump chain from ~/.ssh/config is counted individually. Direct connections are not
+            limited.
           </p>
         </LearnMore>
         {error && <p className="text-[11px] text-red-400 mt-1">{error}</p>}
@@ -88,25 +82,17 @@ function JumpSharing() {
   return (
     <SwitchRow
       title="Share logins between tabs"
-      line="SSH tabs behind the same jump host log in to it once and share that login, up to the number above."
+      line="Reuse one jump-host login across SSH tabs behind the same jump host."
       more={
         <>
           <p>
-            A one-time code or a push approval is asked once for each login, not once for each tab. Opening a big
-            folder can still ask up to the number above times, once as each new login is made. A password you typed
-            is used again for those; a code isn't.
+            MFA codes and push approvals are prompted once per shared login rather than once per tab, up to the limit
+            above. Typed passwords are reused for additional logins; one-time codes are not.
           </p>
           <p className="mt-2">
-            Big output, such as a large file printed to the screen, can be slower through a shared login than through
-            a tab's own, and a tab flooding output can slow typing in the other tabs on the same login a little.
+            Heavy terminal output can be slightly slower on a shared login. SFTP, port forwards, RDP, VNC, telnet, FTP,
+            and Monitoring keep their own connections. Shared logins stay open 30 seconds after the last tab closes.
           </p>
-          <p className="mt-2">
-            Tabs only share when they log in as the same user, with the same password or key, the same way to the jump
-            host. A tab's own SFTP and port forwarding connections, a terminal's own login, Remote Desktop, VNC, telnet,
-            FTP and Monitoring keep logins of their own. A login stays open 30 seconds after its last tab closes. A jump
-            host that records sessions sees one login for all the tabs on it.
-          </p>
-          <p className="mt-2">Off, each tab logs in itself. Tabs already sharing a login keep it until they reconnect.</p>
         </>
       }
       on={on === true}
@@ -125,12 +111,12 @@ export function ServersSection({ settings, setSettings }: any) {
       <div className={CARD}>
         <SwitchRow
           title="Show each server's OS"
-          line="A badge beside each server's name says which OS it runs."
+          line="Show an OS badge beside each server name."
           more={
             <p>
-              The first time a server connects, Submarine reads <span className={mono}>/etc/os-release</span>{" "}
-              (or <span className={mono}>uname</span> / <span className={mono}>ver</span>) in the background for the
-              badge. Turn off where every command is recorded or a key only allows one command.
+              Reads <span className={mono}>/etc/os-release</span> (or <span className={mono}>uname</span> /{" "}
+              <span className={mono}>ver</span>) on first connect. Turn off on servers with strict command auditing or
+              forced-command keys.
             </p>
           }
           on={settings.detectOs !== false}
@@ -138,14 +124,15 @@ export function ServersSection({ settings, setSettings }: any) {
         />
         <SwitchRow
           title="Ask before closing a connected session"
-          line="Closing a tab whose SSH connection is up asks first. Off, it just closes."
-          more="Closing several sessions at once, or quitting with sessions open, still asks."
+          line="Confirm before closing an active SSH tab."
+          more="Closing multiple tabs at once or quitting with open sessions still asks."
           on={settings.confirmCloseSession !== false}
           onToggle={() => setSettings((s: any) => ({ ...s, confirmCloseSession: !(s.confirmCloseSession !== false) }))}
         />
         <SwitchRow
           title="Play a sound when a pinged server answers again"
-          line="A short, quiet tone when a server you're pinging (right-click it, then Ping) can be logged in to again, after a reboot, say."
+          line="Play a quiet chime when a pinged server comes back online."
+          more="Start pinging a server by right-clicking it and choosing Ping."
           on={settings.pingSound !== false}
           onToggle={() => setSettings((s: any) => ({ ...s, pingSound: !(s.pingSound !== false) }))}
         />

@@ -14,20 +14,19 @@ export function ForkReleasesSection({ settings, setSettings }: any) {
     <SettingsSection icon={RefreshCw} title="Fork releases">
       <div className={CARD}>
         <div>
-          <p className="text-sm text-zinc-400 leading-relaxed">
-            The profile screen says when there's a newer release of the fork.
+          <p className="text-[12.5px] text-zinc-400 leading-relaxed">
+            Shows a notice on the Profile screen when a newer fork release is available.
           </p>
           <LearnMore>
-            Every change to the fork is a release, numbered like v0.5.0-fork.2 and shown in the title bar. Built from
-            source, it also says when the fork's main has changes to pull and rebuild. Fork releases aren't betas, so
-            you're told about each one whether Tell me about beta versions is on or off.
+            Fork releases are numbered like v0.6.0-fork.5 and always notify regardless of the beta setting. Source
+            builds also report when main has new commits to pull.
           </LearnMore>
         </div>
         <div className="border-t border-white/5 pt-4">
           <SwitchRow
             title="Watch the original project"
-            line="For whoever maintains the fork: also say when the original project has changes the fork doesn't have yet."
-            more="The original project is SinaXhpm/Submarine. Its changes come in with a sync pull request (FORK.md says how)."
+            line="Also notify when upstream (SinaXhpm/submarine) has new commits."
+            more="Useful for fork maintainers tracking upstream syncs (see FORK.md)."
             on={!!settings.watchUpstream}
             onToggle={() => setSettings((s: any) => ({ ...s, watchUpstream: !s.watchUpstream }))}
           />
@@ -61,19 +60,17 @@ export function TroubleshootingSection() {
   const openFolder = () => {
     invoke("open_log_folder").catch((e) => say(false, String(e)));
   };
-  const btn = "px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-bold uppercase hover:bg-white/5 transition-all flex-1 flex items-center justify-center gap-2 disabled:opacity-50";
+  const btn = "px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-semibold hover:bg-white/5 transition-all flex-1 flex items-center justify-center gap-2 disabled:opacity-50";
   return (
     <SettingsSection icon={LifeBuoy} title="Troubleshooting">
       <div className={CARD}>
         <div>
-          <p className="text-sm text-zinc-400 leading-relaxed">
-            If something goes wrong, click <span className="text-zinc-200">Copy diagnostics</span> soon after and paste
-            it to whoever is helping you.
+          <p className="text-[12.5px] text-zinc-400 leading-relaxed">
+            Copy a sanitized diagnostic report or open the local log folder.
           </p>
           <LearnMore>
-            Submarine keeps a log on this computer: connections, errors, and when the window freezes and which
-            terminal was busy then. In the copy, server, folder and user names, host names and addresses are
-            replaced with placeholders.
+            Logs connections, errors, and UI stalls locally. Server, folder, user, and host names and IP addresses are
+            replaced with placeholders in the copied report.
           </LearnMore>
         </div>
         <div className="flex flex-col sm:flex-row gap-2">
@@ -99,13 +96,12 @@ export function LicensesSection() {
   return (
     <SettingsSection icon={Scale} title="Open-source licenses">
       <div className={CARD}>
-        <p className="text-sm text-zinc-400 leading-relaxed">
-          Submarine is MIT-licensed and built on open-source packages, fonts and color schemes. See each one
-          and its licence.
+        <p className="text-[12.5px] text-zinc-400 leading-relaxed">
+          View licenses for Submarine's open-source packages, fonts, and color schemes.
         </p>
         <button
           onClick={() => setOpen(true)}
-          className="px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-bold uppercase hover:bg-white/5 transition-all w-full flex items-center justify-center gap-2"
+          className="px-4 h-9 bg-zinc-900 border border-white/5 text-zinc-300 rounded-xl text-xs font-semibold hover:bg-white/5 transition-all w-full flex items-center justify-center gap-2"
         >
           <Scale size={13} /> Open-source licenses
         </button>

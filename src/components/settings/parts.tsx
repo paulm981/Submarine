@@ -10,8 +10,8 @@ export function SettingsSection({ icon: Icon, title, children }: {
   children: ReactNode;
 }) {
   return (
-    <section className="break-inside-avoid space-y-3 mb-4 sm:mb-8">
-      <div className="flex items-center gap-2 text-zinc-400 font-bold uppercase tracking-widest text-xs">
+    <section data-fork-section="" className="break-inside-avoid space-y-3 mb-4 sm:mb-8">
+      <div className="flex items-center gap-2 text-zinc-400 font-semibold text-xs">
         <Icon size={14} /> {title}
       </div>
       {children}
