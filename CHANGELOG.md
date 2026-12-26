@@ -9,6 +9,10 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.6.0-fork.6
+
+- **Cleaner, easier-to-scan Settings with cross-tab search.** Settings now has a search box beside the category tabs that filters across all tabs, folds long upstream setting descriptions to two lines (click **… more** to expand in place), balances the Terminal tab across both columns, moves SSH **Authentication** (`ssh-agent` and `~/.ssh/config`) to **Servers & sessions**, and tightens the fork's own settings copy with details tucked under **Learn more**. ([#385](https://github.com/paulm981/Submarine/issues/385))
+
 ## v0.6.0-fork.5
 
 - **Share many tabs with AI from the tab itself.** The **▾** beside a server tab's Share with AI opens a list of the open servers, with All and None, so sharing or unsharing thirty tabs takes one click. ([#383](https://github.com/paulm981/Submarine/issues/383))
