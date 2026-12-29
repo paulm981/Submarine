@@ -2431,3 +2431,186 @@ async fn stop_sharing_many_takes_each_as_unshare_does() {
     assert!(s.unshare_each(&many, None).is_err());
     assert_eq!(ids(&s.snapshot(), "local-2"), ["sess-1", "sess-2"]);
 }
+
+// -- AI apps you start yourself (#387) -------------------------------------
+
+/// A helper started as `submarine --mcp --connect <name>`, for the
+/// channel at `addr`.
+fn outside(addr: &str, name: &str) -> Helper {
+    let (to, stdin) = tokio::io::duplex(1 << 20);
+    let (stdout, from) = tokio::io::duplex(1 << 20);
+    let (addr, name) = (addr.to_string(), name.to_string());
+    let task = tokio::spawn(async move { helper::relay_connect(stdin, stdout, &addr, &name, Some(std::process::id())).await });
+    Helper { to, from: BufReader::new(from), task }
+}
+
+async fn list_shared_text(h: &mut Helper, id: u64) -> (bool, String) {
+    let r = h.call(id, "tools/call", json!({ "name": "list_shared", "arguments": {} })).await;
+    (r["result"]["isError"].as_bool().unwrap(), r["result"]["content"][0]["text"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn an_app_you_started_yourself_waits_for_your_ok_and_then_is_an_ai_tab() {
+    let s = state_without_servers();
+    let addr = s.addr().unwrap();
+    let mut h = outside(&addr, "T3 Code");
+    // It connects at once, and speaks MCP: an MCP client gives its servers seconds.
+    let init = h.call(1, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {} })).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "submarine");
+    // Until you allow it, every tool says it waits, and the page doesn't offer it.
+    let (err, text) = list_shared_text(&mut h, 2).await;
+    assert!(err && text.contains("waiting for the user to allow T3 Code"), "{text}");
+    let snap = s.snapshot();
+    assert!(snap.tabs.is_empty());
+    assert_eq!(snap.connect_asks.len(), 1);
+    assert_eq!((snap.connect_asks[0].name.as_str(), snap.connect_asks[0].label.as_str()), ("T3 Code", "T3 Code"));
+    let tab_id = snap.connect_asks[0].tab_id.clone();
+    s.answer_outside(&tab_id, true, false).unwrap();
+    let (err, text) = list_shared_text(&mut h, 3).await;
+    assert!(!err && text.contains("No servers are shared"), "{text}");
+    let snap = s.snapshot();
+    assert!(snap.connect_asks.is_empty());
+    assert_eq!(snap.tabs.len(), 1);
+    assert!(snap.tabs[0].outside && snap.tabs[0].label == "T3 Code");
+    // Answered once: a second answer is refused.
+    assert!(s.answer_outside(&tab_id, true, false).is_err());
+    // It disconnecting ends its AI tab.
+    drop(h.to);
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.task).await.expect("the helper ended");
+    wait_for("the AI tab to end", || s.snapshot().tabs.is_empty()).await;
+}
+
+#[tokio::test]
+async fn disconnect_on_its_card_ends_it() {
+    let s = state_without_servers();
+    let mut h = outside(&s.addr().unwrap(), "Claude Desktop");
+    h.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    let tab_id = s.snapshot().connect_asks[0].tab_id.clone();
+    s.answer_outside(&tab_id, false, false).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), h.task).await.expect("the helper ended").unwrap().is_ok());
+    let snap = s.snapshot();
+    assert!(snap.tabs.is_empty() && snap.connect_asks.is_empty());
+}
+
+#[tokio::test]
+async fn allow_until_submarine_closes_lets_the_same_name_in_until_the_profile_locks() {
+    let s = state_without_servers();
+    let addr = s.addr().unwrap();
+    let mut first = outside(&addr, "Codex");
+    first.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    let tab_id = s.snapshot().connect_asks[0].tab_id.clone();
+    s.answer_outside(&tab_id, true, true).unwrap();
+    // The next one by that name is an AI tab without asking, labelled apart.
+    let mut second = outside(&addr, "Codex");
+    second.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    let (err, _) = list_shared_text(&mut second, 2).await;
+    assert!(!err);
+    let labels: Vec<String> = s.snapshot().tabs.iter().map(|t| t.label.clone()).collect();
+    assert_eq!(labels, ["Codex", "Codex 2"]);
+    // Another name still asks.
+    let mut other = outside(&addr, "Antigravity");
+    other.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    assert_eq!(s.snapshot().connect_asks.len(), 1);
+    // Locking the profile (or turning AI tools off) forgets it.
+    s.end_all_tabs();
+    let mut after = outside(&addr, "Codex");
+    after.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    let (err, text) = list_shared_text(&mut after, 2).await;
+    assert!(err && text.contains("waiting"), "{text}");
+}
+
+#[tokio::test]
+async fn stop_disconnects_an_app_you_started_yourself() {
+    let s = state_without_servers();
+    let mut h = outside(&s.addr().unwrap(), "T3 Code");
+    h.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    let tab_id = s.snapshot().connect_asks[0].tab_id.clone();
+    s.answer_outside(&tab_id, true, false).unwrap();
+    s.stop_tab(&tab_id);
+    assert!(tokio::time::timeout(Duration::from_secs(5), h.task).await.expect("the helper ended").unwrap().is_ok());
+    assert!(s.snapshot().tabs.is_empty());
+}
+
+#[tokio::test]
+async fn no_more_than_eight_wait_at_once_and_a_bad_name_is_refused() {
+    let s = state_without_servers();
+    let addr = s.addr().unwrap();
+    let mut waiting = Vec::new();
+    for i in 0..MAX_OUTSIDE_WAITING {
+        let mut h = outside(&addr, &format!("app {i}"));
+        h.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+        waiting.push(h);
+    }
+    let err = helper::relay_connect(tokio::io::empty(), tokio::io::sink(), &addr, "one more", None).await.unwrap_err();
+    assert!(err.contains("Too many AI apps are waiting"), "{err}");
+    assert_eq!(s.snapshot().connect_asks.len(), MAX_OUTSIDE_WAITING);
+    // The app checks the name too, whatever a helper sent.
+    for bad in ["", "   ", "a\u{202e}b", &"x".repeat(channel::MAX_NAME + 1)] {
+        let err = helper::relay_connect(tokio::io::empty(), tokio::io::sink(), &addr, bad, None).await.unwrap_err();
+        assert!(err.contains("--connect"), "{bad:?}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn an_app_you_started_yourself_never_gets_a_tab_from_home_by_its_token() {
+    // A Home AI tab's token in its environment doesn't matter: --connect
+    // introduces it by name only, and the Home tab keeps its one connection.
+    let s = state_without_servers();
+    let (_, env) = s.start_tab("local-1", "Claude").unwrap();
+    let mut home = helper(var(&env, channel::ENV_ADDR), var(&env, channel::ENV_TOKEN));
+    home.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    let mut h = outside(var(&env, channel::ENV_ADDR), "Claude");
+    h.call(1, "initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+    let snap = s.snapshot();
+    assert_eq!(snap.tabs.len(), 1);
+    assert!(!snap.tabs[0].outside);
+    assert_eq!(snap.connect_asks[0].label, "Claude 2");
+    assert!(snap.tabs[0].intruder_at.is_none());
+}
+
+#[test]
+fn connect_takes_a_name_after_it_or_with_an_equals_sign() {
+    use std::ffi::OsString;
+    let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(helper::connect_name(os(&[])), None);
+    assert_eq!(helper::connect_name(os(&["--other"])), None);
+    assert_eq!(helper::connect_name(os(&["--connect", "  T3 Code "])), Some(Ok("T3 Code".to_string())));
+    assert_eq!(helper::connect_name(os(&["--connect=Claude Desktop"])), Some(Ok("Claude Desktop".to_string())));
+    assert!(matches!(helper::connect_name(os(&["--connect"])), Some(Err(_))));
+    assert!(matches!(helper::connect_name(os(&["--connect", "a\nb"])), Some(Err(_))));
+}
+
+#[test]
+fn the_where_file_is_yours_alone_and_forgotten_only_while_it_names_this_app() {
+    let dir = std::env::temp_dir().join(format!("submarine-where-test-{}", channel::random_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("w.json");
+    let w = channel::Where { addr: "addr-1".into(), pid: std::process::id() };
+    channel::write_where(&path, &w).unwrap();
+    assert_eq!(channel::read_where(&path).unwrap(), w);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // Readable by others: not used.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(channel::read_where(&path).unwrap_err().contains("isn't yours alone"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A link isn't followed.
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(channel::read_where(&link).is_err());
+    }
+    // Another app's (a newer Submarine's) is left alone; this one's goes.
+    channel::forget_where(&path, "addr-2");
+    assert!(path.exists());
+    channel::forget_where(&path, "addr-1");
+    assert!(!path.exists());
+    // None there, or nonsense: Submarine isn't running.
+    assert!(channel::read_where(&path).unwrap_err().contains("isn't running"));
+    std::fs::write(&path, "not json").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    assert!(channel::read_where(&path).unwrap_err().contains("isn't running"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

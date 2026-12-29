@@ -315,6 +315,26 @@ Object.assign(shots, {
     await save(page, "terminal-file-menu", { x: Math.max(0, rows.x - 12), y: Math.max(0, b.y - 16), width: 760, height: 260 });
   },
 
+  // An AI app you started yourself (#387), waiting for your OK in the AI panel.
+  async "ai-connect-ask"() {
+    const page = await open({ "mock-connect-ask": "1" });
+    await page.getByRole("button", { name: "AI panel" }).click();
+    const card = page.getByRole("group", { name: "T3 Code wants to connect" });
+    await card.waitFor();
+    await save(page, "ai-connect-ask", await around(card, 12));
+  },
+
+  // Settings › AI tools: the line each AI app you start yourself is given (#387).
+  async "ai-outside-apps"() {
+    const page = await open({}, { width: 1400, height: 1000 });
+    await page.getByTitle("Settings").first().click();
+    await page.getByRole("tab", { name: "AI tools" }).click();
+    const card = page.getByRole("group", { name: "AI apps you start yourself" });
+    await card.waitFor();
+    await card.scrollIntoViewIfNeeded();
+    await save(page, "ai-outside-apps", await around(card, 16));
+  },
+
   // The AI asking for a server by name, on its card in the AI panel.
   async "ai-server-ask"() {
     const page = await open({ "mock-server-ask": "1" });

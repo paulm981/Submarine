@@ -29,7 +29,12 @@ export interface AiTab {
   id: string; label: string; servers: AiServer[];
   /// When another program tried to connect as this AI tab (and was refused).
   intruder_at: string | null;
+  /// An AI app you started yourself (#387): no terminal of its own in Home.
+  outside?: boolean;
 }
+/// An AI app you started yourself, waiting for your OK (#387). `name` is
+/// the name it gave itself: its own claim, which Submarine can't check.
+export interface AiConnectAsk { tab_id: string; name: string; label: string }
 export interface AiPending {
   id: number; tab_id: string; tab_label: string; session_id: string; server: string;
   /// Who it runs as: the server tab's login user, if known.
@@ -230,9 +235,11 @@ export const waitingFor = (ai: Pick<AiSnapshot, "pending" | "server_asks">, tabI
 export interface AiSnapshot {
   enabled: boolean; tabs: AiTab[]; pending: AiPending[]; server_asks: AiServerAsk[]; running: AiRunning[]; history: AiDone[];
   audit_log: string | null;
+  /// AI apps you started yourself, waiting for your OK (#387).
+  connect_asks?: AiConnectAsk[];
 }
 
-const EMPTY: AiSnapshot = { enabled: false, tabs: [], pending: [], server_asks: [], running: [], history: [], audit_log: null };
+const EMPTY: AiSnapshot = { enabled: false, tabs: [], pending: [], server_asks: [], running: [], history: [], audit_log: null, connect_asks: [] };
 
 /// Asks the session tree to open a saved server's tab (or show it, if it's
 /// open): Share on a request for a server. The tree's own opening holds
