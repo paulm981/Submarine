@@ -335,7 +335,14 @@ export const AiSidePane = ({ v, onHome, onGoToServer }: {
       )}
       {error && <p className="shrink-0 px-3 py-1.5 text-[11px] text-red-400 border-b border-white/5 break-words">{error}</p>}
 
-      <AiTerminalSlot terminalId={current.id} wantFocus={focusAi} inputs={inputs} dim={keysIn === "other"} />
+      {current.outside ? (
+        // An AI app you started yourself (#387) talks in its own window.
+        <p className="flex-1 p-4 text-[12px] text-zinc-400 leading-relaxed">
+          {current.label} runs outside Submarine, so what it says is in its own window. Its requests come here and to the AI panel.
+        </p>
+      ) : (
+        <AiTerminalSlot terminalId={current.id} wantFocus={focusAi} inputs={inputs} dim={keysIn === "other"} />
+      )}
     </aside>
   );
 };

@@ -17,6 +17,14 @@
 //! for the socket or pipe: a program running as you can remove the socket
 //! and listen in its place, or add an instance of the pipe, but it can't
 //! make either report Submarine's process id.
+//!
+//! **An AI app you started yourself** (#387: Claude Desktop, the Codex app,
+//! Antigravity, T3 Code) runs `submarine --mcp --connect "<name>"`. It has no
+//! token: it finds the channel through a file only you can read (`Where`,
+//! written while AI tools are on), introduces itself by that name, and the
+//! app asks you before it's an AI tab (mod.rs, `serve_outside`). On macOS and
+//! Linux it also checks the socket's other end runs as you; on Windows, that
+//! it's the process the file names.
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -35,6 +43,30 @@ pub(crate) const ENV_PID: &str = "SUBMARINE_AI_PID";
 pub(crate) struct Hello {
     pub submarine_ai: u32,
     pub token: String,
+    /// An app you started yourself, by the name it gives (#387). With an
+    /// empty token. An older Submarine ignores it, and refuses the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<String>,
+}
+
+/// The longest name an app you started yourself may give (#387).
+pub(crate) const MAX_NAME: usize = 40;
+
+/// The name an app you started yourself gives, as shown: trimmed, at most
+/// MAX_NAME characters, no control or invisible characters. Refused rather
+/// than repaired.
+pub(crate) fn outside_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Give the AI app a name after --connect, such as --connect \"Claude Desktop\".".into());
+    }
+    if name.chars().count() > MAX_NAME {
+        return Err(format!("The name after --connect can have {MAX_NAME} characters at most."));
+    }
+    if name.chars().any(hidden) {
+        return Err("The name after --connect can't have control or invisible characters.".into());
+    }
+    Ok(name.to_string())
 }
 
 /// The app's answer to it.
@@ -46,6 +78,131 @@ pub(crate) struct Welcome {
 }
 
 pub(crate) const PROTOCOL: u32 = 1;
+
+/// Control, invisible and bidi characters, and blanks other than space: a
+/// name with one could pass for another on the card.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// Where the running app's channel is, for an app you started yourself
+/// (#387): its address and the app's process id. In a file only you can
+/// read, while AI tools are on.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub(crate) struct Where {
+    pub addr: String,
+    pub pid: u32,
+}
+
+/// The most a Where file may hold.
+const MAX_WHERE: u64 = 4096;
+
+/// The Where file's path: in the per-user runtime folder on macOS and
+/// Linux (named for your user id, as without XDG_RUNTIME_DIR it's in /tmp),
+/// in your local app data folder on Windows.
+pub(crate) fn where_path() -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        Some(socket_base().join(format!("submarine-ai-{}.json", my_uid())))
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).filter(|p| p.is_absolute())?;
+        Some(base.join("Submarine").join("ai-channel.json"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Write `w` to `path`, readable by you alone: a new file beside it, moved
+/// into place, so a reader never sees half of one and a link at `path` is
+/// replaced, not followed.
+pub(crate) fn write_where(path: &std::path::Path, w: &Where) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(w).map_err(std::io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        #[cfg(windows)]
+        std::fs::create_dir_all(dir)?;
+        #[cfg(not(windows))]
+        let _ = dir;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", random_hex(4)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let written = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Read the Where file at `path`. On macOS and Linux only a file of yours,
+/// not a link, that nobody else can read or write.
+pub(crate) fn read_where(path: &std::path::Path) -> Result<Where, String> {
+    use std::io::Read;
+    let off = "Submarine isn't running, or AI tools are off. Open Submarine and turn on Settings › AI tools.";
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path).map_err(|_| off.to_string())?;
+    let m = f.metadata().map_err(|_| off.to_string())?;
+    if !m.is_file() || m.len() > MAX_WHERE {
+        return Err(off.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != my_uid() || m.mode() & 0o077 != 0 {
+            return Err("Submarine's channel file isn't yours alone, so it wasn't used.".into());
+        }
+    }
+    let mut text = String::new();
+    f.take(MAX_WHERE).read_to_string(&mut text).map_err(|_| off.to_string())?;
+    let w: Where = serde_json::from_str(&text).map_err(|_| off.to_string())?;
+    if w.addr.is_empty() || w.addr.len() > 1024 || w.pid == 0 {
+        return Err(off.into());
+    }
+    Ok(w)
+}
+
+/// Remove the Where file at `path` if it still names this app (`addr`): a
+/// newer Submarine's is left alone.
+pub(crate) fn forget_where(path: &std::path::Path, addr: &str) {
+    if read_where(path).is_ok_and(|w| w.addr == addr && w.pid == std::process::id()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
@@ -79,6 +236,8 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 pub(crate) struct Listener {
     addr: String,
     task: tokio::task::JoinHandle<()>,
+    /// The Where file it wrote (`publish`), removed with it.
+    where_file: Option<std::path::PathBuf>,
     #[cfg(unix)]
     dir: std::path::PathBuf,
 }
@@ -86,6 +245,14 @@ pub(crate) struct Listener {
 impl Listener {
     pub(crate) fn addr(&self) -> &str {
         &self.addr
+    }
+
+    /// Tell apps you start yourself where it is (#387): the Where file at
+    /// `path`, removed when it stops.
+    pub(crate) fn publish(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
+        write_where(&path, &Where { addr: self.addr.clone(), pid: std::process::id() })?;
+        self.where_file = Some(path);
+        Ok(())
     }
 
     /// Stop listening, and return once nothing listens any more. Dropping
@@ -100,6 +267,9 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(path) = self.where_file.take() {
+            forget_where(&path, &self.addr);
+        }
         #[cfg(unix)]
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -200,7 +370,7 @@ fn listen_in(dir: std::path::PathBuf, on_connect: OnConnect) -> std::io::Result<
             }
         }
     });
-    Ok(Listener { addr: path.to_string_lossy().into_owned(), task, dir })
+    Ok(Listener { addr: path.to_string_lossy().into_owned(), task, where_file: None, dir })
 }
 
 /// Connect to the channel at `addr`: the stream, and the id of the process
@@ -208,6 +378,10 @@ fn listen_in(dir: std::path::PathBuf, on_connect: OnConnect) -> std::io::Result<
 #[cfg(unix)]
 pub(crate) async fn connect_to(addr: &str) -> std::io::Result<(Box<dyn Stream>, Option<u32>)> {
     let s = tokio::net::UnixStream::connect(addr).await?;
+    // Only a process running as you: another user can't stand in for the app.
+    if !peer_is_me(&s) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the AI channel's other end isn't yours"));
+    }
     let pid = s.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
     Ok((Box::new(s), pid))
 }
@@ -366,7 +540,7 @@ pub(crate) fn listen(on_connect: OnConnect) -> std::io::Result<Listener> {
             on_connect(Box::new(std::mem::replace(&mut server, next)));
         }
     });
-    Ok(Listener { addr: name, task })
+    Ok(Listener { addr: name, task, where_file: None })
 }
 
 #[cfg(windows)]
@@ -420,8 +594,17 @@ pub(crate) fn may_be_the_app(server: Option<u32>, app: Option<u32>) -> bool {
 
 /// The helper's side of the hello: send the token, read the answer.
 pub(crate) async fn hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut tokio::io::BufReader<S>, token: &str) -> Result<(), String> {
+    hello_as(stream, token, None).await
+}
+
+/// The hello of an app you started yourself (#387): no token, its name.
+pub(crate) async fn hello_connect<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut tokio::io::BufReader<S>, name: &str) -> Result<(), String> {
+    hello_as(stream, "", Some(name)).await
+}
+
+async fn hello_as<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut tokio::io::BufReader<S>, token: &str, connect: Option<&str>) -> Result<(), String> {
     use zeroize::Zeroize;
-    let mut h = Hello { submarine_ai: PROTOCOL, token: token.to_string() };
+    let mut h = Hello { submarine_ai: PROTOCOL, token: token.to_string(), connect: connect.map(str::to_string) };
     // Room for all of it from the start, so no outgrown copy is left behind.
     let mut line = zeroize::Zeroizing::new(Vec::with_capacity(token.len() + 256));
     let written = serde_json::to_writer(&mut *line, &h);

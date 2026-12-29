@@ -70,6 +70,9 @@ const aiState = {
     : localStorage.getItem("mock-server-ask")
       ? [{ id: 21, tab_id: "ai-1", tab_label: "Claude Code", asked: "staging-api", server_id: 5, server_name: "staging-api", many: false, asked_at: ago(0) }]
       : [],
+  // An AI app you started yourself, waiting for your OK (ai-connect-ask.png,
+  // #387): with `mock-connect-ask` in localStorage.
+  connect_asks: localStorage.getItem("mock-connect-ask") ? [{ tab_id: "outside-1", name: "T3 Code", label: "T3 Code" }] : [],
   pending: [
     pending(11, byId(1), { command: groupCmd, group }),
     pending(12, byId(2), { command: groupCmd, group }),
@@ -111,7 +114,7 @@ const trustScope = ({ scope, id }) => ({
 });
 
 const aiSettings = {
-  enabled: true, flash: true, available: true,
+  enabled: true, flash: true, available: true, program: "/usr/bin/submarine", flatpak: null,
   tools: [
     { id: "claude", label: "Claude Code", path: "/home/me/.local/bin/claude" },
     { id: "codex", label: "Codex", path: null },

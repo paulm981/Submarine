@@ -184,6 +184,13 @@ const MAX_DENY_NOTE: usize = 500;
 /// helper and starts a new one, which may connect a moment before the app
 /// has seen the old connection close.
 const RECONNECT_GRACE: Duration = Duration::from_secs(5);
+/// The most AI apps you started yourself (#387) waiting for your OK at once:
+/// more are refused, so a program can't fill the AI panel with cards.
+const MAX_OUTSIDE_WAITING: usize = 8;
+/// How long one waits for your OK before it's disconnected.
+const OUTSIDE_WAIT: Duration = Duration::from_secs(10 * 60);
+/// The most names "Allow until Submarine closes" keeps.
+const MAX_REMEMBERED: usize = 16;
 /// The panel's event.
 const CHANGED: &str = "ai-changed";
 
@@ -395,6 +402,22 @@ struct Tab {
     intruder_at: Option<String>,
     /// Its follows (#179), running or ended and not read to the end yet.
     follows: Vec<follow::Entry>,
+    /// An AI app you started yourself (#387), by the name it gave; None for
+    /// one started from Home's menu. It ends when it disconnects.
+    outside: Option<String>,
+    /// It waits for your OK (an app you started yourself): every tool
+    /// answers so, and the page doesn't offer it to share with.
+    waiting: bool,
+}
+
+/// An AI app you started yourself, waiting for your OK (#387): the AI
+/// panel's card.
+#[derive(Serialize, Clone)]
+struct ConnectAskView {
+    tab_id: String,
+    /// The name it gave: its own claim.
+    name: String,
+    label: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -703,6 +726,8 @@ struct TabView {
     servers: Vec<SharedServer>,
     /// When another program tried to connect as this AI tab, if one did.
     intruder_at: Option<String>,
+    /// An AI app you started yourself (#387): it has no terminal in Home.
+    outside: bool,
 }
 
 /// The AI panel's view of everything.
@@ -716,6 +741,8 @@ pub(crate) struct Snapshot {
     running: Vec<RunningView>,
     history: Vec<DoneView>,
     audit_log: Option<String>,
+    /// AI apps you started yourself, waiting for your OK (#387).
+    connect_asks: Vec<ConnectAskView>,
 }
 
 #[derive(Default)]
@@ -736,6 +763,12 @@ struct Shared {
     /// row only in the history it was asked in, so one that ends after the
     /// profile locked doesn't bring the old profile's output back.
     epoch: u64,
+    /// Numbers the AI apps you started yourself (#387), for their tab ids.
+    next_outside: u64,
+    /// The names "Allow until Submarine closes" was given for (#387): one
+    /// connecting by such a name is an AI tab without asking. Forgotten when
+    /// AI tools go off and when the profile locks (end_all_tabs).
+    remembered: Vec<String>,
 }
 
 struct Inner {
@@ -761,6 +794,9 @@ struct Inner {
     /// Finds a saved server by name for `request_server`: the vault, or a
     /// test's list. None: no server is found.
     server_lookup: Mutex<Option<ask_server::Lookup>>,
+    /// Write the channel's Where file for apps you start yourself (#387):
+    /// the app's, not the tests'.
+    publish_where: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -914,6 +950,7 @@ impl AiState {
             copier: Mutex::new(None),
             follower: Mutex::new(None),
             server_lookup: Mutex::new(None),
+            publish_where: AtomicBool::new(false),
         }))
     }
 
@@ -980,6 +1017,7 @@ impl AiState {
         state.set_pull_folders(copy::kept_folders(&settings.pull_folders));
         state.set_copier(copy::app_copier(app.clone()));
         state.set_follower(follow::app_follower(app.clone()));
+        state.0.publish_where.store(true, Ordering::Relaxed);
         if settings.enabled {
             let s = state.clone();
             tauri::async_runtime::spawn(async move {
@@ -1021,7 +1059,17 @@ impl AiState {
                 let state = state.clone();
                 tokio::spawn(async move { state.serve(stream).await });
             });
-            *listener = Some(channel::listen(on).map_err(|e| format!("Couldn't open the local channel: {e}"))?);
+            let mut l = channel::listen(on).map_err(|e| format!("Couldn't open the local channel: {e}"))?;
+            // Where apps you start yourself find it (#387). Home's AI tabs
+            // don't need it, so it not being written stops only those.
+            if self.0.publish_where.load(Ordering::Relaxed) {
+                if let Some(path) = channel::where_path() {
+                    if let Err(e) = l.publish(path) {
+                        crate::applog::write_line("ai", &format!("AI apps you start yourself can't find Submarine: {e}"));
+                    }
+                }
+            }
+            *listener = Some(l);
         }
         drop(listener);
         self.lock().enabled = true;
@@ -1085,6 +1133,8 @@ impl AiState {
             live: watch::channel(0).0,
             intruder_at: None,
             follows: Vec::new(),
+            outside: None,
+            waiting: false,
         });
         drop(s);
         self.audit(audit::Entry::new("ai_tab_started", &label));
@@ -1128,6 +1178,8 @@ impl AiState {
         let (tabs, gone) = {
             let mut s = self.lock();
             s.epoch += 1;
+            // "Until Submarine closes" (#387) doesn't outlive the profile.
+            s.remembered.clear();
             (std::mem::take(&mut s.tabs), std::mem::take(&mut s.history))
         };
         // Each output wiped as it's dropped.
@@ -1282,6 +1334,12 @@ impl AiState {
             self.unshare(&s, Some(tab_id), "stopped");
         }
         self.cancel_where(|tab, _| tab == tab_id);
+        // An app you started yourself (#387) has no tab of its own in Home to
+        // close: Stop disconnects it.
+        if self.lock().tabs.iter().any(|t| t.id == tab_id && t.outside.is_some()) {
+            self.end_tab(tab_id);
+            return;
+        }
         self.changed();
     }
 
@@ -1737,6 +1795,7 @@ impl AiState {
             tabs: s
                 .tabs
                 .iter()
+                .filter(|t| !t.waiting)
                 .map(|t| TabView {
                     id: t.id.clone(),
                     label: t.label.clone(),
@@ -1753,7 +1812,14 @@ impl AiState {
                         })
                         .collect(),
                     intruder_at: t.intruder_at.clone(),
+                    outside: t.outside.is_some(),
                 })
+                .collect(),
+            connect_asks: s
+                .tabs
+                .iter()
+                .filter(|t| t.waiting)
+                .map(|t| ConnectAskView { tab_id: t.id.clone(), name: t.outside.clone().unwrap_or_default(), label: t.label.clone() })
                 .collect(),
             // A card as root asks for the password while this AI tab has no
             // password for root there: what another card's password found
@@ -1812,12 +1878,16 @@ impl AiState {
         // parsed hello. (The reader's own buffer and the tool's environment
         // aren't ours to wipe.)
         let line = hello.ok().and_then(|l| l.ok().flatten()).map(Zeroizing::new);
-        let token = line
+        let hello = line
             .as_deref()
             .and_then(|l| serde_json::from_str::<channel::Hello>(l).ok())
-            .filter(|h| h.submarine_ai == channel::PROTOCOL)
-            .map(|h| Zeroizing::new(h.token));
+            .filter(|h| h.submarine_ai == channel::PROTOCOL);
         drop(line);
+        // An AI app you started yourself (#387): a name, never a token.
+        if let Some(name) = hello.as_ref().filter(|h| h.token.is_empty()).and_then(|h| h.connect.clone()) {
+            return self.serve_outside(&name, r, w).await;
+        }
+        let token = hello.map(|h| Zeroizing::new(h.token));
         let tab = token.as_deref().and_then(|t| self.tab_for_token(t));
         drop(token);
         // One live connection per AI tab: a second one with its token is
@@ -1846,7 +1916,136 @@ impl AiState {
         mcp::serve(self.clone(), tab_id, closed, r, w, live).await;
     }
 
+    /// An AI app you started yourself (#387): it connects at once, as an AI
+    /// tab that waits for your OK (an MCP client gives its servers seconds to
+    /// start), unless "Allow until Submarine closes" was given for its name.
+    /// It ends when it disconnects.
+    async fn serve_outside<R, W>(&self, raw_name: &str, r: tokio::io::BufReader<R>, mut w: W)
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+        let started = channel::outside_name(raw_name).and_then(|name| self.start_outside_tab(&name));
+        let welcome = channel::Welcome { ok: started.is_ok(), error: started.as_ref().err().cloned() };
+        let mut line = serde_json::to_string(&welcome).unwrap_or_default();
+        line.push('\n');
+        let wrote = w.write_all(line.as_bytes()).await.is_ok() && w.flush().await.is_ok();
+        let Ok((tab_id, closed, live)) = started else { return };
+        if wrote {
+            mcp::serve(self.clone(), tab_id.clone(), closed, r, w, live).await;
+        } else {
+            drop(live);
+        }
+        self.end_tab(&tab_id);
+    }
+
+    /// A new AI tab for an app you started yourself (#387), holding its one
+    /// connection: waiting for your OK, unless its name was remembered.
+    fn start_outside_tab(&self, name: &str) -> Result<(String, watch::Receiver<bool>, Live), String> {
+        let (id, label, waiting, closed, conn) = {
+            let mut s = self.lock();
+            if !s.enabled {
+                return Err("AI tools are off. Turn them on in Submarine's Settings › AI tools.".into());
+            }
+            let waiting = !s.remembered.iter().any(|n| n == name);
+            if waiting && s.tabs.iter().filter(|t| t.waiting).count() >= MAX_OUTSIDE_WAITING {
+                return Err("Too many AI apps are waiting for the user's OK in Submarine. Ask the user to answer them in Submarine's AI panel, then try again.".into());
+            }
+            s.next_outside += 1;
+            let id = format!("outside-{}", s.next_outside);
+            let label = (1..)
+                .map(|n| if n == 1 { name.to_string() } else { format!("{name} {n}") })
+                .find(|l| !s.tabs.iter().any(|t| &t.label == l))
+                .unwrap_or_else(|| id.clone());
+            s.next_conn += 1;
+            let conn = s.next_conn;
+            let closed = watch::channel(false).0;
+            let rx = closed.subscribe();
+            s.tabs.push(Tab {
+                id: id.clone(),
+                label: label.clone(),
+                // Never given to anyone: this tab is held by its connection.
+                token: Zeroizing::new(channel::random_hex(32)),
+                servers: Vec::new(),
+                asked: VecDeque::new(),
+                rate_logged: None,
+                closed,
+                live: watch::channel(conn).0,
+                intruder_at: None,
+                follows: Vec::new(),
+                outside: Some(name.to_string()),
+                waiting,
+            });
+            (id, label, waiting, rx, conn)
+        };
+        let live = Live { state: self.clone(), tab_id: id.clone(), conn };
+        let mut e = audit::Entry::new("ai_tab_connected", &label);
+        e.note = Some(if waiting { "an AI app started outside Submarine; waiting for the user's OK".into() } else { "an AI app started outside Submarine; allowed until Submarine closes".into() });
+        self.audit(e);
+        if waiting {
+            if self.0.flash.load(Ordering::Relaxed) {
+                (self.0.attention)();
+            }
+            // Not answered in time: disconnected.
+            let state = self.clone();
+            let tab = id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(OUTSIDE_WAIT).await;
+                if state.lock().tabs.iter().any(|t| t.id == tab && t.waiting) {
+                    state.end_tab(&tab);
+                }
+            });
+        }
+        self.changed();
+        Ok((id, closed, live))
+    }
+
+    /// Your answer to an AI app you started yourself (#387): allowed, it's
+    /// an AI tab (and with `remember`, one by the same name is, without
+    /// asking, until Submarine closes); refused, it's disconnected.
+    pub(crate) fn answer_outside(&self, tab_id: &str, allow: bool, remember: bool) -> Result<(), String> {
+        let label = {
+            let mut s = self.lock();
+            let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tab_id && t.waiting) else {
+                return Err("That AI app isn't waiting any more: it disconnected, or was answered.".into());
+            };
+            if allow {
+                tab.waiting = false;
+            }
+            let name = tab.outside.clone().unwrap_or_default();
+            let label = tab.label.clone();
+            if allow && remember && !s.remembered.contains(&name) {
+                if s.remembered.len() >= MAX_REMEMBERED {
+                    s.remembered.remove(0);
+                }
+                s.remembered.push(name);
+            }
+            label
+        };
+        if !allow {
+            self.end_tab(tab_id);
+            return Ok(());
+        }
+        let mut e = audit::Entry::new("ai_tab_allowed", &label);
+        e.note = Some(if remember { "allowed by the user, and by its name until Submarine closes".into() } else { "allowed by the user".into() });
+        self.audit(e);
+        self.changed();
+        Ok(())
+    }
+
+    /// The name of an AI app you started yourself that waits for your OK.
+    fn waiting_label(&self, tab_id: &str) -> Option<String> {
+        self.lock().tabs.iter().find(|t| t.id == tab_id && t.waiting).map(|t| t.label.clone())
+    }
+
     async fn call_tool(&self, tab_id: &str, name: &str, args: &serde_json::Value, cancel: watch::Receiver<bool>) -> ToolResult {
+        // Nothing, until you allow it (#387).
+        if let Some(label) = self.waiting_label(tab_id) {
+            return ToolResult::err(format!(
+                "Submarine is waiting for the user to allow {label} to connect. Ask the user to click Allow on the card in Submarine's AI panel (the title bar's AI button), then try again."
+            ));
+        }
         match name {
             "list_shared" => self.list_shared(tab_id).await,
             "run_command" => {
@@ -2733,6 +2932,11 @@ pub struct AiSettings {
     /// The folders `copy_files` may pull into (#159).
     pull_folders: Vec<String>,
     available: bool,
+    /// This program's file, for the line an AI app you start yourself is
+    /// given (#387); empty when the system won't say.
+    program: String,
+    /// The Flatpak app id when it runs as one: the line is `flatpak run`.
+    flatpak: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2750,6 +2954,11 @@ fn settings_view(state: &AiState) -> AiSettings {
         tools: tools::TOOLS.iter().map(|t| ToolView { id: t.id, label: t.label, path: t.find().map(|p| p.to_string_lossy().into_owned()) }).collect(),
         pull_folders: state.pull_folders().iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         available: cfg!(not(target_os = "android")),
+        program: helper_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        #[cfg(desktop)]
+        flatpak: crate::gateway::ipc::flatpak_app(),
+        #[cfg(not(desktop))]
+        flatpak: None,
     }
 }
 
@@ -2955,6 +3164,13 @@ pub async fn ai_answer_server_ask(
 pub async fn ai_tab_stop(state: tauri::State<'_, AiState>, tab_id: String) -> Result<(), String> {
     state.stop_tab(&tab_id);
     Ok(())
+}
+
+/// The AI panel's card for an AI app you started yourself (#387): Allow (and
+/// `remember`: its name, until Submarine closes), or Disconnect.
+#[tauri::command]
+pub async fn ai_connect_answer(state: tauri::State<'_, AiState>, tab_id: String, allow: bool, remember: bool) -> Result<(), String> {
+    state.answer_outside(&tab_id, allow, remember)
 }
 
 /// Stop in the AI panel, on a running follow (#179): ended on the server,

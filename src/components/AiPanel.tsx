@@ -1,7 +1,7 @@
 import { ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Bot, Check, ChevronDown, ChevronRight, ChevronUp, Clock, Loader2, ShieldAlert, Square, X, Zap } from "lucide-react";
-import { AiDone, AiPending, AiRunning, AiServerAsk, AiServerCandidate, AiSnapshot, cardsOf, openServerTab, pickFrom, serverTarget, copyCard, followLimit, followSoFar, passwordAsk, runnerWarning, sharedOf, suggestPattern, STEERED_BY_OUTPUT, nonRootGrant } from "../util/ai";
+import { AiConnectAsk, AiDone, AiPending, AiRunning, AiServerAsk, AiServerCandidate, AiSnapshot, cardsOf, openServerTab, pickFrom, serverTarget, copyCard, followLimit, followSoFar, passwordAsk, runnerWarning, sharedOf, suggestPattern, STEERED_BY_OUTPUT, nonRootGrant } from "../util/ai";
 import { ServerPicks } from "./AiServerPicks";
 import { setAutoShare, useAutoShareTab } from "../fork/desktop/shareSet";
 import { formatBytes } from "../fork/bulk/plan";
@@ -138,6 +138,43 @@ const useSettledClicks = (ref: React.RefObject<HTMLDivElement>) => {
 };
 
 const HEARS_THE_SAME = "The AI hears the same as when you say no to a server you have, so it can't learn which names you have.";
+
+/// An AI app you started yourself connected (#387): Allow makes it an AI
+/// tab, like Claude Code's from Home; "until Submarine closes" lets one by
+/// the same name in without asking until then; Disconnect ends it. The name
+/// is the program's own claim, so the card says "calling itself". Allowing
+/// shares nothing. Its buttons take the same deliberate click as a request's.
+export const ConnectAskCard = ({ a, act }: { a: AiConnectAsk; act: (cmd: string, args: Record<string, unknown>) => void }) => {
+  const ref = useRef<HTMLDivElement>(null);
+  const { down, accept } = useSettledClicks(ref);
+  const answer = (allow: boolean, remember: boolean) => act("ai_connect_answer", { tabId: a.tab_id, allow, remember });
+  const button = "h-8 rounded-lg text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5";
+  return (
+    <div ref={ref} role="group" aria-label={`${a.label} wants to connect`} className="mx-3 my-2 p-3 rounded-xl border border-primary/30 bg-primary/[0.04] space-y-2">
+      <p className="text-[12px] text-zinc-200 leading-snug">
+        A program calling itself <span className="font-semibold text-white">{showPlainly(a.name)}</span> connected to Submarine. Allow it as an AI tab?
+      </p>
+      <p className="text-[11px] text-zinc-400 leading-snug">
+        Allowing it shares nothing: it can only ask to run commands on servers you share with it, and each waits for your Allow unless that server is set otherwise. It never gets a key, a password or a server's address. Until you answer, it can do nothing.
+      </p>
+      <div className="flex gap-2">
+        <NoFocusButton onPick={() => answer(true, false)} onDown={down} accept={accept}
+          className={`${button} flex-1 bg-primary/15 border border-primary/40 text-primary hover:bg-primary hover:text-zinc-950`}>
+          <Check size={13} /> Allow
+        </NoFocusButton>
+        <NoFocusButton onPick={() => answer(false, false)} onDown={down} accept={accept}
+          className={`${button} flex-1 border border-white/10 text-zinc-300 hover:border-red-400/50 hover:text-red-300`}>
+          <X size={13} /> Disconnect
+        </NoFocusButton>
+      </div>
+      <NoFocusButton onPick={() => answer(true, true)} onDown={down} accept={accept}
+        title={`An app connecting as ${a.name} is an AI tab without asking, until Submarine closes, AI tools are turned off or the profile locks.`}
+        className={`${button} w-full border border-white/10 text-zinc-300 hover:border-primary/40 hover:text-primary normal-case tracking-normal font-semibold`}>
+        Allow {showPlainly(a.name)} until Submarine closes
+      </NoFocusButton>
+    </div>
+  );
+};
 
 /// The AI asking for a server by name (#32): Share opens its tab, if it
 /// isn't open, and shares it once it's connected; Don't share, or Dismiss
@@ -755,7 +792,7 @@ export const AiPanel = ({ snap, onClose, onGoToServer, shareable = [] }: {
         {!snap.enabled && (
           <p className="p-4 text-zinc-500 leading-relaxed">AI tools are off. Turn them on in Settings › AI tools.</p>
         )}
-        {snap.enabled && snap.tabs.length === 0 && (
+        {snap.enabled && snap.tabs.length === 0 && !(snap.connect_asks ?? []).length && (
           <p className="p-4 text-zinc-500 leading-relaxed">
             No AI tab is open. Start an AI tool, such as Claude Code, Codex, or Antigravity, from Home's menu (the arrow beside +), under AI tools.
           </p>
@@ -845,6 +882,7 @@ export const AiPanel = ({ snap, onClose, onGoToServer, shareable = [] }: {
         ))}
 
         {/* Waiting for you. */}
+        {(snap.connect_asks ?? []).map((a) => <ConnectAskCard key={a.tab_id} a={a} act={run} />)}
         {(snap.server_asks ?? []).map((a) => <ServerAskCard key={a.id} a={a} act={run} />)}
         {(() => {
           const cards = cardsOf(snap.pending);

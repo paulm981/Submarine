@@ -10,9 +10,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { AiTrustOverview } from "../AiTrust";
 import { CARD, LearnMore, SettingsSection, SwitchRow } from "./parts";
 import { useHideApiAssistant, writeHideApiAssistant } from "../../fork/apiAiPref";
+import { OutsideAppsCard } from "../../fork/outsideApps";
 
 interface AiToolInfo { id: string; label: string; path: string | null }
-interface AiSettings { enabled: boolean; flash: boolean; tools: AiToolInfo[]; pull_folders: string[]; available: boolean }
+interface AiSettings {
+  enabled: boolean; flash: boolean; tools: AiToolInfo[]; pull_folders: string[]; available: boolean;
+  /** This program's file, and its Flatpak id: for AI apps you start yourself (#387). */
+  program?: string; flatpak?: string | null;
+}
 
 // Claude Code's own settings that keep it out of your keys: deny rules for
 // its Read tool, and the sandbox's `credentials` for the commands it runs
@@ -131,6 +136,8 @@ function AiToolsCard() {
           <pre className="whitespace-pre-wrap break-all rounded-lg bg-black/40 border border-white/5 p-2 font-mono text-[10.5px] text-zinc-400 select-text">{CLAUDE_KEYS_OUT}</pre>
         </LearnMore>
       </div>
+
+      {info.enabled && info.available && <OutsideAppsCard program={info.program ?? ""} flatpak={info.flatpak ?? null} />}
 
       <div className="pt-3 border-t border-white/5 space-y-3">
         <SwitchRow
