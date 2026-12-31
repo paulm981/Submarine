@@ -9,6 +9,10 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.6.0-fork.7
+
+- **Use Submarine as the SSH bridge for AI apps you start yourself.** Claude Desktop, the Codex app, Antigravity, T3 Code and other apps can now connect the way Claude Code from Home's menu does, and never get a key or a password. **Settings › AI tools** gives the line to add to each app. When one connects, the AI panel asks you to allow it, and then you share servers with it as usual. ([#387](https://github.com/paulm981/Submarine/issues/387))
+
 ## v0.6.0-fork.6
 
 - **Cleaner, easier-to-scan Settings with cross-tab search.** Settings now has a search box beside the category tabs that filters across all tabs, folds long upstream setting descriptions to two lines (click **… more** to expand in place), balances the Terminal tab across both columns, moves SSH **Authentication** (`ssh-agent` and `~/.ssh/config`) to **Servers & sessions**, and tightens the fork's own settings copy with details tucked under **Learn more**. ([#385](https://github.com/paulm981/Submarine/issues/385))
