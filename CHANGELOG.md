@@ -9,6 +9,10 @@ This changelog lists the releases of [paulm981/Submarine](https://github.com/pau
 
 ## Next release
 
+## v0.6.0-fork.8
+
+- **Logins that ask for a password and a code no longer drop right away.** On a server that wants both (OpenSSH with PAM, such as Google Authenticator), the password now goes through the server's own questions first, as OpenSSH's client does, so the tab no longer says "Connection lost" just after a right code. Jump hosts too. (Their [#519](https://github.com/SinaXhpm/submarine/pull/519); [#389](https://github.com/paulm981/Submarine/issues/389))
+
 ## v0.6.0-fork.7
 
 - **Use Submarine as the SSH bridge for AI apps you start yourself.** Claude Desktop, the Codex app, Antigravity, T3 Code and other apps can now connect the way Claude Code from Home's menu does, and never get a key or a password. **Settings › AI tools** gives the line to add to each app. When one connects, the AI panel asks you to allow it, and then you share servers with it as usual. ([#387](https://github.com/paulm981/Submarine/issues/387))
